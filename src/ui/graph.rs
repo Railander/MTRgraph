@@ -1899,9 +1899,7 @@ fn draw_empty_state(
     use std::fmt::Write as _;
     let resolving =
         snapshot.resolved.is_none() || snapshot.state == crate::model::RunState::Resolving;
-    if snapshot.state == crate::model::RunState::Replay {
-        let _ = title.write_str(i18n::REPLAY_EMPTY.get(lang));
-    } else if snapshot.state == crate::model::RunState::Stopped {
+    if snapshot.state == crate::model::RunState::Stopped {
         let _ = title.write_str(i18n::MONITORING_STOPPED.get(lang));
     } else if resolving {
         let target = if snapshot.target.is_empty() {

@@ -101,7 +101,7 @@ fn hop(
     }
 }
 
-fn fixture_snapshot(history: Option<PathBuf>) -> Snapshot {
+fn fixture_snapshot() -> Snapshot {
     let mut hops = vec![hop(
         1,
         Some("192.168.1.1"),
@@ -181,9 +181,6 @@ fn fixture_snapshot(history: Option<PathBuf>) -> Snapshot {
         hops,
         span: SPAN_MS,
         recent_loss_pct: 6.5,
-        history_path: history,
-        history_bytes: 2_400_000,
-        history_error: None,
         resolution_error: None,
         route_events: vec![RouteEvent {
             unix_ms: BASE_MS + 480_000,
@@ -197,7 +194,6 @@ fn fixture_snapshot(history: Option<PathBuf>) -> Snapshot {
 
 struct FixtureState {
     snapshot: Snapshot,
-    history: Option<PathBuf>,
     paused: bool,
     extra_view_lanes: usize,
     sparse_view_columns: Option<usize>,
@@ -212,12 +208,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(history: Option<PathBuf>) -> Self {
-        let snapshot = fixture_snapshot(history.clone());
+    fn new() -> Self {
+        let snapshot = fixture_snapshot();
         Self {
             state: Mutex::new(FixtureState {
                 snapshot,
-                history,
                 paused: false,
                 extra_view_lanes: 0,
                 sparse_view_columns: None,
@@ -378,25 +373,13 @@ impl MonitorSource for Fixture {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<PathBuf> {
-        self.state
-            .lock()
-            .expect("fixture state lock")
-            .history
-            .clone()
-    }
-
     fn stop(&self) {
         self.set_state(RunState::Stopped);
-    }
-
-    fn is_replay(&self) -> bool {
-        false
     }
 }
 
 fn make_app(theme: mtrg::ui::ThemeChoice) -> (Arc<Fixture>, UiApp) {
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -494,7 +477,7 @@ fn renders_both_reference_sizes_with_expected_colors() {
 
 #[test]
 fn all_hops_view_labels_every_lane_with_its_responder() {
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -681,7 +664,7 @@ fn minimum_window_size_clamps_resize_events() {
     app.draw(&mut canvas);
     assert_eq!((canvas.width(), canvas.height()), (900, 640));
 
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -703,14 +686,9 @@ fn minimum_window_size_clamps_resize_events() {
 #[test]
 fn body_reclaims_bottom_area_at_reference_sizes() {
     for (scale, width, height) in [(1, 1280, 820), (1, 900, 600), (2, 1280, 820)] {
-        let temp = TempDir::new("footer");
-        let path = temp.0.join(format!("{}.mtrg", "x".repeat(180)));
-        let fixture = Arc::new(Fixture::new(Some(path.clone())));
+        let fixture = Arc::new(Fixture::new());
         edit_snapshot(&fixture, |snapshot| {
             snapshot.state = RunState::Stopped;
-            snapshot.history_bytes = 12_345_678;
-            snapshot.history_error = Some(format!("disk quota exceeded: {}", "y".repeat(200)));
-            snapshot.history_path = Some(path.clone());
         });
         let mut app = UiApp::new(
             Arc::clone(&fixture) as Arc<dyn MonitorSource>,
@@ -1060,9 +1038,7 @@ fn wheel_zoom_drag_pan_and_live_follow() {
 
 #[test]
 fn controls_pause_resume_presets_interval_and_reset() {
-    let temp = TempDir::new("controls");
-    let history = temp.0.join("session.mtrg");
-    let fixture = Arc::new(Fixture::new(Some(history.clone())));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         dark_options(),
@@ -1242,7 +1218,7 @@ fn ppm_round_trip_matches_canvas_pixels() {
 fn zero_exit_deadline_writes_one_screenshot_and_quits() {
     let temp = TempDir::new("shot");
     let path = temp.0.join("frame.ppm");
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -1271,12 +1247,12 @@ fn zero_exit_deadline_writes_one_screenshot_and_quits() {
 }
 
 #[test]
-fn screenshot_refuses_to_overwrite_a_replay_source() {
+fn screenshot_refuses_to_overwrite_an_existing_file() {
     let temp = TempDir::new("shot-existing");
-    let path = temp.0.join("replay.mtrg");
-    let original = b"replay source must survive";
-    fs::write(&path, original).expect("seed replay source");
-    let fixture = Arc::new(Fixture::new(Some(path.clone())));
+    let path = temp.0.join("existing.ppm");
+    let original = b"existing file must survive";
+    fs::write(&path, original).expect("seed existing file");
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -1304,7 +1280,7 @@ fn screenshot_with_default_deadline_needs_the_deadline_to_elapse() {
     let temp = TempDir::new("deadline");
     let path = temp.0.join("later.ppm");
     let mut app = UiApp::new(
-        Arc::new(Fixture::new(None)) as Arc<dyn MonitorSource>,
+        Arc::new(Fixture::new()) as Arc<dyn MonitorSource>,
         UiOptions {
             screenshot: Some(path.clone()),
             exit_after: Some(Duration::from_secs(60)),
@@ -1394,7 +1370,7 @@ fn optional_render_variants_for_visual_inspection() {
     let canvas = draw(&mut app, 1280, 820);
     write_ppm(&directory.join("mtrg-ui-light.ppm"), &canvas).expect("light frame");
 
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -1405,7 +1381,7 @@ fn optional_render_variants_for_visual_inspection() {
     let canvas = draw(&mut app, 1280, 820);
     write_ppm(&directory.join("mtrg-ui-scale2.ppm"), &canvas).expect("scale 2 frame");
 
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -1449,17 +1425,9 @@ fn optional_render_variants_for_visual_inspection() {
     write_ppm(&directory.join("mtrg-ui-resolving-error.ppm"), &canvas)
         .expect("resolving error frame");
 
-    let temp = TempDir::new("footer-demo");
-    let path = temp.0.join(format!("session-{}.mtrg", "x".repeat(140)));
-    let fixture = Arc::new(Fixture::new(Some(path.clone())));
+    let fixture = Arc::new(Fixture::new());
     edit_snapshot(&fixture, |snapshot| {
         snapshot.state = RunState::Stopped;
-        snapshot.history_bytes = 987_654_321;
-        snapshot.history_error = Some(format!(
-            "disk quota exceeded while appending at block 42: {}",
-            "y".repeat(120)
-        ));
-        snapshot.history_path = Some(path.clone());
     });
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
@@ -1598,7 +1566,7 @@ fn tabs_switch_close_and_keep_their_own_view() {
 fn dragging_a_tab_right_reorders_the_strip_and_keeps_it_active() {
     let mut sources: Vec<Arc<dyn MonitorSource>> = Vec::new();
     for target in ["one.example", "two.example", "three.example"] {
-        let fixture = Arc::new(Fixture::new(None));
+        let fixture = Arc::new(Fixture::new());
         edit_snapshot(&fixture, |snapshot| {
             snapshot.target = target.to_string();
         });
@@ -1688,7 +1656,7 @@ fn fixture_factory() -> (HostFactory, Arc<Mutex<Vec<Arc<Fixture>>>>) {
     let created: Arc<Mutex<Vec<Arc<Fixture>>>> = Arc::new(Mutex::new(Vec::new()));
     let list = Arc::clone(&created);
     let factory: HostFactory = Arc::new(move |host: &str| {
-        let fixture = Arc::new(Fixture::new(None));
+        let fixture = Arc::new(Fixture::new());
         edit_snapshot(&fixture, |snapshot| {
             snapshot.target = host.to_string();
         });
@@ -1714,7 +1682,7 @@ fn type_text(app: &mut UiApp, text: &str) {
 
 #[test]
 fn scale_two_renders_and_controls_are_hittable() {
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -1752,8 +1720,8 @@ fn ordinary_frame_never_quits_after_drawing() {
 }
 
 #[test]
-fn resolving_and_history_error_states_render_without_data() {
-    let fixture = Arc::new(Fixture::new(None));
+fn resolving_state_renders_without_data() {
+    let fixture = Arc::new(Fixture::new());
     {
         let mut guard = fixture.state.lock().expect("fixture state lock");
         guard.snapshot.state = RunState::Resolving;
@@ -1772,18 +1740,6 @@ fn resolving_and_history_error_states_render_without_data() {
     assert!(distinct_colors(&canvas) > 5);
     assert!(count_color(&canvas, DARK.background) > 1000);
     assert!(count_color(&canvas, DARK.muted) > 20);
-
-    // A live session with a recording error shows the warning banner.
-    {
-        let mut guard = fixture.state.lock().expect("fixture state lock");
-        let mut snapshot = fixture_snapshot(None);
-        snapshot.history_error = Some("disk full at block 42".to_string());
-        guard.snapshot = snapshot;
-    }
-    fixture.bump();
-    assert!(app.update());
-    let canvas = draw(&mut app, 1280, 820);
-    assert!(distinct_colors(&canvas) > 5);
 }
 
 #[test]
@@ -1867,12 +1823,11 @@ fn perf_frame_wide_hop_counts_release() {
 
 #[test]
 fn extreme_numbers_and_nan_do_not_panic() {
-    let fixture = Arc::new(Fixture::new(None));
+    let fixture = Arc::new(Fixture::new());
     {
         let mut guard = fixture.state.lock().expect("fixture state lock");
-        let mut snapshot = fixture_snapshot(None);
+        let mut snapshot = fixture_snapshot();
         snapshot.recent_loss_pct = f32::NAN;
-        snapshot.history_bytes = u64::MAX;
         snapshot.ticks = u64::MAX;
         if let Some(hop) = snapshot.hops.first_mut() {
             hop.sent = u64::MAX;

@@ -10,12 +10,9 @@ review checklist item where practical.
 |---|---|---|
 | ICMP replies from the network | untrusted | strict type/length/id/seq/token checks; bounded reads; no payload interpretation beyond the echo token |
 | DNS answers (A/AAAA/PTR/TXT) | untrusted data | validate addresses; PTR/ASN output stripped of control characters; never used for authorization |
-| WHOIS responses (TCP:43, explicit user click only) | untrusted | 5 s deadline, 64 KiB / 400 lines / 200 chars-per-line caps, at most one validated `refer:` hop, control/bidi stripped |
-| `.mtrg` files | untrusted | magic/version/length/CRC and timestamp validation; bounded allocations; read-only replay |
-| Screenshot output path | user-controlled | `create_new`; cannot alias a replay/history file; failed writes are surfaced |
+| Screenshot output path | user-controlled | `create_new`; never overwrites an existing file; failed writes are surfaced |
 | Win32 / X11 API surface | trusted OS | validated pointers/lengths, owned buffers, `#[repr(C)]` types |
 | Kernel ICMP sockets | trusted OS | no raw sockets, no elevation, capability-free |
-| History file path | user-controlled, explicit only | no default history path; `create_new`; missing parent or existing path degrades to memory-only |
 | UI state file | automatic, user-owned | fixed roaming-config path; 64 KiB and eight-tab caps; hosts revalidated; no measurements; temp-file replace |
 
 Out of scope: compromised kernel, admin/root attacker, physical access,
@@ -38,18 +35,16 @@ target is user-chosen; the tool does not scan).
   `libX11.so.6` in Linux GUI mode; it is resolved by symbol table, never by a
   user-controlled path. Do not add a general plugin loader or `Command`.
 - **No inbound network**: the tool opens no listening sockets. Outbound traffic
-  is limited to ICMP/ICMPv6 echo datagrams to the user's probe targets,
-  standard forward/reverse/ASN DNS queries (unless `--no-rdns`), and on-demand
-  TCP port 43 WHOIS queries triggered explicitly by right-clicking a hop.
-- **No implicit monitoring data.** Without an explicit `--history` or
-  `--screenshot`, no monitoring data file is created. There is no default
-  history path or writer thread. A normal GUI run writes only
-  `ui-state.conf` (settings including preferred IP protocol, window size,
-  validated tab targets, and each tab's selected hop, sampling interval,
-  packet size, DSCP, and MTR view) in the roaming configuration directory; it
-  contains no ticks, RTTs, routes, loss, or history. GUI host entry is
-  ASCII-only (including `:` for IPv6 literals) and capped at eight tabs; each
-  tab's resources are bounded independently.
+  is limited to ICMP/ICMPv6 echo datagrams to the user's probe targets and
+  standard forward/reverse/ASN DNS queries (unless `--no-rdns`).
+- **No probe data on disk.** Monitoring data is strictly memory-only. A normal
+  GUI run writes only `ui-state.conf` (settings including preferred IP protocol,
+  window size, validated tab targets, and each tab's selected hop, sampling
+  interval, packet size, DSCP, and MTR view) in the roaming configuration
+  directory; it contains no ticks, RTTs, routes, or loss. Screenshots are
+  written only on explicit `--screenshot <path>` (`create_new`). GUI host entry
+  is ASCII-only (including `:` for IPv6 literals) and capped at eight tabs;
+  each tab's resources are bounded independently.
 
 ## 3. ICMP input validation
 
@@ -85,35 +80,15 @@ Windows path:
 
 ## 4. File parsing
 
-The reader is the larger attack surface. Rules:
-
-- Open read-only. Reject files >4 GiB before mapping/allocating. Reject paths
-  that are not regular files (FIFOs, sockets, devices, directories) before
-  opening them, so a hostile path cannot block replay.
-- Validate the 128-byte header completely, including reserved bytes. Reject a
-  header target containing control characters; non-ASCII display names remain
-  valid data.
-- For each block: magic, kind, hop count, exact payload length for the kind,
-  payload length ≤2048, CRC. Compute CRC over the same bytes the writer used.
-- Validate timestamps across block kinds: ticks must strictly increase; ROUTE,
-  INTERVAL, and END blocks may match the high-water mark or trail it by at
-  most 1 ms. A violation is treated as a truncated tail at that block.
-- All allocations are based on validated counts (`max_hops ≤ 64`, ticks
-  capped by retention/interval and a hard 1,000,000-tick ceiling), never on a
-  raw file length.
-- Stop at the first invalid block; keep prior data. Report the offset but
-  never include raw file contents in UI/error text (only sizes and offsets).
-- Replay never writes to the source.
-- Screenshots use `create_new`, so they cannot truncate or alias a replay
-  source, history file, or any other existing path. The failure is recorded
-  in `screenshot_result()` and makes the run fail; it is never treated as a
-  successful capture.
+- Screenshots use `create_new`, so they never truncate or overwrite an existing
+  path. The failure is recorded in `screenshot_result()` and makes the run fail;
+  it is never treated as a successful capture.
 - Route addresses and target strings are display data; control characters are
   replaced before drawing. The target is not used in a path.
-- User-supplied history and screenshot paths are displayed in status and
-  error output with control characters replaced and the field bounded, so a
-  path containing a newline cannot split or forge a machine-greppable line.
-  The operating system still receives the exact path the user supplied.
+- User-supplied screenshot paths are displayed in status and error output with
+  control characters replaced and the field bounded, so a path containing a
+  newline cannot split or forge a machine-greppable line. The operating system
+  still receives the exact path the user supplied.
 - Host entry is a text field, not a shell or URL parser: it accepts ASCII
   letters, digits, `.`, `-`, `_`, and `:` (for IPv6 literals) only, rejects
   spaces/control characters, caps at 253 bytes, and calls the same
@@ -126,9 +101,7 @@ The reader is the larger attack surface. Rules:
   revalidates every stored host with `cli::validate_target` before use.
   At most eight tabs are accepted and `active_tab` is clamped. The writer
   revalidates hosts, caps the file, and replaces it atomically. The file is
-  never fed to the engine, history parser, or replay loader.
-- A fuzz test mutates valid files at every offset/length and asserts no panic
-  and bounded runtime; a synthetic corrupt-header test covers each field.
+  never fed to the engine.
 
 ## 5. Memory and arithmetic safety
 
@@ -140,11 +113,10 @@ The reader is the larger attack surface. Rules:
 - Bounds-checked slices; no `get_unchecked`.
 - Checked/saturating arithmetic for timestamps, bucket indices, file offsets,
   and counters. Release builds keep `overflow-checks = true`.
-- Ring, history queue, DNS cache, PTR queue, file size, and replay ticks all
-  have hard caps. The packed timeline is capped at 96 MiB per host (76 B/tick
-  at 30 hops, 144 B/tick at 64) and the GUI at eight tabs, so the worst-case
-  live set is bounded at eight independent rings. A disk stall stops recording
-  instead of growing memory.
+- Ring, DNS cache, PTR/ASN queues, and UI state files all have hard caps. The
+  packed timeline is capped at 128 MiB per host (76 B/tick at 30 hops, 144 B/tick
+  at 64 — retaining > 24 h even at 64 hops / 100 ms) and the GUI at eight tabs,
+  so the worst-case live set is bounded at eight independent rings.
 - Each monitor's reverse DNS and ASN lookup each use one worker with a bounded
   request queue (64) and cache (1024); a blocked resolver cannot grow a thread
   per lookup.
@@ -158,19 +130,17 @@ The reader is the larger attack surface. Rules:
 - No shell, no `Command`, no temp executables, no environment dumping.
 - The process reads no configuration files other than its own `ui-state.conf`
   and requires no secrets. It writes the settings/tab state file on normal GUI
-  runs, plus an explicitly chosen history file and screenshot. Headless,
-  replay, demo, and screenshot runs write neither state nor history unless
-  history was explicitly requested.
-- Explicit paths are honored only for the user's own invocation; files inherit
-  the user's permissions. The automatic state file lives under the roaming
-  per-user configuration directory and contains only interface settings, the
-  window size, host targets, hop selections, per-tab intervals, and MTR views, never session measurements. On a domain
+  runs, plus an explicitly chosen screenshot. Headless, demo, and screenshot
+  runs never touch `ui-state.conf`.
+- Explicit screenshot paths are honored only for the user's own invocation;
+  files inherit the user's permissions. The automatic state file lives under the
+  roaming per-user configuration directory and contains only interface settings,
+  the window size, host targets, hop selections, per-tab intervals, packet
+  sizes, DSCP values, and MTR views — never session measurements. On a domain
   profile, roaming AppData may sync that file between machines; it is not
-  session data and can be deleted at any time. There is no automatic per-user
-  data location for sessions because recording is opt-in.
+  session data and can be deleted at any time.
 - No telemetry, update check, crash upload, or cloud sync.
-- `--no-rdns` disables PTR and ASN lookups; `--no-save` remains accepted and
-  forces memory-only mode (the default). The help text states that traceroute
+- `--no-rdns` disables PTR and ASN lookups. The help text states that traceroute
   inherently reveals hop addresses to the destination network.
 - Logs and UI errors include target, addresses, sizes, and OS error numbers —
   never packet payloads or file contents.
@@ -213,14 +183,13 @@ The reader is the larger attack surface. Rules:
    unbounded memory, or panic?
 4. Can a worker panic, lock poison, DNS hang, disk stall, or full channel
    block the scheduler, collector, or UI? What is the degraded state?
-5. Does a new file write (history, screenshot) use `create_new` and require an
-   explicit user path? Is recording off by default? Is replay read-only? Is a
-   failed screenshot surfaced as an error?
+5. Does a new file write (screenshot) use `create_new` and require an explicit
+   user path? Is a failed screenshot surfaced as an error?
 6. Does the change introduce a new dynamic library, subprocess, network
    listener, or privilege request? (It must not, without a PURPOSE.md change.)
 7. Are error messages free of raw untrusted bytes and secrets?
 8. Are performance caps still respected (packet rate, redraw rate, queue
-   sizes, 96 MiB per-host ring, eight-tab limit, history size)?
+   sizes, 128 MiB per-host ring, eight-tab limit)?
 9. Does tab shutdown stop every monitor concurrently under one bounded budget
    instead of multiplying the wait by the tab count?
 10. Do tests cover the new boundary (fuzz/corruption/oversize/permission
@@ -239,11 +208,11 @@ The reader is the larger attack surface. Rules:
   monitoring/UI continue. Private, loopback, link-local, CGNAT, documentation,
   benchmark, multicast, and reserved IPv4 responders are never sent to Team
   Cymru; monitoring and PTR lookups still cover those hops.
-- Multiple tabs multiply resource use: each host can hold up to 96 MiB of
-  packed tick data, and eight 64-hop/7-day tabs are projected at roughly
-  700–780 MB of process memory. Eight is the hard safety bound; closing tabs
-  releases their rings and stopping them is bounded by one shared ~2 s worker
-  budget.
+- Multiple tabs multiply resource use: each host can hold up to 128 MiB of
+  packed tick data (at 1 s, 7 days takes ~44 MiB at 30 hops or ~83 MiB at 64
+  hops; worst-case 64 hops at 100 ms caps at 128 MiB per tab). Eight is the hard
+  safety bound; closing tabs releases their rings and stopping them is bounded
+  by one shared ~2 s worker budget.
 - Target DNS resolution is one thread per monitor with no portable OS timeout.
   Closing a tab signals cooperative stop and wakes retry sleeps, so repeated
   add/close cycles do not accumulate active resolver loops; a lookup already
@@ -260,8 +229,7 @@ The reader is the larger attack surface. Rules:
   environment.
 - X11 has no isolation between clients; the GUI trusts the display server.
   This is inherent to X11 and outside the tool's boundary.
-- Windows GUI runs in the user's session; a compromised user account can read
-  any explicitly recorded session files. Full-disk encryption is the
-  appropriate mitigation. With no `--history`, there is no session file.
+- Windows GUI runs in the user's session; probe data is memory-only and never
+  written to disk.
 - The 0.1 ms RTT format stores tenths of a millisecond in `u16` (saturating
   at 6553.4 ms); this is a precision/range choice, not a security issue.

@@ -6,15 +6,9 @@
 
 #![cfg(not(debug_assertions))]
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mtrg::config::{DEFAULT_RETAIN_HOURS, MAX_RETAIN_HOURS, RING_BUDGET_BYTES};
-use mtrg::history::{
-    BLOCK_HEADER_LEN, END_PAYLOAD_LEN, HEADER_LEN, HistoryMeta, HistoryWriter, TICK_FIXED_LEN,
-};
 use mtrg::model::{NO_REPLY, Tick};
 use mtrg::timeline::Timeline;
 
@@ -22,53 +16,7 @@ const HOPS: usize = 30;
 const WIDTH: u32 = 1600;
 const DAY_TICKS: u64 = 86_400;
 const WEEK_TICKS: u64 = 7 * DAY_TICKS;
-const HISTORY_TICKS: u64 = 100_000;
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..100 {
-            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "mtrg-perf-test-{}-{tag}-{serial}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create temp dir: {error}"),
-            }
-        }
-        panic!("cannot find a unique temp dir");
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn history_tick(index: u64, hops: usize) -> Tick {
-    let mask = if hops >= 64 {
-        u64::MAX
-    } else {
-        (1_u64 << hops) - 1
-    };
-    let mut tick = Tick {
-        unix_ms: 1_700_000_000_000 + index,
-        active_mask: mask,
-        ..Tick::default()
-    };
-    for slot in 0..hops {
-        tick.rtt_tenths[slot] =
-            (slot as u16 * 30 + (index % 41) as u16 * 10 + 10).min(u16::MAX - 1);
-    }
-    tick
-}
 
 fn synthetic_tick(unix_ms: u64, index: u64, hops: usize) -> Tick {
     let mut tick = Tick {
@@ -91,48 +39,6 @@ fn synthetic_tick(unix_ms: u64, index: u64, hops: usize) -> Tick {
 }
 
 #[test]
-fn perf_core_history_append_throughput_and_size_are_bounded() {
-    for hops in [30_usize, 64] {
-        let dir = TempDir::new(&format!("history-{hops}"));
-        let path = dir.0.join("session.mtrg");
-        let meta = HistoryMeta::new(hops as u8, false, 1000, 1_700_000_000_000, "perf.example");
-        let mut writer = HistoryWriter::create(&path, &meta).expect("writer");
-        let began = Instant::now();
-        for index in 0..HISTORY_TICKS {
-            writer
-                .write_tick(&history_tick(index, hops))
-                .expect("history tick");
-        }
-        writer
-            .finish(1_700_000_000_000 + HISTORY_TICKS)
-            .expect("finish");
-        let elapsed = began.elapsed();
-
-        let tick_block = (BLOCK_HEADER_LEN + TICK_FIXED_LEN + 2 * hops) as u64;
-        let expected = HEADER_LEN as u64
-            + HISTORY_TICKS * tick_block
-            + (BLOCK_HEADER_LEN + END_PAYLOAD_LEN) as u64;
-        assert_eq!(
-            writer.bytes_written(),
-            expected,
-            "{hops}-hop history grew unexpectedly"
-        );
-        assert!(
-            tick_block <= 200,
-            "{hops}-hop ticks grew {tick_block} bytes each"
-        );
-        println!(
-            "perf_core: {HISTORY_TICKS} x {hops}-hop history appends in {} ms ({tick_block} B/tick)",
-            elapsed.as_millis()
-        );
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "{HISTORY_TICKS} x {hops}-hop history appends took {elapsed:?}"
-        );
-    }
-}
-
-#[test]
 fn perf_core_timeline_capacity_respects_the_ring_budget() {
     assert_eq!(DEFAULT_RETAIN_HOURS, 168);
     assert_eq!(MAX_RETAIN_HOURS, 168);
@@ -150,14 +56,15 @@ fn perf_core_timeline_capacity_respects_the_ring_budget() {
     assert_eq!(week_64.capacity() * week_64.tick_bytes(), 87_091_200);
 
     // A 250 ms cadence at 30 hops needs 2.4M ticks for seven days, so the
-    // fixed 96 MiB budget caps it first.
+    // fixed 128 MiB budget caps it first.
     let quarter = Timeline::new(168, 250, 30);
     assert_eq!(quarter.capacity(), RING_BUDGET_BYTES / 76);
     assert!((quarter.capacity() as u64) * 250 < 7 * MS_PER_DAY);
 
-    // 100 ms would need 6M ticks; the packed byte budget caps it first.
+    // 100 ms at 64 hops (worst case) hits the 128 MiB budget yet still holds > 24 h.
     let fast = Timeline::new(168, 100, 64);
     assert_eq!(fast.capacity(), RING_BUDGET_BYTES / 144);
+    assert!(fast.capacity() >= (MS_PER_DAY / 100) as usize);
     assert!(fast.capacity() < (7 * MS_PER_DAY / 100) as usize);
 
     println!(

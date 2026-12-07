@@ -1,9 +1,9 @@
 //! MTRgraph (`mtrg`) core library.
 //!
-//! MTRgraph continuously traceroutes one IPv4 target and records the
-//! round-trip time and loss of every hop. This crate holds the engine, the
-//! append-only history format, the deterministic leaf utilities, and the
-//! software-rendered UI. It is intentionally dependency-free.
+//! MTRgraph continuously traceroutes IPv4/IPv6 targets in memory and tracks
+//! the round-trip time and loss of every hop. This crate holds the engine,
+//! packed ring timeline, deterministic leaf utilities, and software-rendered
+//! UI. It is intentionally dependency-free.
 //!
 //! The binary crate is a thin wrapper around [`cli`]; everything else is
 //! exposed here so unit and integration tests can exercise it without a
@@ -22,7 +22,6 @@ pub mod cli;
 pub mod config;
 pub mod deferred;
 pub mod engine;
-pub mod history;
 pub mod i18n;
 pub mod model;
 pub mod platform;
@@ -34,4 +33,3 @@ pub mod timefmt;
 pub mod timeline;
 pub mod ui;
 pub mod util;
-pub mod whois;

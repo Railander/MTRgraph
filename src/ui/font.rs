@@ -179,6 +179,22 @@ pub fn line_height(scale: u32) -> u32 {
 /// Control characters are never drawn and do not advance. Characters outside
 /// printable ASCII are drawn as `?`.
 pub fn draw_text(canvas: &mut Canvas, x: i32, y: i32, text: &str, color: u32, scale: u32) -> u32 {
+    draw_text_alpha(canvas, x, y, text, color, scale, 255)
+}
+
+/// Draw `text` at `x`, `y` with overall opacity `opacity` (`0..=255`).
+pub fn draw_text_alpha(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: u32,
+    scale: u32,
+    opacity: u8,
+) -> u32 {
+    if opacity == 0 {
+        return 0;
+    }
     let px = pixel_height(scale);
     if px == 0 {
         return 0;
@@ -211,17 +227,13 @@ pub fn draw_text(canvas: &mut Canvas, x: i32, y: i32, text: &str, color: u32, sc
                 let index = glyph_index(ch).unwrap_or(0);
                 let start = index * stride;
                 if let Some(alpha) = cache.alpha.get(start..start + stride) {
-                    blit_glyph(canvas, cursor, blit_y, advance, h, alpha, color);
+                    canvas.blit_coverage_alpha(cursor, blit_y, advance, h, alpha, color, opacity);
                 }
             }
             cursor = cursor.saturating_add(advance as i32);
         }
         advance.saturating_mul(cells)
     })
-}
-
-fn blit_glyph(canvas: &mut Canvas, x: i32, y: i32, w: u32, h: u32, alpha: &[u8], color: u32) {
-    canvas.blit_coverage(x, y, w, h, alpha, color);
 }
 
 struct GlyphAtlas {
@@ -684,13 +696,31 @@ pub fn draw_text_fit(
     scale: u32,
     max_width: u32,
 ) -> u32 {
+    draw_text_fit_alpha(canvas, x, y, text, color, scale, max_width, 255)
+}
+
+/// Draw fitted `text` with overall opacity `opacity` (`0..=255`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_fit_alpha(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: u32,
+    scale: u32,
+    max_width: u32,
+    opacity: u8,
+) -> u32 {
+    if opacity == 0 {
+        return 0;
+    }
     let char_advance = cell_advance(scale);
     if char_advance == 0 {
         return 0;
     }
     let full_width = advance(text, scale);
     if full_width <= max_width {
-        return draw_text(canvas, x, y, text, color, scale);
+        return draw_text_alpha(canvas, x, y, text, color, scale, opacity);
     }
 
     let ellipsis_width = char_advance.saturating_mul(3);
@@ -715,15 +745,16 @@ pub fn draw_text_fit(
         prefix_end = index + ch.len_utf8();
     }
 
-    let drawn = draw_text(canvas, x, y, &text[..prefix_end], color, scale);
+    let drawn = draw_text_alpha(canvas, x, y, &text[..prefix_end], color, scale, opacity);
     if with_ellipsis {
-        draw_text(
+        draw_text_alpha(
             canvas,
             x.saturating_add(drawn as i32),
             y,
             ELLIPSIS,
             color,
             scale,
+            opacity,
         );
         drawn.saturating_add(ellipsis_width)
     } else {

@@ -1,10 +1,9 @@
-//! End-to-end tests for the `mtrg` binary: argument handling, headless status
-//! output, and history/replay.
+//! End-to-end tests for the `mtrg` binary: argument handling and headless
+//! status output.
 //!
 //! Every command points `XDG_STATE_HOME` and `XDG_CONFIG_HOME` at private
-//! temporary directories and either passes `--no-save` or an explicit history
-//! path, so the real per-user state and configuration directories are never
-//! touched. The GUI is never started: headless commands run with
+//! temporary directories so the real per-user directories are never touched.
+//! The GUI is never started: headless commands run with
 //! `DISPLAY`/`WAYLAND_DISPLAY` removed, and the screenshot test is a parser
 //! conflict that exits before the platform layer.
 
@@ -128,7 +127,7 @@ fn headless_demo_reports_live_ticks() {
     let temp = TempDir::new("demo");
     let output = run(
         temp.path(),
-        ["--demo", "--headless", "--duration-secs", "1", "--no-save"],
+        ["--demo", "--headless", "--duration-secs", "1"],
     );
     assert_exit(&output, 0);
     let text = stdout(&output);
@@ -144,139 +143,10 @@ fn headless_demo_reports_live_ticks() {
 }
 
 #[test]
-fn history_and_replay_round_trip() {
-    let temp = TempDir::new("history");
-    let history = temp.join("session.mtrg");
-    let history_arg = history.display().to_string();
-    let replay_arg = history.display().to_string();
-
-    let record = run(
-        temp.path(),
-        [
-            "--demo",
-            "--headless",
-            "--duration-secs",
-            "1",
-            "--history",
-            &history_arg,
-        ],
-    );
-    assert_exit(&record, 0);
-    assert!(history.is_file(), "history file was not created");
-    let history_len = fs::metadata(&history).expect("history metadata").len();
-    assert!(
-        history_len > 128,
-        "history file is too short: {history_len}"
-    );
-    assert!(stdout(&record).contains(&history_arg));
-
-    let replay = run(temp.path(), ["--replay", &replay_arg, "--headless"]);
-    assert_exit(&replay, 0);
-    let text = stdout(&replay);
-    assert!(text.contains("replay:"), "stdout:\n{text}");
-    assert!(text.contains("state=REPLAY"), "stdout:\n{text}");
-    assert!(text.contains("ticks="), "stdout:\n{text}");
-    assert!(text.contains("span="), "stdout:\n{text}");
-}
-
-#[test]
-fn existing_history_path_degrades_to_memory_only() {
-    let temp = TempDir::new("existing");
-    let history = temp.join("occupied.mtrg");
-    fs::write(&history, b"not a session").expect("seed existing history path");
-    let history_arg = history.display().to_string();
-
-    let output = run(
-        temp.path(),
-        [
-            "--demo",
-            "--headless",
-            "--duration-secs",
-            "0",
-            "--history",
-            &history_arg,
-        ],
-    );
-    assert_exit(&output, 0);
-    assert!(
-        stderr(&output).contains("cannot create history file"),
-        "stderr:\n{}",
-        stderr(&output)
-    );
-    assert_eq!(
-        fs::read(&history).expect("existing file remains readable"),
-        b"not a session",
-        "an existing history file must never be overwritten"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn headless_status_sanitizes_control_characters_in_history_paths() {
-    let temp = TempDir::new("status-path");
-    let history = temp.path().join("rec\n\u{1b}ord.mtrg");
-    let arg = history.to_str().expect("utf-8 test path");
-    let output = run(
-        temp.path(),
-        [
-            "--demo",
-            "--headless",
-            "--duration-secs",
-            "0",
-            "--history",
-            arg,
-        ],
-    );
-    assert_exit(&output, 0);
-    assert!(history.is_file(), "the real history path is still used");
-    let out = stdout(&output);
-    assert!(
-        !out.contains('\u{1b}'),
-        "an escape sequence reached stdout: {out:?}"
-    );
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "a control character in the path must not split a status line:\n{out:?}"
-    );
-    assert!(lines[0].starts_with("mtrg: "), "header: {:?}", lines[0]);
-    assert!(lines[1].starts_with("final: "), "final: {:?}", lines[1]);
-    assert!(
-        out.contains("rec??ord.mtrg"),
-        "the path was not sanitized: {out:?}"
-    );
-}
-
-#[test]
-fn runtime_errors_sanitize_control_characters_in_paths() {
-    let temp = TempDir::new("sanitize");
-    let weird = temp.path().join("missing\n\u{1b}name.mtrg");
-    let arg = weird.to_str().expect("utf-8 test path");
-    let output = run(temp.path(), ["--replay", arg]);
-    assert_exit(&output, 1);
-    let err = stderr(&output);
-    assert!(err.contains("cannot open"), "stderr:\n{err}");
-    assert!(
-        !err.contains('\u{1b}'),
-        "an escape sequence reached stderr: {err:?}"
-    );
-    assert_eq!(
-        err.lines().count(),
-        1,
-        "an embedded newline split the error line: {err:?}"
-    );
-    assert!(
-        err.contains('?'),
-        "the control characters were not replaced"
-    );
-}
-
-#[test]
 fn closed_stdout_pipe_exits_zero_without_panic() {
     let temp = TempDir::new("pipe");
     let mut child = Command::new(bin())
-        .args(["--demo", "--headless", "--duration-secs", "2", "--no-save"])
+        .args(["--demo", "--headless", "--duration-secs", "2"])
         .env("XDG_STATE_HOME", temp.path())
         .env("XDG_CONFIG_HOME", temp.path().join("config"))
         .env_remove("DISPLAY")

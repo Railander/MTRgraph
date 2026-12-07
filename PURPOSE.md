@@ -4,16 +4,16 @@ MTRgraph is a small, native, single-purpose network monitor: it continuously
 traceroutes hosts (one per tab, up to eight) and draws the latency and packet
 loss of every hop over time, so an operator can see *where* and *when* a
 connection degraded. It is a focused diagnostic tool, not a dashboard
-platform. Monitoring data is memory-only by default; an append-only history
-file is written only when the user explicitly asks for one. The only automatic
-file is a small settings/tab-state file that contains no measurements.
+platform. Monitoring data is strictly memory-only and is never written to disk.
+The only automatic file is a small settings/tab-state file that contains no
+measurements.
 
 This document is the product-intent and acceptance contract: what the tool must
 do and which constraints a change must preserve. Implementation, module
 boundaries, algorithms, and platform mechanics live in `ARCHITECTURE.md`; the
-file format is in `docs/FORMAT.md`, the security model in `docs/SECURITY.md`,
-and the test matrix in `docs/TESTING.md`. A change that contradicts a
-requirement here needs an explicit decision recorded here first.
+security model is in `docs/SECURITY.md`, and the test matrix in
+`docs/TESTING.md`. A change that contradicts a requirement here needs an
+explicit decision recorded here first.
 
 ## 1. What it does
 
@@ -26,8 +26,7 @@ requirement here needs an explicit decision recorded here first.
   (`0..=63`), and per-hop RTT, loss, responder, timeout, and route-change
   history.
 - The window shows a scrolling per-hop latency graph and a live statistics
-  table, with scrollback from one minute to seven days. An explicit history
-  file can be reopened later without sending a packet.
+  table, with in-memory scrollback from one minute to seven days.
 - Headless mode provides the same monitoring for scripts, servers, and tests.
 
 The graph is the product. A user must be able to answer three questions in
@@ -42,11 +41,11 @@ seconds:
 
 - **Home / small-office operator** diagnosing a flaky WAN, VPN, or Wi-Fi link.
 - **Network engineer** proving to an ISP that loss appears at a specific hop,
-  with timestamps and a saved capture.
+  with exact timestamps and per-hop latency/loss evidence.
 - **Support engineer** collecting evidence from a customer machine without
   installing a service, driver, or admin-level agent.
 - **Automation / CI** checking that a host is reachable and a trace looks sane
-  through headless mode and an explicit history file.
+  through headless mode.
 
 The tool must be trustworthy enough to leave running for a week and small
 enough to hand someone as a single executable.
@@ -79,7 +78,7 @@ enough to hand someone as a single executable.
 ### Monitoring
 
 - One IPv4/IPv6 address or DNS hostname per tab, up to eight independent GUI
-  tabs. Headless and replay run one target or session per invocation. Preferred
+  tabs. Headless runs one target per invocation. Preferred
   IP protocol (`auto`, `ipv4`, `ipv6`) is configurable via `--ip-version` and
   Settings (default `auto`, with zero-packet local-route probing so IPv4-only
   hosts never stall on unroutable AAAA records).
@@ -98,7 +97,7 @@ enough to hand someone as a single executable.
   failure keeps the last known address, marks it stale, and retries; an address
   change is a route event, not a silent swap.
 - `--demo` is a deterministic synthetic transport for UI development and tests,
-  clearly labelled in the UI and history metadata.
+  clearly labelled in the UI.
 - ECMP paths keep a stable primary responder, expose current alternates, and
   record only durable primary changes as route events.
 
@@ -123,20 +122,20 @@ enough to hand someone as a single executable.
   a small bounded scan and mark the timestamp approximate.
 - Statistics table per hop: address/name, sent, received, loss %, last, min,
   max, average, standard deviation, jitter. Stable hop order is required;
-  sorting is not. Clicking an IP, PTR, or ASN value in either mini-MTR or
-  full-MTR copies it to the clipboard with a brief visual highlight halo without
-  toggling hop selection; right-clicking any hop row opens a context menu with
-  copy actions, full-table export, inline TCP:43 WHOIS lookup, and hop focus.
+  sorting is not. Left-clicking any hop row toggles hop selection for the
+  dedicated graph. Right-clicking an IP, PTR, or ASN value in either mini-MTR or
+  full-MTR copies it to the clipboard with a brief visual highlight halo and an
+  anchored `"copied: …"` pop-up right above the click point (held 1 s, then
+  faded out over 1 s). No context menu is shown.
 - Tab strip with each host and elapsed timer; header with pause/resume, inline
   packet-size and DSCP pills to the left of the sampling interval controls, and
   MTR toggle. Tabs can be reordered by dragging them left or right; the new
   order is restored next launch. Empty titlebar space stays draggable on the
   first click even when the fresh launcher auto-focuses the host input field.
   No separate run-state badge or persistent loss readout; headless status still
-  reports ticks, active hops, target loss, last and average RTT, and history
-  state.
-- Pause/resume without losing history; interval, packet-size, and DSCP changes
-  take effect on the next tick (intervals are recorded as metadata).
+  reports ticks, active hops, target loss, and last and average RTT.
+- Pause/resume without losing in-memory history; interval, packet-size, and DSCP
+  changes take effect on the next tick.
 - Complete keyboard control: pause, close tab, reset, presets, theme, interval,
   help, host-field focus and submit. Every control has a visible label or help
   entry; color is never the only carrier of meaning.
@@ -165,42 +164,34 @@ enough to hand someone as a single executable.
 - `--exit-after-ms` is an explicit deadline (the default 1500 ms alone never
   closes an interactive window); `--screenshot` uses it.
 - A GUI tab appears immediately; monitor startup failures appear in the tab
-  instead of blocking creation. Headless, replay, and demo runs start eagerly.
+  instead of blocking creation. Headless and demo runs start eagerly.
 - A normal GUI run saves changed display settings and the current live tab
   targets and restores them next launch. Only preferences, window geometry, tab
-  order, and each tab's target, selected hop, interval, and MTR choice are
-  stored; never measurements. Invalid values fall back to defaults; explicit
-  flags/target override saved state; replay, demo, screenshot, and headless
-  skip the file.
+  order, and each tab's target, selected hop, interval, packet size, DSCP, and
+  MTR choice are stored; never measurements. Invalid values fall back to
+  defaults; explicit flags/target override saved state; demo, screenshot, and
+  headless skip the file.
   Restore defaults resets display/timeframe/zoom/window/MTR state, keeps
   monitors running, persists the reset, and leaves per-tab intervals unchanged.
 
-### History and replay
+### Memory-only retention
 
-- History is opt-in and append-only with checksummed blocks. Only an explicit
-  `--history <path>` creates a file; `--no-save` forces memory-only, an existing
-  path is an error, and GUI-added tabs are always memory-only. Never overwrite.
-- A crash may lose at most a few seconds and the file remains readable through
-  its last valid block; normal shutdown finishes cleanly. Default cap 512 MiB
-  (16..4096 MiB); at the cap, stop recording, finish the file, show a persistent
-  banner, and keep monitoring in memory.
-- Replay opens with `--replay`, a `.mtrg` first argument, or by dropping a file
-  on the executable/shortcut. It sends no packets and never writes the source.
-- In-memory scrollback retains up to 7 days or 96 MiB per host, whichever comes
-  first; faster cadences retain less. Older samples need an explicit recording.
-  A torn tail loads all complete blocks, reports "history truncated at …", and
-  never panics.
-- Recording failures degrade to memory-only with an actionable toast/indicator;
-  monitoring never stops. Screenshots happen only on explicit request.
+- Probe data is strictly memory-only and is never written to disk.
+- In-memory scrollback retains up to 7 days or 128 MiB per host, whichever comes
+  first. At 1 s that holds a full 7 days (604,800 ticks) for both 30 hops
+  (76 B/tick, ~43.8 MiB) and 64 hops (144 B/tick, ~83.1 MiB). Even in the
+  worst-case RAM state (64 hops at 100 ms = 10 ticks/s), 128 MiB holds 932,067
+  ticks (25.9 h, > 24 h). Faster cadences retain less than 7 days.
+- Screenshots happen only on explicit request (`--screenshot`, create-new).
 
 ### Headless and automation
 
 - `--headless` needs no display and prints a compact status line at most once per
   second (or once per interval when slower). A target or `--demo` is required;
   no target is a usage error (exit 2).
-- `--duration-secs` exits cleanly after N seconds, finalizing history. Exit
-  codes: 0 clean, 1 fatal, 2 usage. A never-resolved target at the deadline is a
-  runtime error; SIGINT/SIGTERM still exits 0.
+- `--duration-secs` exits cleanly after N seconds. Exit codes: 0 clean, 1 fatal,
+  2 usage. A never-resolved target at the deadline is a runtime error;
+  SIGINT/SIGTERM still exits 0.
 - `--screenshot` writes one valid, non-blank PPM with create-new semantics,
   never overwrites, and works without a window manager.
 - `--version`, `--help`, machine-greppable errors, no interactive prompts, and
@@ -237,10 +228,9 @@ are in `ARCHITECTURE.md` §8 and `README.md`.
 
 | Platform | Status | Notes |
 |---|---|---|
-| Windows 10/11 x86-64 | Primary | Native GUI, no admin/UAC/service/raw sockets |
-| Linux x86-64 (glibc) | Supported for test/ops | X11 GUI, unprivileged ICMP only |
+| Windows 10/11 x86-64 | Primary | Native GUI, IPv4 & IPv6, no admin/UAC/service/raw sockets |
+| Linux x86-64 (glibc) | Supported for test/ops | X11 GUI, IPv4 & IPv6, unprivileged ICMP only |
 | macOS | Out of scope v1 | |
-| IPv6 | Out of scope v1 | |
 
 Automated visual tests render on a private Xvfb display rather than an active
 desktop session.
@@ -279,7 +269,6 @@ machines.
 | P-7 | Process memory, 7 days at 1 s, 64 hops | < 144 MiB RSS |
 | P-7a | Eight tabs, 7 days at 1 s, 30 hops | < 512 MiB RSS |
 | P-7b | Eight tabs, 7 days at 1 s, 64 hops | < 896 MiB RSS |
-| P-8 | History growth | ≤ 200 bytes per tick |
 | P-9 | Startup to window (excluding DNS) | < 1.5 s |
 | P-10 | Clean shutdown, all tabs concurrent | < 3 s total |
 | P-11 | Packet load | Exactly one echo per active hop per interval per monitored tab; no retries within a tick |
@@ -302,24 +291,23 @@ resource exhaustion.
   never a panic, allocation blow-up, or out-of-bounds read.
 - **S-4 Overflow-safe arithmetic.** Timestamps, counts, and offsets use
   checked/saturating operations; release builds keep overflow checks.
-- **S-5 Everything is bounded.** Queues, rings, caches, tabs, history files,
-  resolver state, and replay allocations all have hard caps derived from
-  validated limits.
+- **S-5 Everything is bounded.** Queues, rings, caches, tabs, UI state files,
+  and resolver state all have hard caps derived from validated limits.
 - **S-6 Failures are contained.** Worker panics are caught, logged, and surfaced
   as degraded state; lock poisoning is recovered. No `unwrap`/`expect` on
   external input, I/O, or locks. Panics are reserved for proven internal
   invariants, and the UI never blocks on an unbounded operation.
 - **S-7 Shutdown is deterministic.** Stop flag, wake workers, join within the
-  probe timeout, finish requested history. All tabs stop concurrently under one
-  worker budget, and best-effort DNS may be abandoned.
+  probe timeout. All tabs stop concurrently under one worker budget, and
+  best-effort DNS may be abandoned.
 
 ## 10. Security requirements
 
-Assets: the user's machine, network metadata, and recorded-session integrity.
+Assets: the user's machine and network metadata.
 Adversaries: a malicious or broken network path (crafted ICMP, spoofed replies,
-DNS answers), a malicious `.mtrg` file, and a local unprivileged attacker on the
-same account. Out of scope: kernel compromise, root/admin attackers, physical
-access, and running untrusted code with elevated privileges.
+DNS answers) and a local unprivileged attacker on the same account. Out of
+scope: kernel compromise, root/admin attackers, physical access, and running
+untrusted code with elevated privileges.
 
 - **SEC-1 No elevation.** Windows never requests admin/UAC or uses raw sockets;
   Linux never uses setuid, capabilities, root, or raw sockets. Permission
@@ -334,31 +322,26 @@ access, and running untrusted code with elevated privileges.
   bytes, no controls, no URLs, no leading `-`). Resolved addresses are recorded
   and displayed; a DNS change grants no privileges. PTR text is display-only
   with control characters stripped.
-- **SEC-5 File safety.** History and screenshots use explicit paths and
-  create-new semantics; there is no automatic history path. The settings/tab
-  file is the only automatic disk output, contains no measurements, is bounded
-  and validated, and is replaced without clobbering a good copy. Replay is
-  read-only. Validate magic, version, lengths, checksums, hop counts, and
-  timestamps; cap loaded ticks.
+- **SEC-5 File safety.** Screenshots use explicit paths and create-new
+  semantics. The settings/tab file (`ui-state.conf`) is the only automatic disk
+  output, contains no measurements, is bounded and validated, and is replaced
+  without clobbering a good copy. Probe data is never written to disk.
 - **SEC-6 No secrets.** No credentials, environment dumps, or payload contents.
   Logs contain only target, addresses, errors, and paths.
-- **SEC-7 Local-only.** Session data is written only on explicit request, stays
-  where the user puts it, and is never uploaded, synced, or reported.
+- **SEC-7 Local-only.** Probe data stays strictly in memory and is never
+  uploaded, synced, or reported.
 - **SEC-8 Supply chain.** Empty dependency graph, committed lockfile, locked
   builds, no build scripts, no vendored binaries; CI verifies the dependency
   tree and the Windows import table.
 - **SEC-9 Least surprise.** No automatic overwrite, delete, or system
-  configuration change; history is append-only while recording.
-- **SEC-10 Resource DoS.** Enforce interval, hop, tab, memory, disk, DNS-cache,
-  and file-block bounds before allocating or parsing.
+  configuration change.
+- **SEC-10 Resource DoS.** Enforce interval, hop, tab, memory, DNS-cache, and
+  state-file bounds before allocating or parsing.
 
 ## 11. Reliability and data integrity
 
-- History is append-only, self-describing, and checksummed; a torn tail is
-  discarded on load.
 - Wall-clock time is for display; cadence follows a monotonic clock. Backward
-  jumps are clamped forward and recorded so the graph stays monotonic.
-- Recording failure degrades to memory-only with an actionable banner.
+  jumps are clamped forward and logged so the graph stays monotonic.
 - DNS failure keeps the last known address, exposes stale state, and retries
   periodically.
 - Probe failures are data: timeout, unreachable, and no-response are recorded
@@ -373,11 +356,9 @@ MTRgraph reveals the target and intermediate hop addresses to the destination
 network; that is inherent to traceroute. The UI and docs must make this
 obvious. The tool contacts only the target's DNS resolver, the reverse-DNS
 resolver, Team Cymru's origin-ASN DNS service (public responders only, while
-reverse lookups are enabled), and the monitored address. Session files contain
-those addresses, timings, and the target name; they are written only on explicit
-`--history`, use the user's default permissions, and never leave the machine
-automatically. `--no-rdns` removes reverse and ASN lookups; `--no-save` forces
-memory-only. The settings/tab file contains no measurements. See
+reverse lookups are enabled), and the monitored address. Probe data is strictly
+memory-only and never leaves the machine or hits disk. `--no-rdns` removes
+reverse and ASN lookups. The settings/tab file contains no measurements. See
 `docs/SECURITY.md` for the full model.
 
 ## 13. Testing and acceptance
@@ -385,13 +366,12 @@ memory-only. The settings/tab file contains no measurements. See
 The authoritative test matrix is `docs/TESTING.md`. Acceptance requires the
 relevant checks to pass with raw output reported, never summary-only claims.
 
-- **Unit and integration (Linux, no external network):** history
-  round-trip/corruption, ICMP parsing/fuzz, statistics, timeline aggregation and
-  eviction, CLI validation, time formatting, headless end-to-end, and headless
-  canvas rendering at the reference sizes with non-blank/theme/loss assertions
-  and event-storm safety.
-- **Performance (release):** frame p95, 7-day aggregation, pan reuse, history
-  throughput, ring accounting, and replay peak.
+- **Unit and integration (Linux, no external network):** ICMP parsing/fuzz,
+  statistics, timeline aggregation and eviction, CLI validation, time
+  formatting, headless end-to-end, and headless canvas rendering at the
+  reference sizes with non-blank/theme/loss assertions and event-storm safety.
+- **Performance (release):** frame p95, 7-day aggregation, pan reuse, and ring
+  accounting.
 - **Platform verification:** Linux native/headless/Xvfb screenshots; Windows
   cross-build, no-console subsystem and system-DLL-only import checks, Wine UI
   smoke checks on Linux, and manual runtime verification on native Windows for

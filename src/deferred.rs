@@ -10,7 +10,6 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -36,7 +35,6 @@ struct DeferredInfo {
     dscp: u8,
     ip_version: IpVersion,
     max_hops: u8,
-    history_path: Option<PathBuf>,
     started_unix_ms: u64,
 }
 
@@ -49,7 +47,6 @@ impl DeferredInfo {
             dscp: config.dscp,
             ip_version: config.ip_version,
             max_hops: config.max_hops,
-            history_path: config.history_path.clone(),
             started_unix_ms: wall_ms(),
         }
     }
@@ -207,7 +204,6 @@ impl DeferredSource {
         snapshot.max_hops = self.info.max_hops;
         snapshot.started_unix_ms = self.info.started_unix_ms;
         snapshot.now_unix_ms = wall_ms().max(self.info.started_unix_ms);
-        snapshot.history_path.clone_from(&self.info.history_path);
         snapshot.generation = self.generation();
         if let Some(error) = self.error() {
             snapshot.state = RunState::Stopped;
@@ -358,13 +354,6 @@ impl MonitorSource for DeferredSource {
         }
     }
 
-    fn history_path(&self) -> Option<PathBuf> {
-        match self.source() {
-            Some(source) => source.history_path(),
-            None => self.info.history_path.clone(),
-        }
-    }
-
     fn stop(&self) {
         if self.stop_requested.swap(true, Ordering::SeqCst) {
             return;
@@ -387,10 +376,6 @@ impl MonitorSource for DeferredSource {
                 source.stop();
             }
         }
-    }
-
-    fn is_replay(&self) -> bool {
-        false
     }
 }
 
@@ -465,17 +450,9 @@ mod tests {
             Ok(())
         }
 
-        fn history_path(&self) -> Option<PathBuf> {
-            None
-        }
-
         fn stop(&self) {
             self.stopped.store(true, Ordering::Relaxed);
             self.stops.fetch_add(1, Ordering::Relaxed);
-        }
-
-        fn is_replay(&self) -> bool {
-            false
         }
     }
 
@@ -487,7 +464,6 @@ mod tests {
             packet_size: crate::config::DEFAULT_PACKET_SIZE,
             dscp: crate::config::DEFAULT_DSCP,
             ip_version: crate::config::IpVersion::Auto,
-            history_path: None,
             started_unix_ms: 1_000,
         }
     }

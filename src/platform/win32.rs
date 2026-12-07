@@ -1361,7 +1361,6 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use crate::model::{MonitorSource, Snapshot, ViewData};
@@ -1390,15 +1389,7 @@ mod tests {
             Ok(())
         }
 
-        fn history_path(&self) -> Option<PathBuf> {
-            None
-        }
-
         fn stop(&self) {}
-
-        fn is_replay(&self) -> bool {
-            false
-        }
     }
 
     fn app_at_scale(scale: u32) -> UiApp {

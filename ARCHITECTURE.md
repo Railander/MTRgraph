@@ -2,14 +2,14 @@
 
 This is the implementation map for the requirements in `PURPOSE.md`. It is
 descriptive, not aspirational: if the code and this document disagree, one of
-them is a bug. File-format details live in `docs/FORMAT.md`; security analysis
-lives in `docs/SECURITY.md`; test commands live in `docs/TESTING.md`.
+them is a bug. Security analysis lives in `docs/SECURITY.md`; test commands
+live in `docs/TESTING.md`.
 
 ## 1. Shape of the program
 
 One process, one UI thread, and up to eight independent monitors (one per GUI
 tab). The UI owns the tab strip, the host-entry field, and the active tab; each
-tab owns a `MonitorSource` (a live `Monitor` or a replay session):
+tab owns a `MonitorSource` (a live `Monitor`, `DeferredSource`, or demo source):
 
 ```
                     ┌──────────────────────────────────────────────┐
@@ -33,12 +33,12 @@ Each monitor is an independent instance of the original one-target shape:
                     ┌──────────────────────────────┐
                     │ Monitor (shared state)       │
                     │ stats, route, packed ring    │
-                    └──▲───────────▲───────────┬───┘
-        results        │           │           │ bounded queue
-                    ┌──┴───┐   ┌───┴────┐  ┌───▼──────────┐
-                    │hop 1 │…  │hop N   │  │history writer│──▶ .mtrg
-                    │probe │   │probe   │  │ (opt-in)     │
-                    └──▲───┘   └───▲────┘  └──────────────┘
+                    └──▲───────────▲───────────────┘
+        results        │           │
+                    ┌──┴───┐   ┌───┴────┐
+                    │hop 1 │…  │hop N   │
+                    │probe │   │probe   │
+                    └──▲───┘   └───▲────┘
                        │ tick plan │
                     ┌──┴───────────┴───┐        ┌────────────┐
                     │ scheduler        │        │ collector  │
@@ -55,13 +55,7 @@ Each monitor is an independent instance of the original one-target shape:
   tick.
 - **Collector** assembles exactly one `Tick` per tick id. It waits for all
   active hop results or the deadline, fills missing results as timeouts,
-  updates statistics/route, appends to the packed ring, and—only when
-  recording is enabled—hands the tick to the history writer. It never blocks
-  on disk.
-- **History writer** exists only after an explicit `--history`. It owns the
-  file, drains a bounded queue, flushes each tick, fsyncs every 30 s, and
-  finalizes on stop. If the queue is full or the file cap is reached,
-  recording stops with an error while monitoring continues.
+  updates statistics/route, and appends to the bounded in-memory packed ring.
 - **UI thread** owns the tabs and checks every tab's generation at 20–30 Hz. It
   clones a small `Snapshot` and computes a `ViewData` (per-pixel aggregates)
   only when that tab's visible range or data changed. Drawing is pure software
@@ -70,8 +64,8 @@ Each monitor is an independent instance of the original one-target shape:
   follow state, and scroll offsets; it does not restart or re-read the other
   monitors. A tab opened from the GUI gets a `DeferredSource` so endpoint and
   worker creation happens on a named background thread while the window shows
-  a resolving tab; headless, replay, and demo startup stay eager so failures
-  and screenshots are deterministic. Closing a tab while that thread is still
+  a resolving tab; headless and demo startup stay eager so failures and
+  screenshots are deterministic. Closing a tab while that thread is still
   starting joins it and re-checks the published source, so a monitor published
   after the stop flag cannot escape shutdown.
 
@@ -83,7 +77,7 @@ No engine path waits on the UI, DNS, or disk. No UI path waits on a probe.
 src/main.rs            argument parsing → optional initial tab, host factory,
                        headless loop or GUI loop, exit codes; #![deny(unsafe_code)]
 src/lib.rs             module wiring; #![deny(unsafe_code)]
-src/config.rs          constants, limits, MonitorConfig, 96 MiB ring budget
+src/config.rs          constants, limits, MonitorConfig, 128 MiB ring budget
 src/model.rs           Tick, Route, Snapshot, HopSnapshot, ViewData, RunState
 src/cli.rs             manual, strict argument parser; usage text; host validation
 src/probe/mod.rs       Probe trait, ProbeOutcome, ProbeStatus, open()
@@ -91,15 +85,13 @@ src/probe/linux.rs     unprivileged ICMP/ICMPv6 ping sockets (unsafe, allowliste
 src/probe/windows.rs   IcmpSendEcho + Icmp6SendEcho2 (unsafe, allowlisted)
 src/probe/demo.rs      synthetic per-hop probe for tests (not used by engine demo)
 src/engine.rs          Monitor (one per tab), scheduler, workers, collector,
-                       demo engine, replay, optional history setup
+                       demo engine
 src/stats.rs           per-hop accumulators, loss/stddev/jitter, scale helper
 src/timeline.rs        packed bounded ring + per-pixel aggregation + focus window stats
-src/history.rs         .mtrg v3 writer/reader (v1/v2 backward-compatible)
 src/resolve.rs         dual-stack target DNS thread, PTR + ASN caches and bounded workers
-src/whois.rs           zero-dep bounded TCP:43 WHOIS lookup client (1 referral max)
 src/state.rs           persisted UI settings and live tab targets (no measurements)
 src/timefmt.rs         civil date math, UTC/local formatting
-src/util.rs            poison-recovering locks, wall clock, RTT conversion, CRC-32
+src/util.rs            poison-recovering locks, wall clock, RTT conversion, target chars
 src/deferred.rs        background monitor startup for freshly opened GUI tabs
 src/i18n.rs            one bilingual English/Portuguese string table + formatters
 src/ui/mod.rs          UiApp: tabs, empty launcher, host input, state machine,
@@ -111,7 +103,7 @@ src/ui/font.rs         embedded vector glyphs, hinted rasterizer, text drawing
 src/ui/font_outlines.rs ASCII 32..=126 and Brazilian Portuguese accent outlines
 src/ui/theme.rs        dark/light palettes and metrics
 src/ui/graph.rs        axes, lanes, aggregation rendering, loss fills, markers
-src/ui/table.rs        statistics table (split + MTR view), chrome, toast
+src/ui/table.rs        statistics table (split + MTR view), chrome, toast, copy popup
 src/ui/screenshot.rs   PPM writer (create-new; refuses to overwrite)
 src/platform/mod.rs    run_gui dispatch, local time, randomness, Ctrl-C
 src/platform/win32.rs  window, GDI blit, input (unsafe, allowlisted)
@@ -136,8 +128,8 @@ through safe `std::fs`/`std::io`). The remaining categories are:
 - `sys.rs`: local-time conversion, signal/console handling, parent-console
   attachment, `BCryptGenRandom` on Windows, and `getnameinfo`.
 
-No `unsafe` exists in the engine, timeline, history format, model, settings,
-i18n, or UI drawing code.
+No `unsafe` exists in the engine, timeline, model, settings, i18n, or UI
+drawing code.
 
 ## 3. Data model
 
@@ -166,10 +158,9 @@ pub struct HopSnapshot { ttl, addr, name, sent, recv, loss_pct,
                          jitter_ms, route_changes, alternates }
 
 pub struct Snapshot { target, resolved, transport, state, interval_ms,
-                      max_hops, started_unix_ms, now_unix_ms, ticks,
-                      active_hops, route_len, hops, span, recent_loss_pct,
-                      history_path, history_bytes, history_error,
-                      resolution_error, generation }
+                      packet_size, dscp, ip_version, max_hops, started_unix_ms,
+                      now_unix_ms, ticks, active_hops, route_len, hops, span,
+                      recent_loss_pct, resolution_error, route_events, generation }
 ```
 
 Conventions:
@@ -361,24 +352,22 @@ tests hermetic and fast.
 - `Timeline` packs each tick into three parallel `VecDeque`s: timestamps,
   active masks, and a flat RTT stride of `max_hops` slots. A retained tick
   costs `16 + 2 × max_hops` bytes: 76 B at 30 hops and 144 B at 64, not the
-  144-byte `Tick` value. The hard per-host budget is 96 MiB
+  144-byte `Tick` value. The hard per-host budget is 128 MiB
   (`RING_BUDGET_BYTES`) and time retention is `--retain-hours` (1–168).
-  Capacity is `min(retain / interval, 96 MiB / tick_bytes)`, always at least
+  Capacity is `min(retain / interval, 128 MiB / tick_bytes)`, always at least
   one tick, and all three rings are allocated up front at that bounded
   capacity so a normal fill never reallocates or copies rows.
 - At 1 s, 7 days is 604,800 ticks for both hop counts: 45,964,800 B (about
-  43.8 MiB) at 30 hops and 87,091,200 B (about 83 MiB) at 64 hops. Faster
+  43.8 MiB) at 30 hops and 87,091,200 B (about 83.1 MiB) at 64 hops. Faster
   cadences hit the byte cap first: at 30 hops, 500 ms still covers 7 days
-  (about 91.9 MB), 250 ms covers about 3.8 days, and 100 ms about 1.5 days;
-  at 64 hops, 500 ms covers about 4.0 days, 250 ms about 2.0 days, and 100 ms
-  about 19.4 h. The UI must describe this as "up to 7 days, with a hard
-  per-host memory cap", never as 7 days guaranteed at every cadence.
+  (about 87.7 MiB), 250 ms covers about 5.1 days, and 100 ms about 49.1 h;
+  at 64 hops, 500 ms covers about 5.4 days, 250 ms about 2.7 days, and 100 ms
+  about 25.9 h (> 24 h even in the worst possible RAM state). The UI must
+  describe this as "up to 7 days, with a hard per-host memory cap", never as 7
+  days guaranteed at every cadence.
 - `set_cadence` recomputes capacity after an interval change. A shorter
-  interval may grow the rings once, still inside the 96 MiB budget; a longer
+  interval may grow the rings once, still inside the 128 MiB budget; a longer
   interval shrinks only the live length and keeps the allocation.
-- Replay calls `Timeline::adopt` with already-validated ticks. Adoption trims
-  to the retention window and capacity first, then reserves only the rows it
-  will keep; a short recording therefore does not reserve the full live ring.
 - `view(t0, t1, width)` first binary-searches the sorted timestamps for
   `t0`, then uses one pass over ticks in `[t0, t1)`:
   `col = ((t - t0) as u128 * width as u128 / (t1 - t0)) as usize`, clamped.
@@ -409,82 +398,40 @@ tests hermetic and fast.
   the previous successful reply through the next one, so loss is a band rather
   than a 1px mark.
 
-## 7. History and replay
+## 7. Persisted UI state
 
-- The file is append-only, CRC-protected, and self-describing; format in
-  `docs/FORMAT.md`. Writer and reader are streaming; no serialization crate.
-- The writer reserves 64 bytes for the END block so a file never exceeds the
-  configured cap by more than the header/END allowance. A cap smaller than the
-  128-byte header plus that reservation is rejected before a file is created.
-- History is opt-in. Only an explicit `--history <path>` starts a writer;
-  `--no-save` and failure to create the file leave the session memory-only.
-  Without a path the engine does not resolve a state directory, create one, or
-  spawn a writer thread. With a writer, the collector sends ticks over a
-  bounded `mpsc::sync_channel`; a missing writer simply drops the messages.
-  Each block's 16-byte header and payload are assembled in one stack buffer and
-  written with a single `write_all`; `sync_all` runs at most every 30 s, so a
-  tick costs one write rather than two. Persisted UI settings and tab targets
-  are a separate, measurement-free file handled by the UI (see §7.1), not by
-  the engine or history writer.
-- `HistoryWriter::create_with_cap(path, &meta, max_bytes)` creates the file
-  with `create_new` at the user-supplied path. A missing parent, an existing
-  path, or any other creation error is stored in shared state and surfaced in
-  a status toast; monitoring continues in memory. GUI-created tabs always pass
-  `history_path: None, no_save: true`, so `--history` covers only the initial
-  CLI tab.
-- The reader validates timestamps across block kinds, not just ticks. Ticks
-  must strictly increase; a ROUTE, INTERVAL, or END block may match the
-  high-water mark or trail it by at most 1 ms; anything further back is
-  treated as a truncated tail at that block. Reads are bounded by the file
-  length observed at open so a growing source cannot extend a replay
-  indefinitely. This keeps a replay's tick and event timelines consistent
-  without accepting arbitrary reordering.
-- A header target containing control characters is rejected; non-ASCII names
-  remain valid display data.
-- Replay uses `Monitor::replay(path, retain_hours)`: `HistoryReader::open`
-  validates the header, then `load` reserves the tick deque from the validated
-  file length (capped by retention and the replay limit) and returns a bounded
-  `LoadedHistory` with `ticks`, `events`, `truncated_at`, and
-  `trailing_bytes`. The scanner reuses one 1 KiB payload scratch for the whole
-  file and reads through a 256 KiB buffer; TICK slots are parsed with exact
-  2-byte chunks. The final route is
-  the last ROUTE event (with later interval events applied), and the current
-  lanes come from that route rather than from a timeout-only final tick, so
-  lane labels survive a trailing run of losses. `state = Replay`; no worker
-  threads. A truncated tail is reported, not fatal. The source file is opened
-  read-only.
-
-### 7.1 Persisted UI state
+Monitoring probe data is strictly memory-only; no tick, RTT, loss, or route
+data is ever written to disk.
 
 - `state.rs` owns `ui-state.conf`, a small UTF-8 `key=value` file in the
   per-user roaming configuration directory: `%APPDATA%\MTRgraph` on Windows,
   `$XDG_CONFIG_HOME/mtrg` or `$HOME/.config/mtrg` on Unix. It stores theme,
-  language, font pixel height, UI scale percentage, split fractions, the last
-  integer timeframe, the client-area window size, the validated target of every
-  live tab in tab-strip order, the active tab index, each tab's selected hop (a
-  zero-based index or an explicit no-hop choice), each tab's sampling interval,
-  and each tab's MTR-view choice. It never stores ticks, RTTs, loss, routes,
-  history records, screenshots, or per-tab measurements.
+  IP protocol preference, language, font pixel height, UI scale percentage,
+  split fractions, the last integer timeframe, the client-area window size, the
+  validated target of every live tab in tab-strip order, the active tab index,
+  each tab's selected hop (a zero-based index or an explicit no-hop choice),
+  each tab's sampling interval, packet size, DSCP, and MTR-view choice. It never
+  stores ticks, RTTs, loss, routes, screenshots, or per-tab measurements.
 - The first line is `mtrg-ui-state 1`; unknown keys, malformed lines, invalid
   hosts, and out-of-range values are ignored. Reads are capped at 64 KiB,
   tabs at `ui::MAX_TABS` (8), and every host must pass
   `cli::validate_target`. `tab_selected=<index|none>`,
-  `tab_interval=<100..=10000 ms>`, and `tab_mtr=<0|1>` follow their `tab` line:
+  `tab_interval=<100..=10000 ms>`, `tab_packet_size=<16..=1472>`,
+  `tab_dscp=<0..=63>`, and `tab_mtr=<0|1>` follow their `tab` line:
   `none` restores the multi-hop view, a valid index is clamped to the restored
-  route, and an omitted line keeps the normal default (target/last hop, launch
-  interval, or the legacy global `mtr_only`) so older files remain compatible.
-  Missing, oversized, non-UTF-8, or wrong-version files fall back to defaults
-  rather than failing startup.
+  route, and an omitted line keeps the normal default so older files remain
+  compatible. Missing, oversized, non-UTF-8, or wrong-version files fall back to
+  defaults rather than failing startup.
 - Saves go to a process-unique temporary file created with `create_new` in the
   destination directory and are atomically renamed over the previous file
   (retrying briefly on transient Windows sharing locks without deleting the
   existing file first). The parent directory is created if absent. A write
   failure leaves the previous file intact and is reported once after shutdown;
   monitoring is unaffected.
-- Only an ordinary live GUI run loads or saves this file. Replay, demo,
-  screenshot, and headless runs skip it so their output stays deterministic.
-  An explicit CLI target opens only that tab; otherwise a no-argument GUI run
-  restores the saved live tabs. Explicit `--theme`, `--lang`, and `--ui-scale`
+- Only an ordinary live GUI run loads or saves this file. Demo, screenshot, and
+  headless runs skip it so their output stays deterministic. An explicit CLI
+  target opens only that tab; otherwise a no-argument GUI run restores the saved
+  live tabs. Explicit `--theme`, `--lang`, `--ip-version`, and `--ui-scale`
   override the saved values. Changes are debounced for 600 ms and flushed on
   `UiApp::stop_all`, which also runs from `UiApp::drop`.
 - Restored tabs are created through the same `HostFactory` as manual host
@@ -748,9 +695,11 @@ pub trait MonitorSource: Send + Sync {
     fn generation(&self) -> u64;
     fn set_paused(&self, paused: bool);
     fn set_interval(&self, interval_ms: u64) -> Result<(), String>;
-    fn history_path(&self) -> Option<PathBuf>;
+    fn set_packet_size(&self, packet_size: u16) -> Result<(), String>;
+    fn set_dscp(&self, dscp: u8) -> Result<(), String>;
+    fn set_ip_version(&self, ip_version: IpVersion);
+    fn window_stats(&self, t0_ms: u64, t1_ms: u64) -> Option<Vec<WindowHopStats>>;
     fn stop(&self);
-    fn is_replay(&self) -> bool;
 }
 
 // ui/mod.rs
@@ -819,14 +768,12 @@ pub fn run_gui(app: UiApp, width: u32, height: u32) -> std::io::Result<UiApp>;
 pub fn local_civil(unix_ms: u64) -> CivilTime;
 pub fn random_u64() -> u64;
 pub fn install_stop_flag() -> &'static AtomicBool;
-pub fn state_dir() -> std::io::Result<PathBuf>;
 pub fn config_dir() -> std::io::Result<PathBuf>;
 ```
 
 `HostFactory` is supplied by `main`; the UI never constructs a
 `MonitorConfig`. `UiApp::with_factory(None, ...)` opens the empty launcher, and
-`with_factory(Some(...), ...)` opens one initial tab (the CLI target or a
-replay). `UiApp::with_sources` opens zero or more tabs, used to restore the
+`with_factory(Some(...), ...)` opens one initial tab. `UiApp::with_sources` opens zero or more tabs, used to restore the
 live hosts from `ui-state.conf`, applies the aligned `selected_hops` and
 `mtr_only_tabs` entries, and clamps `active_tab` to the number of sources. `UiApp::new` is the no-launcher wrapper for a single source.
 `UiApp::stop_all` first writes any pending settings/tab state, then runs one
@@ -843,9 +790,6 @@ screenshot that is absent or failed is a runtime error, never success.
 `UiApp` owns the canvas size; `run_gui` only resizes the OS surface.
 `platform::config_dir` supplies `ui-state.conf`'s parent directory: Windows
 uses `%APPDATA%\MTRgraph` (roaming) and Unix uses the XDG config directory.
-`platform::state_dir` still resolves the documented local state location, but
-neither history nor UI state calls it: a history file exists only for an
-explicit `--history` path, and that explicit parent must already exist.
 
 ## 9. Platform contracts
 
@@ -918,10 +862,6 @@ explicit `--history` path, and that explicit parent must already exist.
   if the OS call fails.
 - `install_stop_flag() -> &'static AtomicBool`: SIGINT/SIGTERM on Linux,
   console control handler on Windows. Handlers only store to the static atomic.
-- `state_dir()`: `%LOCALAPPDATA%\MTRgraph` or
-  `$XDG_STATE_HOME/mtrg`/`$HOME/.local/state/mtrg`. It is retained as a
-  helper but is not consulted by the default recording path: no directory is
-  created without an explicit `--history`, and that path is used as given.
 - `config_dir()`: `%APPDATA%\MTRgraph` (roaming) or
   `$XDG_CONFIG_HOME/mtrg`/`$HOME/.config/mtrg`. It parents `ui-state.conf`;
   `state::save` creates it on the first normal GUI run and `state::load` never
@@ -931,19 +871,17 @@ explicit `--history` path, and that explicit parent must already exist.
 
 ```
 mtrg [OPTIONS] [HOST]
-mtrg --replay <FILE> [OPTIONS]
 
 --interval-ms <100..10000>     default 1000
 --timeout-ms <50..10000>       default min(1000, interval)
 --max-hops <1..64>             default 30
+--packet-size <16..1472>       default 16
+--dscp <0..63>                 default 0
+--ip-version <auto|ipv4|ipv6>  default auto
 --retain-hours <1..168>        default 168
---history <PATH>               explicit output file (default: memory-only)
---no-save                      do not record (the default; accepted explicitly)
---history-max-mb <16..4096>    default 512
 --no-rdns                      disable reverse-DNS and ASN lookups
 --headless                     no GUI; requires a target; status lines on stdout
 --duration-secs <N>            clean exit after N seconds
---replay <FILE>                view a recorded session, send no packets
 --demo                         synthetic 12-hop session
 --theme <dark|light>           UI theme; default depends on the build (dark)
 --lang <en|ptbr>               UI language; default depends on the build
@@ -953,17 +891,14 @@ mtrg --replay <FILE> [OPTIONS]
 --help, --version
 ```
 
-- With no target and no replay file, GUI mode opens the empty host launcher.
-  `--headless` and `--history` still require a target (or `--demo`); without
-  one they are usage errors (exit 2). `--screenshot` without a target captures
-  the launcher.
+- With no target, GUI mode opens the empty host launcher (or restores saved live
+  tabs from `ui-state.conf`). `--headless` requires a target (or `--demo`);
+  without one it is a usage error (exit 2). `--screenshot` without a target
+  captures the launcher.
 
 - Manual parser only; no external crates. Unknown flags, missing values, and
   out-of-range values exit 2 with a one-line error and usage hint.
-- A single positional path ending in `.mtrg` is treated as `--replay`.
-- `--replay` conflicts with probe flags; `--screenshot` conflicts with
-  `--headless`; `--no-save` conflicts with `--history`; `--demo` conflicts
-  with `--replay`.
+- `--screenshot` conflicts with `--headless`.
 - Target validation: the CLI trims nothing, rejects empty, leading `-`,
   >253 bytes, control characters, whitespace, `/`, `\`, `:`, `?`, `#`, `@`,
   URLs. Allows letters, digits, `.`, `-`, `_`, and a `%` zone suffix only if
@@ -1060,16 +995,16 @@ mtrg --replay <FILE> [OPTIONS]
   the last ~200 KiB because the renderer and aggregation are hot; the stripped
   Linux binary is about 1.0 MB and the Windows executable about 0.9 MB.
 
-## 13. Deliberate limitations (v1)
+## 13. Deliberate limitations
 
-- IPv4 only; ICMP echo only; up to eight independent tabs per process. Tabs
+- ICMP/ICMPv6 echo only; up to eight independent tabs per process. Tabs
   are separate monitors, not a combined overview.
-- No disk-backed graph beyond the in-memory retention; older ticks exist only
-  in an explicitly recorded file (if one was requested).
-- Memory retention is up to 7 days with a hard 96 MiB per-host cap, so faster
-  cadences (250 ms and below) retain less than 7 days.
+- Purely memory-only probe data (no disk-backed graph or probe recording).
+- Memory retention is up to 7 days with a hard 128 MiB per-host cap (holding
+  > 24 h even in the worst case of 64 hops at 100 ms), so faster cadences
+  (250 ms and below) retain less than 7 days.
 - Host entry is ASCII-only (no IME), capped at 253 bytes, and there is no
-  window drag-and-drop; a `.mtrg` path still replays from the command line.
+  window drag-and-drop.
 - RTT resolution is 0.1 ms (tenths of a millisecond), saturating at 6553.4 ms.
 - Local time is computed per displayed timestamp.
 - Reverse DNS may be unavailable; the UI falls back to IP addresses.

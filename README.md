@@ -24,11 +24,10 @@ Continuously probe every hop to up to eight hosts and inspect latency, packet lo
 ## Highlights
 
 - **Per-hop timeline graphs & focus-window stats** — Live latency waveforms, red loss bands spanning between replies, dashed route-change markers, and an on-demand focus zoom pane (`ZOOM`) that opens when you drag-select a region on the main graph and recalculates the MTR table strictly over that brushed window (`FOCUS`). When no focus region is selected, the zoom pane collapses completely so the mini-MTR table gets the full height.
-- **Classic MTR table, ECMP, click-to-copy & WHOIS** — Live statistics (`Sent`, `LostP`, `Lost%`, `Avg`, `Min`, `Max`, `StDev`, `Jitter`) with reverse DNS and origin ASN lookup. Click any IP, PTR, or ASN in either the mini-MTR or full-MTR view to copy it to the clipboard with a brief highlight pulse; right-click any hop row for copy/export actions or an inline WHOIS lookup. Multipath (ECMP) hops keep a stable primary address with a hoverable `+N` alternate counter, and the full-window **MTR** view stacks every responder on its own row like `mtr`.
+- **Classic MTR table, ECMP & right-click copy** — Live statistics (`Sent`, `LostP`, `Lost%`, `Avg`, `Min`, `Max`, `StDev`, `Jitter`) with reverse DNS and origin ASN lookup. Left-click any hop row to focus its full graph; right-click any IP, PTR, or ASN in either the mini-MTR or full-MTR view to copy it to the clipboard with a brief highlight pulse and an anchored fading `"copied: …"` pop-up right above the click point. Multipath (ECMP) hops keep a stable primary address with a hoverable `+N` alternate counter, and the full-window **MTR** view stacks every responder on its own row like `mtr`.
 - **Dual-stack IPv4 & IPv6 + configurable probe payload & DSCP** — Full unprivileged IPv4 and IPv6 probing (`Auto`, `IPv4`, or `IPv6` in Settings or `--ip-version`), inline header controls for ICMP payload size (`16–1472 B`) and DSCP/ToS (`0–63`) alongside the sampling interval.
 - **Multi-host tabs** — Run up to eight independent targets in one process with drag-to-reorder tabs, per-tab sampling intervals, packet size, DSCP, MTR toggle, and zoom/scrollback state.
-- **Up to 7 days in RAM, zero disk writes by default** — Packed in-memory ring (`16 + 2 × max_hops` bytes per tick, hard-capped at 96 MiB per host). Scroll back and zoom from 1 minute to 7 days with exact hover readouts.
-- **Opt-in append-only `.mtrg` recordings** — Pass `--history <path>` to record CRC-32–protected blocks that survive crashes and reopen read-only via `--replay` without sending a single packet.
+- **Up to 7 days in RAM, zero probe data on disk** — Packed in-memory ring (`16 + 2 × max_hops` bytes per tick, hard-capped at 128 MiB per host — enough for 7 days at 1 s and over 24 hours even in the worst case of 64 hops at 100 ms). Scroll back and zoom from 1 minute to 7 days with exact hover readouts; probe data is never written to disk.
 - **Unprivileged on Windows & Linux** — Uses Win32 `IcmpSendEcho` / `Icmp6SendEcho2` on Windows (no admin, no UAC, no driver, no service, no raw sockets) and unprivileged `SOCK_DGRAM` ICMP/ICMPv6 ping sockets on Linux.
 - **Zero third-party crates** — Empty `[dependencies]`, no `build.rs`, no proc macros, and a pure software renderer with embedded vector glyph outlines (ASCII + Brazilian Portuguese).
 - **Dark & light themes, EN & PT-BR** — Dark mode by default, first-class light mode, English and Brazilian Portuguese UI, integer UI scaling (`1×` / `2×`), and headless CLI mode for servers and automation.
@@ -41,13 +40,11 @@ Continuously probe every hop to up to eight hosts and inspect latency, packet lo
 mtrg                                                      # Open host launcher (or restore saved tabs)
 mtrg example.com                                          # Monitor a single host
 mtrg 192.0.2.10 --interval-ms 500 --max-hops 20           # Custom cadence and hop limit
-mtrg example.com --history session.mtrg                   # Record an append-only .mtrg capture
-mtrg --replay session.mtrg                                # Inspect a capture offline (read-only)
 mtrg example.com --headless --duration-secs 60            # Headless terminal mode
 mtrg --demo                                               # Deterministic 12-hop synthetic demo
 ```
 
-**Windows:** Download `MTRgraph-windows-x86_64.exe` from [GitHub Releases](https://github.com/Railander/MTRgraph/releases) and double-click it — no installer, no runtime DLLs, and no console window flash (it is linked as a Windows GUI-subsystem binary). Language (English / Brazilian Portuguese) and theme (dark / light) can be switched at any time in Settings. Launching from a terminal still attaches to the parent console for `--headless`, `--help`, and `--version`. Passing or dropping a `.mtrg` file onto the executable opens it in replay mode.
+**Windows:** Download `MTRgraph-windows-x86_64.exe` from [GitHub Releases](https://github.com/Railander/MTRgraph/releases) and double-click it — no installer, no runtime DLLs, and no console window flash (it is linked as a Windows GUI-subsystem binary). Language (English / Brazilian Portuguese) and theme (dark / light) can be switched at any time in Settings. Launching from a terminal still attaches to the parent console for `--headless`, `--help`, and `--version`.
 
 **Linux:** Runs under X11 or XWayland (`libX11.so.6` is loaded dynamically only in GUI mode; `--headless` requires no X11 libraries at all).
 
@@ -78,9 +75,8 @@ mtrg --demo                                               # Deterministic 12-hop
 | **Wheel (zoomed graph)** | Zoom around the cursor inside the active focus window |
 | **Left-drag (main graph)** | Brush-select a focus region (opens the zoom pane and updates table stats to that window); plain click or `Reset` collapses it back out |
 | **Right-drag (main graph)** | Pan through scrollback history (panning back to the right edge resumes live follow) |
-| **Click IP / PTR / ASN** | Copy that cell's value to the clipboard with a brief highlight halo (works in both mini-MTR and full-MTR views) |
-| **Click table row** | Focus a single hop's full latency scale; click again to return to all hops |
-| **Right-click table row** | Open hop context menu (Copy IP/PTR/ASN/row/full table, WHOIS lookup, Focus/Show all hops) |
+| **Left-click table row** | Focus a single hop's full latency scale; click again to return to all hops |
+| **Right-click IP / PTR / ASN** | Copy that value to the clipboard with a brief highlight halo and anchored fading pop-up (works in both mini-MTR and full-MTR views) |
 | **Packet size & DSCP pills** | Click to type or scroll the mouse wheel over `[16 B]` / `[DSCP 0]` left of the interval arrows |
 | **Drag pane dividers** | Resize graph/table splits (intersection drags both axes at once) |
 | **Drag tab** | Reorder tabs in the strip |
@@ -100,13 +96,9 @@ mtrg --demo                                               # Deterministic 12-hop
 | `--dscp <0..63>` | IP DSCP value encoded into `IP_TOS` / `IPV6_TCLASS` (default `0`) |
 | `--ip-version <auto\|ipv4\|ipv6>` | Preferred IP protocol family (default `auto`) |
 | `--retain-hours <1..168>` | In-memory scrollback retention in hours (default `168` / 7 days) |
-| `--history <PATH>` | Record the initial tab to a new `.mtrg` file (create-new; never overwrites) |
-| `--no-save` | Explicitly force memory-only mode (the default) |
-| `--history-max-mb <16..4096>` | Maximum history file size in MiB (default `512`) |
 | `--no-rdns` | Disable reverse-DNS (PTR) and origin-ASN lookups |
 | `--headless` | Run without a GUI window and print compact status lines to stdout |
 | `--duration-secs <N>` | Exit cleanly after `N` seconds |
-| `--replay <FILE>` | Open a recorded `.mtrg` session read-only (no packets sent) |
 | `--demo` | Run a deterministic synthetic 12-hop session |
 | `--theme <dark\|light>` | UI theme (default: saved setting, else `dark`, or `light` with `default-light`) |
 | `--lang <en\|ptbr>` | UI language (default: saved setting, else `en`, or `ptbr` with `default-ptbr`) |
@@ -122,9 +114,9 @@ mtrg --demo                                               # Deterministic 12-hop
 `--headless` prints one startup line, compact periodic status lines (at most once per second), and a final summary on `SIGINT`/`SIGTERM` or `--duration-secs`:
 
 ```text
-mtrg: target=demo resolved=192.0.2.12 transport=DEMO state=LIVE interval_ms=1000 max_hops=30 history=not recording
-state=LIVE ticks=600 active=12 target_loss=20.0% last=26.4ms avg=27.0ms history=off resolution_error=none
-final: state=STOPPED ticks=600 active=12 span=00:09:59 target_loss=20.0% last=26.4ms avg=27.0ms history=off path=not recording resolution_error=none
+mtrg: target=demo resolved=192.0.2.12 transport=DEMO state=LIVE interval_ms=1000 max_hops=30
+state=LIVE ticks=600 active=12 target_loss=20.0% last=26.4ms avg=27.0ms resolution_error=none
+final: state=STOPPED ticks=600 active=12 span=00:09:59 target_loss=20.0% last=26.4ms avg=27.0ms resolution_error=none
 ```
 
 ---
@@ -168,12 +160,12 @@ GitHub Actions (`.github/workflows/ci.yml`) runs formatting, Clippy, tests, the 
 
 ### In-memory ring budget
 
-Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` at 64 hops). Every host tab has a hard **96 MiB** ring cap; effective retention is the smaller of `--retain-hours` and the byte cap:
+Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` at 64 hops). Every host tab has a hard **128 MiB** ring cap; effective retention is the smaller of `--retain-hours` and the byte cap (guaranteed at least 24 hours even in the worst case of 64 hops at 100 ms):
 
 | Max hops | 1000 ms (default) | 500 ms | 250 ms | 100 ms |
 |---:|---|---|---|---|
-| **30 hops** | 7 days (~43.8 MiB) | 7 days (~91.9 MiB) | ~3.8 days | ~1.5 days |
-| **64 hops** | 7 days (~83.0 MiB) | ~4.0 days | ~2.0 days | ~19.4 h |
+| **30 hops** | 7 days (~43.8 MiB) | 7 days (~87.7 MiB) | ~5.1 days | ~49.1 h |
+| **64 hops** | 7 days (~83.1 MiB) | ~5.4 days | ~2.7 days | ~25.9 h |
 
 *Measured on x86-64 Linux: isolated ring RSS at 7d/1s is ~48 MB (30 hops) and ~90 MB (64 hops), plus ~10 MB process/UI overhead. Up to 8 tabs can run concurrently (~380–450 MB at 30 hops/7d, ~700–780 MB at 64 hops/7d).*
 
@@ -181,15 +173,14 @@ Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` a
 
 | File | When created | Contents |
 |---|---|---|
-| `ui-state.conf` | Normal interactive GUI runs only | UI preferences, window size, and open tab hostnames/intervals/MTR view (`%APPDATA%\MTRgraph\ui-state.conf` on Windows; `$XDG_CONFIG_HOME/mtrg/ui-state.conf` or `~/.config/mtrg/ui-state.conf` on Linux). **Never** contains ticks, RTTs, loss, or routes. Skipped in `--demo`, `--replay`, `--screenshot`, and `--headless`. Delete to reset. |
-| `<path>.mtrg` | Only with explicit `--history <path>` | Append-only, CRC-32–protected ticks, route events, and interval changes for the initial CLI tab. Opened with `create_new` (never overwrites). GUI-added tabs are always memory-only. |
+| `ui-state.conf` | Normal interactive GUI runs only | UI preferences, window size, and open tab hostnames/intervals/MTR view (`%APPDATA%\MTRgraph\ui-state.conf` on Windows; `$XDG_CONFIG_HOME/mtrg/ui-state.conf` or `~/.config/mtrg/ui-state.conf` on Linux). **Never** contains ticks, RTTs, loss, or routes. Skipped in `--demo`, `--screenshot`, and `--headless`. Delete to reset. |
 | `<path>.ppm` | Only with explicit `--screenshot <path>` | Single P6 PPM frame. Opened with `create_new` (never overwrites). |
 
 ---
 
 ## Privacy & Safety
 
-- **Minimal network footprint** — Sends only ICMP/ICMPv6 echo requests to your chosen targets, standard forward/reverse DNS queries, origin-ASN DNS TXT queries to Team Cymru (`origin.asn.cymru.com` / `origin6.asn.cymru.com`) for public router IPs only, and on-demand TCP:43 WHOIS lookups only when explicitly clicked. Pass `--no-rdns` to disable both PTR and ASN lookups. No listening sockets, no telemetry, no update checks, no cloud sync.
+- **Minimal network footprint** — Sends only ICMP/ICMPv6 echo requests to your chosen targets, standard forward/reverse DNS queries, and origin-ASN DNS TXT queries to Team Cymru (`origin.asn.cymru.com` / `origin6.asn.cymru.com`) for public router IPs only. Pass `--no-rdns` to disable both PTR and ASN lookups. No listening sockets, no telemetry, no update checks, no cloud sync.
 - **Unprivileged by design** — Windows uses `iphlpapi.dll` (`IcmpSendEcho` / `Icmp6SendEcho2`); Linux uses unprivileged `SOCK_DGRAM` ICMP/ICMPv6 sockets (`net.ipv4.ping_group_range`). Never uses raw sockets, `setuid`, capabilities, or UAC.
 - **Quarantined `unsafe`** — `#![deny(unsafe_code)]` at both crate roots. `unsafe` is permitted only in five OS-boundary modules (`src/probe/{linux,windows}.rs`, `src/platform/{win32,x11,sys}.rs`), each with `SAFETY:` invariants enforced by `scripts/check-unsafe.sh`.
 
@@ -220,7 +211,6 @@ cargo tree --locked          # must list only mtrg
 |---|---|
 | [PURPOSE.md](PURPOSE.md) | Product contract, budgets, safety & security requirements |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Threading model, module map, algorithms, platform loops |
-| [docs/FORMAT.md](docs/FORMAT.md) | Binary `.mtrg` v1 file specification and `ui-state.conf` format |
 | [docs/SECURITY.md](docs/SECURITY.md) | Trust boundaries, threat model, import-table & fuzz invariants |
 | [docs/TESTING.md](docs/TESTING.md) | Test matrix, private-display Xvfb/Wine smoke tests, benchmarks |
 

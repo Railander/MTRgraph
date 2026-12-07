@@ -476,7 +476,7 @@ fn ptr_worker(
 fn sanitize_name(name: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(name.len().min(128));
     for ch in name.chars() {
-        if crate::history::is_disallowed_target_char(ch) {
+        if crate::util::is_disallowed_target_char(ch) {
             continue;
         }
         if cleaned.len() + ch.len_utf8() > 128 {

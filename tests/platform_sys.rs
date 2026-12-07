@@ -6,9 +6,7 @@
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 
-use mtrg::platform::{
-    config_dir, install_stop_flag, local_civil, random_u64, reverse_dns, state_dir,
-};
+use mtrg::platform::{config_dir, install_stop_flag, local_civil, random_u64, reverse_dns};
 
 #[test]
 fn random_values_come_from_a_live_source() {
@@ -80,22 +78,6 @@ fn reverse_dns_is_display_safe() {
         assert!(!name.is_empty());
         assert!(name.chars().count() <= 255);
         assert!(!name.chars().any(char::is_control));
-    }
-}
-
-#[test]
-fn state_directory_has_the_expected_leaf() {
-    if let Ok(path) = state_dir() {
-        assert!(path.is_absolute());
-        let expected = if cfg!(target_os = "windows") {
-            "MTRgraph"
-        } else {
-            "mtrg"
-        };
-        assert_eq!(
-            path.file_name().and_then(std::ffi::OsStr::to_str),
-            Some(expected)
-        );
     }
 }
 

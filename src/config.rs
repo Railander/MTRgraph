@@ -1,7 +1,5 @@
 //! Monitoring limits, defaults, and the validated runtime configuration.
 
-use std::path::PathBuf;
-
 /// Maximum number of hops (TTLs) a trace can probe.
 pub const MAX_HOPS: usize = 64;
 
@@ -96,27 +94,21 @@ pub const MIN_RETAIN_HOURS: u32 = 1;
 /// Largest accepted `--retain-hours` (7 days).
 pub const MAX_RETAIN_HOURS: u32 = 168;
 
-/// Default history file cap in mebibytes.
-pub const DEFAULT_HISTORY_MAX_MB: u64 = 512;
-
-/// Smallest accepted `--history-max-mb`.
-pub const MIN_HISTORY_MAX_MB: u64 = 16;
-
-/// Largest accepted `--history-max-mb`.
-pub const MAX_HISTORY_MAX_MB: u64 = 4096;
-
-/// One mebibyte in bytes.
-pub const MIB_BYTES: u64 = 1024 * 1024;
-
-/// Hard per-host budget for the packed in-memory tick ring (96 MiB).
+/// Hard per-host budget for the packed in-memory tick ring (128 MiB).
 ///
 /// The timeline stores one timestamp, one active mask, and `max_hops` RTT
 /// slots per tick: 76 B at 30 hops and 144 B at 64 hops. Seven days at the
-/// default 1 s cadence therefore needs 45,964,800 B (about 44 MiB) at 30 hops
-/// and 87,091,200 B (about 83 MiB) at 64 hops, both below this cap. Faster
-/// cadences hit the cap first, which deliberately shortens the effective
-/// retention because only whole ticks are stored.
-pub const RING_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+/// default 1 s cadence needs 45,964,800 B (~43.8 MiB) at 30 hops and
+/// 87,091,200 B (~83.1 MiB) at 64 hops. Even in the absolute worst case
+/// (64 hops at the fastest 100 ms cadence = 864,000 ticks/day × 144 B =
+/// 118.65 MiB), 128 MiB retains 932,067 ticks (~25.9 hours > 1 full day).
+pub const RING_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+// Compile-time guarantee: worst-case configuration (MAX_HOPS at MIN_INTERVAL_MS)
+// always retains at least one full day (24 hours = 86,400,000 ms) of samples.
+const _: () = assert!(
+    RING_BUDGET_BYTES / (16 + 2 * MAX_HOPS) >= (24 * 3600 * 1000 / MIN_INTERVAL_MS) as usize
+);
 
 /// Default screenshot/auto-exit deadline in milliseconds.
 pub const DEFAULT_SCREENSHOT_EXIT_MS: u64 = 1500;
@@ -132,12 +124,6 @@ pub const ROUTE_EXPAND_TICKS: u64 = 20;
 
 /// Minimum delay between DNS re-resolution attempts.
 pub const DNS_RETRY_INTERVAL_MS: u64 = 60_000;
-
-/// Bounded history writer queue length, in ticks.
-pub const HISTORY_QUEUE_CAPACITY: usize = 2048;
-
-/// Interval between `fsync` calls on the history file.
-pub const HISTORY_SYNC_INTERVAL_MS: u64 = 30_000;
 
 /// Default window width in physical pixels.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1280;
@@ -180,12 +166,6 @@ pub struct MonitorConfig {
     pub ip_version: IpVersion,
     /// In-memory retention in hours.
     pub retain_hours: u32,
-    /// Explicit history path; `None` keeps the session memory-only.
-    pub history_path: Option<PathBuf>,
-    /// Disable history recording entirely (`--no-save`).
-    pub no_save: bool,
-    /// History file cap in bytes.
-    pub history_max_bytes: u64,
     /// Disable reverse-DNS and ASN lookups.
     pub no_rdns: bool,
     /// Use the deterministic synthetic engine.
@@ -220,9 +200,8 @@ pub(crate) fn effective_timeout_ms(config_timeout_ms: u64, interval_ms: u64) -> 
 /// Clamp a retained-hours request to the documented `1..=168` range.
 ///
 /// The CLI rejects out-of-range values, but a library caller can construct a
-/// [`MonitorConfig`] or call [`crate::engine::Monitor::replay`] directly. The
-/// engine applies this clamp so a direct caller cannot allocate a ring larger
-/// than the documented seven-day maximum.
+/// [`MonitorConfig`] directly. The engine applies this clamp so a direct caller
+/// cannot allocate a ring larger than the documented seven-day maximum.
 pub fn clamp_retain_hours(retain_hours: u32) -> u32 {
     retain_hours.clamp(MIN_RETAIN_HOURS, MAX_RETAIN_HOURS)
 }
@@ -241,9 +220,6 @@ mod tests {
             dscp: DEFAULT_DSCP,
             ip_version: IpVersion::Auto,
             retain_hours: DEFAULT_RETAIN_HOURS,
-            history_path: None,
-            no_save: false,
-            history_max_bytes: DEFAULT_HISTORY_MAX_MB * MIB_BYTES,
             no_rdns: false,
             demo: false,
         }
@@ -257,16 +233,15 @@ mod tests {
         assert_eq!(DEFAULT_MAX_HOPS, 30);
         assert_eq!(DEFAULT_RETAIN_HOURS, 168);
         assert_eq!(MAX_RETAIN_HOURS, 168);
-        assert_eq!(DEFAULT_HISTORY_MAX_MB, 512);
-        assert_eq!(RING_BUDGET_BYTES, 96 * 1024 * 1024);
+        assert_eq!(RING_BUDGET_BYTES, 128 * 1024 * 1024);
         const {
+            // Worst case (64 hops @ 100 ms) must hold at least 24 hours (864,000 ticks).
+            assert!(RING_BUDGET_BYTES / (16 + 2 * MAX_HOPS) >= 864_000);
             assert!(MIN_INTERVAL_MS <= DEFAULT_INTERVAL_MS);
             assert!(DEFAULT_INTERVAL_MS <= MAX_INTERVAL_MS);
             assert!(MIN_TIMEOUT_MS <= DEFAULT_TIMEOUT_MS);
             assert!(DEFAULT_TIMEOUT_MS > 999);
             assert!(DEFAULT_TIMEOUT_MS <= MAX_TIMEOUT_MS);
-            assert!(MIN_HISTORY_MAX_MB <= DEFAULT_HISTORY_MAX_MB);
-            assert!(DEFAULT_HISTORY_MAX_MB <= MAX_HISTORY_MAX_MB);
             assert!(MIN_RETAIN_HOURS <= DEFAULT_RETAIN_HOURS);
             assert!(DEFAULT_RETAIN_HOURS <= MAX_RETAIN_HOURS);
         }

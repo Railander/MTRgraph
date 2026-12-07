@@ -5,7 +5,6 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::path::PathBuf;
 
 pub use crate::config::{IpVersion, MAX_HOPS, NO_REPLY};
 
@@ -188,8 +187,6 @@ pub enum RunState {
     Live,
     /// Sampling paused; existing data remains visible.
     Paused,
-    /// Browsing a recorded session; no probes are sent.
-    Replay,
     /// Monitoring has stopped.
     Stopped,
 }
@@ -201,14 +198,8 @@ impl RunState {
             Self::Resolving => "RESOLVING",
             Self::Live => "LIVE",
             Self::Paused => "PAUSED",
-            Self::Replay => "REPLAY",
             Self::Stopped => "STOPPED",
         }
-    }
-
-    /// Whether this is a recorded-session state.
-    pub fn is_replay(self) -> bool {
-        matches!(self, Self::Replay)
     }
 }
 
@@ -339,12 +330,6 @@ pub struct Snapshot {
     pub span: u64,
     /// Target-hop loss over the recent window, in percent.
     pub recent_loss_pct: f32,
-    /// History file currently being written or replayed.
-    pub history_path: Option<PathBuf>,
-    /// Current history file size in bytes.
-    pub history_bytes: u64,
-    /// Non-fatal recording error shown in the footer.
-    pub history_error: Option<String>,
     /// Non-fatal resolution error shown in the header.
     pub resolution_error: Option<String>,
     /// Chronological route-change events; the engine caps the list.
@@ -373,9 +358,6 @@ impl Default for Snapshot {
             hops: Vec::new(),
             span: 0,
             recent_loss_pct: 0.0,
-            history_path: None,
-            history_bytes: 0,
-            history_error: None,
             resolution_error: None,
             route_events: Vec::new(),
             generation: 0,
@@ -579,14 +561,8 @@ pub trait MonitorSource: Send + Sync {
     /// Update the preferred IP protocol family for hostname resolution.
     fn set_ip_version(&self, _ip_version: IpVersion) {}
 
-    /// Path of the current history file, if recording or replaying.
-    fn history_path(&self) -> Option<PathBuf>;
-
-    /// Stop sampling and finalize recording. Idempotent.
+    /// Stop sampling. Idempotent.
     fn stop(&self);
-
-    /// Whether this monitor is replaying a file.
-    fn is_replay(&self) -> bool;
 }
 
 #[cfg(test)]

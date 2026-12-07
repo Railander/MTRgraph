@@ -82,45 +82,6 @@ pub fn install_stop_flag() -> &'static AtomicBool {
     &STOP_FLAG
 }
 
-/// Per-user state directory for history files.
-///
-/// Windows: `%LOCALAPPDATA%\MTRgraph`. Unix:
-/// `$XDG_STATE_HOME/mtrg` when it is an absolute path, otherwise
-/// `$HOME/.local/state/mtrg`.
-pub fn state_dir() -> io::Result<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let base = env::var_os("LOCALAPPDATA").ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "LOCALAPPDATA is not set; cannot locate the state directory",
-            )
-        })?;
-        Ok(PathBuf::from(base).join("MTRgraph"))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(base) = env::var_os("XDG_STATE_HOME") {
-            let base = PathBuf::from(base);
-            if !base.as_os_str().is_empty() && base.is_absolute() {
-                return Ok(base.join("mtrg"));
-            }
-        }
-        let home = env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "HOME is not set; cannot locate the state directory",
-                )
-            })?;
-        Ok(PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("mtrg"))
-    }
-}
-
 /// Per-user roaming configuration directory for persisted UI settings.
 ///
 /// Windows: `%APPDATA%\MTRgraph` (the roaming AppData folder). Unix:
@@ -1043,22 +1004,6 @@ mod tests {
             assert!(!name.is_empty());
             assert!(name.chars().count() <= 255);
             assert!(!name.chars().any(char::is_control));
-        }
-    }
-
-    #[test]
-    fn state_directory_has_the_expected_leaf() {
-        if let Ok(path) = state_dir() {
-            assert!(path.is_absolute());
-            let expected = if cfg!(target_os = "windows") {
-                "MTRgraph"
-            } else {
-                "mtrg"
-            };
-            assert_eq!(
-                path.file_name().and_then(std::ffi::OsStr::to_str),
-                Some(expected)
-            );
         }
     }
 

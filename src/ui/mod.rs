@@ -19,8 +19,8 @@ pub mod tabs;
 pub mod theme;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::config::{
@@ -44,18 +44,22 @@ pub const MAX_TABS: usize = 8;
 ///
 /// Closing a tab stops its monitor on a background thread so a blocked probe
 /// cannot freeze the window. Completed threads are reaped every UI tick; this
-/// cap only matters if more than sixteen stops are still running at once (for
-/// example a user closing tabs faster than a disk-bound history writer can
-/// finalize), in which case the oldest is joined before another is spawned.
-/// Without it a long-lived window could accumulate one thread handle per tab
-/// ever closed.
+/// cap only matters if more than sixteen stops are still running at once, in
+/// which case the oldest is joined before another is spawned. Without it a
+/// long-lived window could accumulate one thread handle per tab ever closed.
 const MAX_PENDING_STOPS: usize = 2 * MAX_TABS;
 
 /// How long a transient status toast stays on screen.
 const STATUS_TTL: Duration = Duration::from_secs(5);
 
-/// How long the visual highlight halo around a clicked IP/PTR/ASN cell lasts.
+/// How long the visual highlight halo around a right-clicked IP/PTR/ASN cell lasts.
 const COPY_FLASH_DURATION: Duration = Duration::from_millis(550);
+
+/// How long the anchored copy pop-up stays at full opacity before fading.
+const COPY_POPUP_HOLD: Duration = Duration::from_secs(1);
+
+/// How long the anchored copy pop-up fades out after the hold interval.
+const COPY_POPUP_FADE: Duration = Duration::from_secs(1);
 
 /// Wait this long after the last settings/tab change before writing the state
 /// file, so dragging a divider or typing a font size does not write per frame.
@@ -221,7 +225,7 @@ pub struct UiOptions {
     /// When set, the UI writes pending settings and live tab state here.
     ///
     /// Loading happens in `main` before the UI is constructed; `None` disables
-    /// automatic saving (used by tests, replay, demo, and screenshot modes).
+    /// automatic saving (used by tests, demo, and screenshot modes).
     pub state_path: Option<PathBuf>,
     /// When set, the platform should write one PPM at this path.
     pub screenshot: Option<PathBuf>,
@@ -946,8 +950,6 @@ struct Tab {
     /// source can still have zero hop rows).
     pending_selection: Option<SavedSelection>,
     paused_override: Option<bool>,
-    /// Last history error already shown as a toast for this tab.
-    reported_history_error: Option<String>,
 }
 
 impl Tab {
@@ -989,7 +991,6 @@ impl Tab {
             mtr_only: false,
             pending_selection: None,
             paused_override: None,
-            reported_history_error: None,
         }
     }
 
@@ -1177,9 +1178,7 @@ pub struct UiApp {
     dscp_input_active: bool,
     clipboard_pending: Option<String>,
     copy_flash: Option<(table::CopyFlash, Instant)>,
-    context_menu: Option<table::ContextMenuState>,
-    whois: Option<table::WhoisModalState>,
-    whois_rx: Option<mpsc::Receiver<crate::whois::WhoisResult>>,
+    copy_popup: Option<(table::CopyPopup, Instant)>,
     zoom_pct: u32,
     metrics: Metrics,
     split_x_ratio: f32,
@@ -1340,9 +1339,7 @@ impl UiApp {
             dscp_input_active: false,
             clipboard_pending: None,
             copy_flash: None,
-            context_menu: None,
-            whois: None,
-            whois_rx: None,
+            copy_popup: None,
             zoom_pct,
             metrics,
             split_x_ratio,
@@ -1413,7 +1410,6 @@ impl UiApp {
                     self.drag = None;
                     self.input_active = false;
                     self.input_error = None;
-                    self.context_menu = None;
                     self.blur_probe_inputs();
                     if self.font_input_active {
                         self.font_input_active = false;
@@ -1434,61 +1430,11 @@ impl UiApp {
     /// so switching tabs swaps instantly without waiting for a reload.
     pub fn update(&mut self) -> bool {
         self.reap_stop_threads();
-        let lang = self.lang;
-        let mut history_status: Option<(String, StatusKind)> = None;
         for tab in &mut self.tabs {
             let generation = tab.source.generation();
             if generation != tab.last_generation {
                 tab.refresh(&self.layout);
                 self.needs_redraw = true;
-            }
-            // Recording/replay failures are toast-only. Compare by reference so
-            // steady-state ticks never allocate when a persistent error is set.
-            if tab.snapshot.history_error != tab.reported_history_error {
-                if let Some(error) = tab.snapshot.history_error.as_deref() {
-                    let text = if tab.snapshot.state.is_replay() {
-                        i18n::replay_error(lang, error)
-                    } else {
-                        i18n::recording_stopped(lang, error)
-                    };
-                    history_status = Some((text, StatusKind::Error));
-                }
-                tab.reported_history_error
-                    .clone_from(&tab.snapshot.history_error);
-            }
-        }
-        if let Some((text, kind)) = history_status {
-            self.set_status(text, kind);
-            self.needs_redraw = true;
-        }
-        // Poll an in-flight WHOIS lookup without blocking the UI thread.
-        if let Some(rx) = self.whois_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(result) => {
-                    if let Some(modal) = self.whois.as_mut() {
-                        if modal.ip == result.ip {
-                            modal.server = result.server;
-                            modal.lines = result.lines;
-                            modal.is_error = result.is_error;
-                            modal.loading = false;
-                            modal.scroll = 0;
-                        }
-                    }
-                    self.whois_rx = None;
-                    self.needs_redraw = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if let Some(modal) = self.whois.as_mut() {
-                        if modal.loading {
-                            modal.loading = false;
-                            modal.is_error = true;
-                            modal.lines = vec!["WHOIS lookup cancelled".to_string()];
-                        }
-                    }
-                    self.whois_rx = None;
-                    self.needs_redraw = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         // Drive the brief copy-to-clipboard highlight halo fade smoothly.
@@ -1497,6 +1443,16 @@ impl UiApp {
                 self.copy_flash = None;
             }
             self.needs_redraw = true;
+        }
+        // Hold the anchored copy pop-up for 1 s, then fade smoothly over 1 s.
+        if let Some((_, started)) = self.copy_popup.as_ref() {
+            let elapsed = started.elapsed();
+            if copy_popup_alpha(elapsed).is_none() {
+                self.copy_popup = None;
+                self.needs_redraw = true;
+            } else if elapsed >= COPY_POPUP_HOLD {
+                self.needs_redraw = true;
+            }
         }
         // The platform only calls `after_draw` after a blit. Keep a frame
         // pending near the deadline so screenshot/auto-exit timers fire even
@@ -1551,10 +1507,7 @@ impl UiApp {
         let mut table_tooltip: Option<table::TableTooltip> = None;
         let columns = self.layout.data.width.max(1) as u32;
         let zoom_columns = self.layout.zoom_data.width.max(1) as u32;
-        let overlay_open = self.help_open
-            || self.settings_open
-            || self.whois.is_some()
-            || self.context_menu.is_some();
+        let overlay_open = self.help_open || self.settings_open;
         let copy_flash = self.active_copy_flash();
         if let Some(index) = self.active {
             if !self.layout.mtr_only {
@@ -1786,8 +1739,10 @@ impl UiApp {
             self.font_px,
             self.footer_status.as_ref(),
         );
-        if let Some(menu) = self.context_menu.as_ref() {
-            table::draw_context_menu(canvas, theme, menu, self.font_px, self.hover, self.lang);
+        if !overlay_open {
+            if let Some((popup, alpha)) = self.active_copy_popup() {
+                table::draw_copy_popup(canvas, theme, &self.layout, self.font_px, popup, alpha);
+            }
         }
         if self.settings_open {
             let popover = self.settings_popover();
@@ -1819,17 +1774,6 @@ impl UiApp {
                 self.lang,
             );
         }
-        if let Some(modal) = self.whois.as_ref() {
-            table::draw_whois_modal(
-                canvas,
-                theme,
-                &self.layout,
-                self.font_px,
-                modal,
-                self.hover,
-                self.lang,
-            );
-        }
         self.needs_redraw = false;
     }
 
@@ -1855,9 +1799,6 @@ impl UiApp {
         for (index, tab) in self.tabs.iter().enumerate() {
             if tabs.len() >= MAX_TABS {
                 break;
-            }
-            if tab.source.is_replay() {
-                continue;
             }
             let target = tab.snapshot.target.trim();
             if crate::cli::validate_target(target).is_err() {
@@ -2104,11 +2045,7 @@ impl UiApp {
         // focus (including the fresh launcher's auto-focused host field) does
         // NOT block dragging empty titlebar space so the very first click can
         // move the window natively.
-        if self.settings_open
-            || self.help_open
-            || self.whois.is_some()
-            || self.context_menu.is_some()
-        {
+        if self.settings_open || self.help_open {
             return false;
         }
         if self.layout.tab_bar.contains(x, y) {
@@ -2171,12 +2108,9 @@ impl UiApp {
 
     fn draw_tab_strip(&self, canvas: &mut Canvas, theme: &Theme) -> Option<usize> {
         let geometry = self.tab_bar_geometry();
-        let active_hover = (!self.help_open
-            && !self.settings_open
-            && self.whois.is_none()
-            && self.context_menu.is_none())
-        .then_some(self.hover)
-        .flatten();
+        let active_hover = (!self.help_open && !self.settings_open)
+            .then_some(self.hover)
+            .flatten();
         let mut tooltip: Option<usize> = None;
         let mut timer_buf = font::TextBuf::<32>::new();
         for (index, tab) in self.tabs.iter().take(MAX_TABS).enumerate() {
@@ -2395,8 +2329,8 @@ impl UiApp {
             }
         });
         // Tabs closed earlier are already stopping on their own threads. Join
-        // them here so a history file is finalized before process exit; the
-        // stops overlap, so this does not multiply the worker budget.
+        // them here before process exit; the stops overlap, so this does not
+        // multiply the worker budget.
         let closing = {
             let mut closing = crate::util::lock_recover(&self.closing);
             std::mem::take(&mut *closing)
@@ -2805,12 +2739,6 @@ impl UiApp {
             self.commit_dscp_input();
         }
         if button == MouseButton::Right {
-            if self.whois.is_some() {
-                self.whois = None;
-                self.whois_rx = None;
-                self.needs_redraw = true;
-                return true;
-            }
             if self.help_open || self.settings_open {
                 if self.font_input_active {
                     self.font_input_active = false;
@@ -2823,40 +2751,41 @@ impl UiApp {
                 self.needs_redraw = true;
                 return true;
             }
-            if self.active.is_some() && self.layout.stats.contains(x, y) {
-                if let Some(tab) = self.active_tab() {
-                    if let Some((hop_index, responder)) = table::table_row_responder_at(
-                        &self.layout,
-                        tab.table_offset,
-                        &tab.snapshot,
-                        x,
-                        y,
-                    ) {
-                        if let Some(hop) = tab.snapshot.hops.get(hop_index) {
-                            let ip = if responder == 0 {
-                                hop.addr
-                            } else {
-                                hop.alternates.get(responder - 1).copied()
-                            };
-                            self.context_menu = Some(table::ContextMenuState {
-                                x,
-                                y,
-                                hop_index,
-                                responder,
-                                ip,
-                                ptr: (responder == 0).then(|| hop.name.clone()).flatten(),
-                                asn: (responder == 0).then_some(hop.asn).flatten(),
-                                is_focused: tab.selected_hop == Some(hop_index),
-                            });
-                            self.needs_redraw = true;
-                            return true;
-                        }
+            if let Some(index) = self.active {
+                if self.layout.stats.contains(x, y) {
+                    let copy_hit = self.tabs.get(index).and_then(|tab| {
+                        let focus_stats = tab
+                            .focus_stats_cache
+                            .as_ref()
+                            .filter(|_| tab.zoom_range.is_some())
+                            .map(|c| c.stats.as_slice());
+                        table::table_copy_hit(
+                            &self.layout,
+                            self.font_px,
+                            tab.table_offset,
+                            &tab.snapshot,
+                            focus_stats,
+                            x,
+                            y,
+                            self.lang,
+                        )
+                    });
+                    if let Some(hit) = copy_hit {
+                        self.copy_to_clipboard(
+                            hit.text,
+                            table::CopyFlash {
+                                hop_index: hit.hop_index,
+                                responder: hit.responder,
+                                field: hit.field,
+                                alpha: 255,
+                            },
+                            x,
+                            y,
+                        );
+                        return true;
                     }
+                    return false;
                 }
-            }
-            if self.context_menu.take().is_some() {
-                self.needs_redraw = true;
-                return true;
             }
             if self.active.is_some() && self.layout.in_plot(x, y) && !self.layout.data.is_empty() {
                 if let Some(tab) = self.active_tab() {
@@ -2876,38 +2805,6 @@ impl UiApp {
         }
         if button != MouseButton::Left {
             return false;
-        }
-        if let Some(modal) = self.whois.as_ref() {
-            let (card, copy_btn, close_btn, _) =
-                table::whois_modal_rects(&self.layout, self.font_px, self.lang);
-            if copy_btn.contains(x, y) && !modal.loading && !modal.lines.is_empty() {
-                let text = modal.lines.join("\n");
-                self.copy_to_clipboard(text, None);
-                return true;
-            }
-            if close_btn.contains(x, y) || !card.contains(x, y) {
-                self.whois = None;
-                self.whois_rx = None;
-                self.needs_redraw = true;
-            }
-            return true;
-        }
-        if let Some(menu) = self.context_menu.clone() {
-            let hit = table::context_menu_hit(
-                &menu,
-                self.layout.width,
-                self.layout.height,
-                self.font_px,
-                self.lang,
-                x,
-                y,
-            );
-            self.context_menu = None;
-            self.needs_redraw = true;
-            if let Some(Some(action)) = hit {
-                self.execute_context_action(&menu, action);
-            }
-            return true;
         }
         let geometry = self.tab_bar_geometry();
         if self.help_open {
@@ -3075,9 +2972,7 @@ impl UiApp {
             self.language_menu_open = false;
             if self.settings_open {
                 self.help_open = false;
-                self.context_menu = None;
-                self.whois = None;
-                self.whois_rx = None;
+                self.copy_popup = None;
                 self.input_active = false;
                 self.blur_probe_inputs();
                 self.font_input = self.font_px.to_string();
@@ -3127,34 +3022,20 @@ impl UiApp {
         if self.active.is_some() {
             if size_rect.contains(x, y) {
                 if let Some(tab) = self.active_tab() {
-                    if tab.source.is_replay() || tab.snapshot.state == RunState::Replay {
-                        self.set_status(
-                            i18n::REPLAY_READ_ONLY.get(self.lang).to_string(),
-                            StatusKind::Info,
-                        );
-                    } else {
-                        self.size_input = tab.effective_packet_size().to_string();
-                        self.size_input_active = true;
-                        self.dscp_input_active = false;
-                        self.input_active = false;
-                    }
+                    self.size_input = tab.effective_packet_size().to_string();
+                    self.size_input_active = true;
+                    self.dscp_input_active = false;
+                    self.input_active = false;
                     self.needs_redraw = true;
                     return true;
                 }
             }
             if dscp_rect.contains(x, y) {
                 if let Some(tab) = self.active_tab() {
-                    if tab.source.is_replay() || tab.snapshot.state == RunState::Replay {
-                        self.set_status(
-                            i18n::REPLAY_READ_ONLY.get(self.lang).to_string(),
-                            StatusKind::Info,
-                        );
-                    } else {
-                        self.dscp_input = tab.effective_dscp().to_string();
-                        self.dscp_input_active = true;
-                        self.size_input_active = false;
-                        self.input_active = false;
-                    }
+                    self.dscp_input = tab.effective_dscp().to_string();
+                    self.dscp_input_active = true;
+                    self.size_input_active = false;
+                    self.input_active = false;
                     self.needs_redraw = true;
                     return true;
                 }
@@ -3216,42 +3097,12 @@ impl UiApp {
                 return true;
             }
         }
-        // Clicking directly on an IP, PTR, or ASN value copies it to clipboard
-        // with a brief visual highlight; clicking anywhere else on a row
-        // toggles hop selection for the dedicated graph.
+        // Left-clicking any hop row toggles hop selection for the dedicated graph.
+        // Right-clicking IP, PTR, or ASN copies that value to the clipboard.
         if self.layout.stats.contains(x, y) {
             let Some(index) = self.active else {
                 return false;
             };
-            let copy_hit = self.tabs.get(index).and_then(|tab| {
-                let focus_stats = tab
-                    .focus_stats_cache
-                    .as_ref()
-                    .filter(|_| tab.zoom_range.is_some())
-                    .map(|c| c.stats.as_slice());
-                table::table_copy_hit(
-                    &self.layout,
-                    self.font_px,
-                    tab.table_offset,
-                    &tab.snapshot,
-                    focus_stats,
-                    x,
-                    y,
-                    self.lang,
-                )
-            });
-            if let Some(hit) = copy_hit {
-                self.copy_to_clipboard(
-                    hit.text,
-                    Some(table::CopyFlash {
-                        hop_index: hit.hop_index,
-                        responder: hit.responder,
-                        field: hit.field,
-                        alpha: 255,
-                    }),
-                );
-                return true;
-            }
             let Some(tab) = self.tabs.get_mut(index) else {
                 return false;
             };
@@ -3331,21 +3182,8 @@ impl UiApp {
     }
 
     fn on_wheel(&mut self, x: i32, y: i32, delta: i32) -> bool {
-        if delta == 0 || self.help_open || self.settings_open || self.context_menu.is_some() {
+        if delta == 0 || self.help_open || self.settings_open {
             return false;
-        }
-        if let Some(modal) = self.whois.as_mut() {
-            let (_, _, _, body) = table::whois_modal_rects(&self.layout, self.font_px, self.lang);
-            let line_h = font::line_height(self.font_px) as i32 + 2 * font::ui_scale(self.font_px);
-            let visible = (body.height / line_h.max(1)).max(1) as usize;
-            let max_scroll = modal.lines.len().saturating_sub(visible);
-            if delta > 0 {
-                modal.scroll = modal.scroll.saturating_sub(3);
-            } else {
-                modal.scroll = (modal.scroll + 3).min(max_scroll);
-            }
-            self.needs_redraw = true;
-            return true;
         }
         if self.active.is_none() {
             return false;
@@ -3476,39 +3314,6 @@ impl UiApp {
     }
 
     fn on_key(&mut self, key: Key) -> bool {
-        if let Some(modal) = self.whois.as_mut() {
-            let (_, _, _, body) = table::whois_modal_rects(&self.layout, self.font_px, self.lang);
-            let line_h = font::line_height(self.font_px) as i32 + 2 * font::ui_scale(self.font_px);
-            let visible = (body.height / line_h.max(1)).max(1) as usize;
-            let max_scroll = modal.lines.len().saturating_sub(visible);
-            return match key {
-                Key::Escape => {
-                    self.whois = None;
-                    self.whois_rx = None;
-                    self.needs_redraw = true;
-                    true
-                }
-                Key::Up => {
-                    modal.scroll = modal.scroll.saturating_sub(1);
-                    self.needs_redraw = true;
-                    true
-                }
-                Key::Down => {
-                    modal.scroll = (modal.scroll + 1).min(max_scroll);
-                    self.needs_redraw = true;
-                    true
-                }
-                _ => false,
-            };
-        }
-        if self.context_menu.is_some() {
-            if key == Key::Escape {
-                self.context_menu = None;
-                self.needs_redraw = true;
-                return true;
-            }
-            return false;
-        }
         // Hop focus follows the arrow keys from anywhere, including while the
         // host field or settings text entry has keyboard focus. Open settings
         // dropdown menus keep their own up/down navigation.
@@ -3934,8 +3739,8 @@ impl UiApp {
         self.input_active = false;
         self.input_error = None;
         self.blur_probe_inputs();
-        self.context_menu = None;
         self.copy_flash = None;
+        self.copy_popup = None;
         self.footer_status = None;
         self.footer_status_at = None;
         self.table_hover = None;
@@ -3950,16 +3755,15 @@ impl UiApp {
         if index >= self.tabs.len() {
             return false;
         }
-        // Closing is asynchronous so a blocked worker or fsync cannot freeze
-        // the window; finished handles are reaped on the next UI tick and the
+        // Closing is asynchronous so a blocked probe worker cannot freeze the
+        // window; finished handles are reaped on the next UI tick and the
         // pending list is bounded, so a long-lived session that opens and
         // closes many tabs does not keep one handle per closed tab.
         let removed = self.tabs.remove(index);
         let source = removed.source;
-        // Stop in the background so a blocked worker or fsync cannot freeze
-        // the window. `stop_all` joins these handles on exit, so a history
-        // file is still finalized. If spawning fails, dropping the source
-        // falls back to the engine's synchronous Drop path.
+        // Stop in the background so a blocked worker cannot freeze the window.
+        // `stop_all` joins these handles on exit. If spawning fails, dropping
+        // the source falls back to the engine's synchronous Drop path.
         if let Ok(handle) = std::thread::Builder::new()
             .name("mtrg-tab-stop".to_string())
             .spawn(move || source.stop())
@@ -3991,8 +3795,8 @@ impl UiApp {
         self.drag = None;
         self.table_hover = None;
         self.blur_probe_inputs();
-        self.context_menu = None;
         self.copy_flash = None;
+        self.copy_popup = None;
         self.title_dirty = true;
         self.needs_redraw = true;
         self.mark_state_dirty();
@@ -4160,26 +3964,19 @@ impl UiApp {
                 let Some(tab) = self.active_tab_mut() else {
                     return false;
                 };
-                if tab.source.is_replay() || tab.snapshot.state == RunState::Replay {
-                    self.set_status(
-                        i18n::REPLAY_READ_ONLY.get(self.lang).to_string(),
-                        StatusKind::Info,
-                    );
-                } else {
-                    let desired = !tab
-                        .paused_override
-                        .unwrap_or(tab.snapshot.state == RunState::Paused);
-                    tab.source.set_paused(desired);
-                    tab.paused_override = Some(desired);
-                    self.set_status(
-                        if desired {
-                            i18n::PAUSED_MONITORING.get(self.lang).to_string()
-                        } else {
-                            i18n::RESUMED_MONITORING.get(self.lang).to_string()
-                        },
-                        StatusKind::Info,
-                    );
-                }
+                let desired = !tab
+                    .paused_override
+                    .unwrap_or(tab.snapshot.state == RunState::Paused);
+                tab.source.set_paused(desired);
+                tab.paused_override = Some(desired);
+                self.set_status(
+                    if desired {
+                        i18n::PAUSED_MONITORING.get(self.lang).to_string()
+                    } else {
+                        i18n::RESUMED_MONITORING.get(self.lang).to_string()
+                    },
+                    StatusKind::Info,
+                );
             }
             Control::Reset => {
                 self.reset_timeframe();
@@ -4222,9 +4019,7 @@ impl UiApp {
         self.settings_open = false;
         self.ip_menu_open = false;
         self.language_menu_open = false;
-        self.context_menu = None;
-        self.whois = None;
-        self.whois_rx = None;
+        self.copy_popup = None;
         self.input_active = false;
         self.blur_probe_inputs();
         self.table_hover = None;
@@ -4367,12 +4162,13 @@ impl UiApp {
         }
     }
 
-    fn copy_to_clipboard(&mut self, text: String, flash: Option<table::CopyFlash>) {
+    fn copy_to_clipboard(&mut self, text: String, flash: table::CopyFlash, x: i32, y: i32) {
         let preview = text.lines().next().unwrap_or(&text).trim();
-        let status = i18n::copied_status(self.lang, preview);
+        let label = i18n::copied_status(self.lang, preview);
+        let now = Instant::now();
         self.clipboard_pending = Some(text);
-        self.copy_flash = flash.map(|f| (f, Instant::now()));
-        self.set_status(status, StatusKind::Success);
+        self.copy_flash = Some((flash, now));
+        self.copy_popup = Some((table::CopyPopup { x, y, text: label }, now));
         self.needs_redraw = true;
     }
 
@@ -4387,115 +4183,27 @@ impl UiApp {
         Some(flash)
     }
 
-    fn execute_context_action(
-        &mut self,
-        menu: &table::ContextMenuState,
-        action: table::ContextAction,
-    ) {
-        match action {
-            table::ContextAction::CopyIp => {
-                if let Some(ip) = menu.ip {
-                    self.copy_to_clipboard(
-                        ip.to_string(),
-                        Some(table::CopyFlash {
-                            hop_index: menu.hop_index,
-                            responder: menu.responder,
-                            field: table::CopyField::Ip,
-                            alpha: 255,
-                        }),
-                    );
-                }
-            }
-            table::ContextAction::CopyPtr => {
-                if let Some(ptr) = menu.ptr.clone() {
-                    self.copy_to_clipboard(
-                        ptr,
-                        Some(table::CopyFlash {
-                            hop_index: menu.hop_index,
-                            responder: 0,
-                            field: table::CopyField::Ptr,
-                            alpha: 255,
-                        }),
-                    );
-                }
-            }
-            table::ContextAction::CopyAsn => {
-                if let Some(asn) = menu.asn {
-                    self.copy_to_clipboard(
-                        asn.to_string(),
-                        Some(table::CopyFlash {
-                            hop_index: menu.hop_index,
-                            responder: 0,
-                            field: table::CopyField::Asn,
-                            alpha: 255,
-                        }),
-                    );
-                }
-            }
-            table::ContextAction::CopyRow => {
-                let text = self.active_tab().and_then(|tab| {
-                    let hop = tab.snapshot.hops.get(menu.hop_index)?;
-                    let focus = tab
-                        .focus_stats_cache
-                        .as_ref()
-                        .filter(|_| tab.zoom_range.is_some())
-                        .map(|c| c.stats.as_slice());
-                    Some(table::format_hop_row_text(hop, focus))
-                });
-                if let Some(text) = text {
-                    self.copy_to_clipboard(text, None);
-                }
-            }
-            table::ContextAction::CopyTable => {
-                let text = self.active_tab().map(|tab| {
-                    let focus = tab
-                        .focus_stats_cache
-                        .as_ref()
-                        .filter(|_| tab.zoom_range.is_some())
-                        .map(|c| c.stats.as_slice());
-                    table::format_mtr_table_text(&tab.snapshot, focus)
-                });
-                if let Some(text) = text {
-                    self.copy_to_clipboard(text, None);
-                }
-            }
-            table::ContextAction::Whois => {
-                if let Some(ip) = menu.ip {
-                    self.start_whois(ip);
-                }
-            }
-            table::ContextAction::ToggleFocus => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.auto_select_last = false;
-                    tab.pending_selection = None;
-                    if tab.selected_hop == Some(menu.hop_index) {
-                        tab.selected_hop = None;
-                    } else if menu.hop_index < tab.snapshot.hops.len() {
-                        tab.selected_hop = Some(menu.hop_index);
-                    }
-                    tab.selected_row = tab.selected_hop;
-                }
-                self.mark_state_dirty();
-                self.needs_redraw = true;
-            }
-        }
+    fn active_copy_popup(&self) -> Option<(&table::CopyPopup, u8)> {
+        let (popup, started) = self.copy_popup.as_ref()?;
+        let alpha = copy_popup_alpha(started.elapsed())?;
+        Some((popup, alpha))
     }
+}
 
-    fn start_whois(&mut self, ip: std::net::IpAddr) {
-        self.context_menu = None;
-        self.settings_open = false;
-        self.help_open = false;
-        self.whois = Some(table::WhoisModalState {
-            ip,
-            server: String::new(),
-            loading: true,
-            lines: Vec::new(),
-            is_error: false,
-            scroll: 0,
-        });
-        self.whois_rx = Some(crate::whois::spawn_lookup(ip));
-        self.needs_redraw = true;
+/// Opacity of the anchored copy pop-up for a given age: full opacity for 1 s,
+/// then a smooth 1 s linear fade to transparent.
+fn copy_popup_alpha(elapsed: Duration) -> Option<u8> {
+    let total = COPY_POPUP_HOLD + COPY_POPUP_FADE;
+    if elapsed >= total {
+        return None;
     }
+    if elapsed < COPY_POPUP_HOLD {
+        return Some(255);
+    }
+    let fade_elapsed = elapsed.saturating_sub(COPY_POPUP_HOLD);
+    let frac = 1.0 - (fade_elapsed.as_secs_f32() / COPY_POPUP_FADE.as_secs_f32());
+    let alpha = (frac.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (alpha > 0).then_some(alpha)
 }
 
 impl Drop for UiApp {

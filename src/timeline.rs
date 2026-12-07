@@ -3,10 +3,11 @@
 //! Ticks are packed into three parallel rings: timestamps, active masks, and a
 //! flattened RTT stride of `max_hops` slots per tick. One tick costs
 //! `16 + 2 * max_hops` bytes (76 B at 30 hops, 144 B at 64) instead of the
-//! 144-byte [`Tick`] value array, so the documented 96 MiB budget holds a full
-//! seven days at the default 1 s cadence for both shipped hop counts. Faster
-//! cadences hit the byte budget first, which intentionally shortens the
-//! effective retention because only whole ticks are stored.
+//! 144-byte [`Tick`] value array, so the documented 128 MiB budget holds a full
+//! seven days at the default 1 s cadence for both shipped hop counts, and more
+//! than 24 hours even in the worst case (64 hops at 100 ms). Faster cadences
+//! hit the byte budget first, which intentionally shortens the effective
+//! retention because only whole ticks are stored.
 //!
 //! [`Timeline::view`] aggregates a requested time range into fixed-width pixel
 //! columns in one pass per retained tick inside the range; a binary search
@@ -164,65 +165,22 @@ impl Timeline {
     /// All three rings are allocated up front at the bounded capacity
     /// (`capacity` timestamps and masks, `capacity * max_hops` RTT slots), so
     /// filling the ring never reallocates or copies rows. The allocation is
-    /// therefore bounded by the 96 MiB hard budget; demand paging, not growth,
+    /// therefore bounded by the 128 MiB hard budget; demand paging, not growth,
     /// accounts for the difference between the allocation and
     /// [`Self::memory_used_bytes`].
     pub fn new(retain_hours: u32, interval_ms: u64, max_hops: u8) -> Self {
         let max_hops = usize::from(max_hops).clamp(1, MAX_HOPS);
         let retain_ms = u64::from(retain_hours).saturating_mul(MS_PER_HOUR);
         let capacity = capacity_for(retain_ms, interval_ms, max_hops);
-        Self::allocate(retain_ms, capacity, max_hops, capacity)
-    }
-
-    /// Allocate the three rings with space for `reserve_ticks` rows.
-    ///
-    /// `capacity` remains the eviction limit; live sessions reserve it all,
-    /// while [`Self::adopt`] reserves only the rows it will actually keep.
-    fn allocate(retain_ms: u64, capacity: usize, max_hops: usize, reserve_ticks: usize) -> Self {
-        let reserve = reserve_ticks.min(capacity);
         Self {
-            times: VecDeque::with_capacity(reserve),
-            masks: VecDeque::with_capacity(reserve),
-            rtts: VecDeque::with_capacity(reserve.saturating_mul(max_hops)),
+            times: VecDeque::with_capacity(capacity),
+            masks: VecDeque::with_capacity(capacity),
+            rtts: VecDeque::with_capacity(capacity.saturating_mul(max_hops)),
             recent: (0..max_hops).map(|_| RecentLoss::default()).collect(),
             capacity,
             retain_ms,
             max_hops,
         }
-    }
-
-    /// Take ownership of already-validated ticks and pack them.
-    ///
-    /// Replay uses this after loading a history file: the input deque is moved
-    /// (not cloned), trimmed to retention and capacity before packing, and
-    /// dropped once the packed rows exist. Because replay never appends again,
-    /// the rings reserve only the rows that survive trimming instead of the
-    /// full live capacity; opening a short file must not allocate a week-sized
-    /// ring.
-    pub fn adopt(
-        mut ticks: VecDeque<Tick>,
-        retain_hours: u32,
-        interval_ms: u64,
-        max_hops: u8,
-    ) -> Self {
-        let max_hops = usize::from(max_hops).clamp(1, MAX_HOPS);
-        let retain_ms = u64::from(retain_hours).saturating_mul(MS_PER_HOUR);
-        let capacity = capacity_for(retain_ms, interval_ms, max_hops);
-        if retain_ms > 0 {
-            if let Some(last) = ticks.back() {
-                let cutoff = last.unix_ms.saturating_sub(retain_ms);
-                while ticks.front().is_some_and(|front| front.unix_ms < cutoff) {
-                    ticks.pop_front();
-                }
-            }
-        }
-        let skip = ticks.len().saturating_sub(capacity);
-        let keep = ticks.len() - skip;
-        let mut timeline = Self::allocate(retain_ms, capacity, max_hops, keep);
-        for tick in ticks.into_iter().skip(skip) {
-            timeline.push(tick);
-        }
-        timeline
     }
 
     /// Recompute capacity after an interval change.
@@ -232,7 +190,7 @@ impl Timeline {
     /// the interval became longer. The RTT stride is unchanged.
     ///
     /// Growth is the only operation that reallocates: each ring reserves the
-    /// new bounded capacity once, still inside the 96 MiB budget. A shrink
+    /// new bounded capacity once, still inside the 128 MiB budget. A shrink
     /// only drops rows and keeps the existing allocation, so returning to a
     /// longer interval later neither copies nor reallocates again.
     pub fn set_cadence(&mut self, interval_ms: u64) {
@@ -260,10 +218,10 @@ impl Timeline {
 
     /// Append a tick, evicting the oldest beyond the time and byte bounds.
     ///
-    /// Timestamps must be non-decreasing. The engine clamps wall-clock jumps
-    /// and replay rejects non-monotonic ticks, so the timeout-retention scan
-    /// and [`Self::view`]'s binary search are valid; a caller that pushes an
-    /// older timestamp invalidates that invariant.
+    /// Timestamps must be non-decreasing. The engine clamps wall-clock jumps,
+    /// so the timeout-retention scan and [`Self::view`]'s binary search are
+    /// valid; a caller that pushes an older timestamp invalidates that
+    /// invariant.
     ///
     /// Only the first `max_hops` RTT slots are copied; active bits beyond the
     /// stride are ignored. [`NO_REPLY`] values are preserved as-is. The rings
@@ -317,7 +275,7 @@ impl Timeline {
     /// Bytes of packed tick data currently retained.
     ///
     /// This counts rows in use (`len * tick_bytes`) and excludes container
-    /// slack, so it is the number the 96 MiB ring budget bounds.
+    /// slack, so it is the number the 128 MiB ring budget bounds.
     pub fn memory_used_bytes(&self) -> usize {
         self.len() * self.tick_bytes()
     }
@@ -381,9 +339,9 @@ impl Timeline {
     ///
     /// Each hop keeps a rolling record of its newest
     /// [`RECENT_LOSS_CAPACITY`] (64) active results, updated by
-    /// [`Self::push`]/[`Self::pop_front`]/[`Self::adopt`], so this never scans
-    /// the retained ring. `max_ticks` values above the capacity are treated as
-    /// the capacity; the engine's 60-sample window is exact.
+    /// [`Self::push`] and [`Self::pop_front`], so this never scans the
+    /// retained ring. `max_ticks` values above the capacity are treated as the
+    /// capacity; the engine's 60-sample window is exact.
     pub fn recent_loss_pct(&self, ttl: u8, max_ticks: usize) -> f32 {
         if ttl == 0 || max_ticks == 0 {
             return 0.0;
@@ -402,9 +360,8 @@ impl Timeline {
     /// Index of the first retained tick at or after `t0_ms`.
     ///
     /// Timestamps are stored in non-decreasing order (the engine clamps them
-    /// to a monotonic sequence and the history reader rejects backwards
-    /// ticks), so a binary search skips the out-of-range prefix in `O(log n)`
-    /// instead of walking every older tick. `partition_point` returns the
+    /// to a monotonic sequence), so a binary search skips the out-of-range
+    /// prefix in `O(log n)` instead of walking every older tick. `partition_point` returns the
     /// first equal timestamp rather than an arbitrary duplicate, so a caller
     /// that supplies equal timestamps still gets every in-range tick.
     /// A `t0_ms` beyond the newest tick yields `len()`.
@@ -796,6 +753,13 @@ mod tests {
         let fast = Timeline::new(168, 100, 30);
         assert_eq!(fast.capacity(), RING_BUDGET_BYTES / 76);
 
+        // Worst-case RAM state (64 hops at 100 ms = 10 ticks/s) must retain at
+        // least one full day (864,000 ticks) within the per-host byte budget.
+        let worst = Timeline::new(168, 100, 64);
+        assert_eq!(worst.capacity(), RING_BUDGET_BYTES / 144);
+        assert!(worst.capacity() >= 864_000);
+        assert!(worst.capacity() * worst.tick_bytes() <= RING_BUDGET_BYTES);
+
         let tiny = Timeline::new(1, 1000, 30);
         assert_eq!(tiny.capacity(), 3_600);
     }
@@ -1119,17 +1083,6 @@ mod tests {
     }
 
     #[test]
-    fn adopt_builds_the_recent_loss_rings() {
-        let mut ticks = VecDeque::new();
-        for index in 0..100_u64 {
-            ticks.push_back(tick(index, &[1], &[(index % 2 == 0).then_some(5)]));
-        }
-        let timeline = Timeline::adopt(ticks, 168, 1000, 4);
-        assert!((timeline.recent_loss_pct(1, 60) - 50.0).abs() < 0.01);
-        assert!((timeline.recent_loss_pct(1, 1000) - 50.0).abs() < 0.01);
-    }
-
-    #[test]
     fn view_width_is_bounded() {
         let timeline = Timeline::new(1, 1000, 30);
         let view = timeline.view(0, 1000, u32::MAX);
@@ -1422,30 +1375,6 @@ mod tests {
                 .sum::<u32>() as usize,
             timeline.len()
         );
-    }
-
-    #[test]
-    fn adopt_reserves_only_the_rows_it_keeps() {
-        let mut ticks = VecDeque::new();
-        for index in 0..100_u64 {
-            ticks.push_back(tick(index * 1000, &[1], &[Some(7)]));
-        }
-        let timeline = Timeline::adopt(ticks, 168, 1000, 64);
-        assert_eq!(timeline.capacity(), 604_800);
-        assert_eq!(timeline.len(), 100);
-        assert_eq!(timeline.tick_bytes(), 144);
-        assert!(
-            timeline.times.capacity() < 1024,
-            "adopt reserved the full live ring: {} rows",
-            timeline.times.capacity()
-        );
-        assert!(timeline.rtts.capacity() < 100 * 64 * 2);
-
-        let empty = Timeline::adopt(VecDeque::new(), 168, 1000, 64);
-        assert_eq!(empty.capacity(), 604_800);
-        assert!(empty.is_empty());
-        assert_eq!(empty.times.capacity(), 0);
-        assert_eq!(empty.rtts.capacity(), 0);
     }
 
     #[test]

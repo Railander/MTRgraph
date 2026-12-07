@@ -64,15 +64,7 @@ impl MonitorSource for Fixture {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<PathBuf> {
-        None
-    }
-
     fn stop(&self) {}
-
-    fn is_replay(&self) -> bool {
-        false
-    }
 }
 
 fn private_display(display: &str) -> bool {

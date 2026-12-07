@@ -1,32 +1,24 @@
-//! The monitor engine: scheduler, hop workers, collector, history writer,
-//! deterministic demo source, and read-only replay.
+//! The monitor engine: scheduler, hop workers, collector, and deterministic
+//! demo source.
 //!
-//! The engine never blocks the UI on DNS, disk, or probes. Live probes use one
-//! endpoint per worker; results move through a fixed result board, ticks are
-//! assembled by one collector, and history writes go through a bounded channel
-//! drained by a dedicated thread. Replay installs the same in-memory statistics
-//! and timeline without starting any threads.
+//! The engine never blocks the UI on DNS or probes. Live probes use one
+//! endpoint per worker; results move through a fixed result board, and ticks
+//! are assembled by one collector into the bounded in-memory timeline.
 
 use std::collections::VecDeque;
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    DEFAULT_DSCP, DEFAULT_PACKET_SIZE, HISTORY_QUEUE_CAPACITY, IpVersion, MAX_DSCP, MAX_HOPS,
-    MAX_INTERVAL_MS, MAX_PACKET_SIZE, MAX_TARGET_LEN, MAX_TIMEOUT_MS, MIN_INTERVAL_MS,
-    MIN_PACKET_SIZE, MIN_TIMEOUT_MS, MonitorConfig, ROUTE_EXPAND_EXTRA, ROUTE_EXPAND_TICKS,
-    ROUTE_REACQUIRE_TICKS, clamp_retain_hours, effective_timeout_ms,
-};
-use crate::history::{
-    HistoryError, HistoryEvent, HistoryMeta, HistoryReader, HistoryWriter,
-    is_disallowed_target_char,
+    DEFAULT_DSCP, DEFAULT_PACKET_SIZE, IpVersion, MAX_DSCP, MAX_HOPS, MAX_INTERVAL_MS,
+    MAX_PACKET_SIZE, MAX_TARGET_LEN, MAX_TIMEOUT_MS, MIN_INTERVAL_MS, MIN_PACKET_SIZE,
+    MIN_TIMEOUT_MS, MonitorConfig, ROUTE_EXPAND_EXTRA, ROUTE_EXPAND_TICKS, ROUTE_REACQUIRE_TICKS,
+    clamp_retain_hours, effective_timeout_ms,
 };
 use crate::model::{
     HopSnapshot, MonitorSource, NO_REPLY, Route, RouteEvent, RunState, Snapshot, Tick, ViewData,
@@ -39,7 +31,7 @@ use crate::resolve::{
 };
 use crate::stats::HopStats;
 use crate::timeline::Timeline;
-use crate::util::{lock_recover, read_recover, wall_ms, write_recover};
+use crate::util::{is_disallowed_target_char, lock_recover, read_recover, wall_ms, write_recover};
 
 /// Maximum number of route events retained for the UI and snapshots.
 pub const ROUTE_EVENT_CAP: usize = 256;
@@ -286,13 +278,6 @@ fn validate_config(config: &MonitorConfig) -> io::Result<()> {
     Ok(())
 }
 
-fn history_io(error: HistoryError) -> io::Error {
-    match error {
-        HistoryError::Io(error) => error,
-        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
-    }
-}
-
 /// The live monitor handle shared by the UI and shutdown path.
 pub struct Monitor {
     inner: Arc<Inner>,
@@ -302,7 +287,6 @@ pub struct Monitor {
 enum Mode {
     Live,
     Demo,
-    Replay,
 }
 
 /// A wake-up signal used to interrupt scheduler/demo sleeps on stop, pause, or
@@ -447,7 +431,6 @@ struct EngineState {
     route: Route,
     route_len: u8,
     active_hops: u8,
-    last_active_recorded: u8,
     target_ttl: Option<u8>,
     target_timeouts: u64,
     expand_left: u64,
@@ -457,7 +440,6 @@ struct EngineState {
     hop_stats: [HopStats; MAX_HOPS],
     paths: [HopPathState; MAX_HOPS],
     route_events: VecDeque<RouteEvent>,
-    last_interval_recorded: u32,
 }
 
 impl EngineState {
@@ -468,7 +450,6 @@ impl EngineState {
             route: Route::default(),
             route_len: 0,
             active_hops: max_hops,
-            last_active_recorded: max_hops,
             target_ttl: None,
             target_timeouts: 0,
             expand_left: 0,
@@ -478,7 +459,6 @@ impl EngineState {
             hop_stats: std::array::from_fn(|_| HopStats::new()),
             paths: std::array::from_fn(|_| HopPathState::default()),
             route_events: VecDeque::new(),
-            last_interval_recorded: interval_ms.min(u64::from(u32::MAX)) as u32,
         }
     }
 
@@ -534,13 +514,8 @@ struct SnapshotLanes {
     route_len: u8,
 }
 
-fn snapshot_lanes(
-    mode: Mode,
-    resolved: Option<IpAddr>,
-    active_hops: u8,
-    route_len: u8,
-) -> SnapshotLanes {
-    if mode != Mode::Replay && resolved.is_none() {
+fn snapshot_lanes(resolved: Option<IpAddr>, active_hops: u8, route_len: u8) -> SnapshotLanes {
+    if resolved.is_none() {
         SnapshotLanes {
             active_hops: 0,
             route_len: 0,
@@ -560,16 +535,10 @@ fn snapshot_lanes(
 /// cache lock can never delay the collector behind a UI snapshot.
 fn snapshot_hop_rows(
     state: &EngineState,
-    mode: Mode,
     resolved: Option<IpAddr>,
     max_hops: u8,
 ) -> (u8, u8, Vec<HopSnapshot>) {
-    let lanes = snapshot_lanes(
-        mode,
-        resolved,
-        state.active_hops.min(max_hops),
-        state.route_len,
-    );
+    let lanes = snapshot_lanes(resolved, state.active_hops.min(max_hops), state.route_len);
     let mut hops = Vec::with_capacity(usize::from(lanes.active_hops));
     for ttl in 1..=lanes.active_hops {
         let slot = usize::from(ttl - 1);
@@ -651,7 +620,6 @@ fn wait_for_worker_plan(
 struct Threads {
     scheduler: Option<JoinHandle<()>>,
     collector: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<()>>,
     demo: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -660,20 +628,6 @@ impl Threads {
     fn take(&mut self) -> Self {
         std::mem::take(self)
     }
-}
-
-enum HistoryMsg {
-    Route {
-        unix_ms: u64,
-        active_hops: u8,
-        route: Box<Route>,
-    },
-    Interval {
-        unix_ms: u64,
-        interval_ms: u32,
-    },
-    Tick(Tick),
-    Finish,
 }
 
 struct Inner {
@@ -703,11 +657,6 @@ struct Inner {
     latest_condvar: Condvar,
     results: ResultBoard,
     threads: Mutex<Threads>,
-    history_tx: Mutex<Option<SyncSender<HistoryMsg>>>,
-    history_bytes: AtomicU64,
-    history_error: Mutex<Option<String>>,
-    replay_history_error: Option<String>,
-    history_path: Mutex<Option<PathBuf>>,
     engine_error: Mutex<Option<String>>,
     waker: Waker,
 }
@@ -739,61 +688,12 @@ impl Inner {
         self.results.condvar.notify_all();
     }
 
-    fn set_history_error(&self, message: String) {
-        let mut slot = lock_recover(&self.history_error);
-        if slot.is_none() {
-            *slot = Some(message);
-            drop(slot);
-            self.bump();
-        }
-    }
-
     fn note_engine_error(&self, message: impl Into<String>) {
         let mut slot = lock_recover(&self.engine_error);
         if slot.is_none() {
             *slot = Some(message.into());
             drop(slot);
             self.bump();
-        }
-    }
-
-    fn recorded_history_error(&self) -> Option<String> {
-        lock_recover(&self.history_error)
-            .clone()
-            .or_else(|| self.replay_history_error.clone())
-    }
-
-    fn send_history(&self, message: HistoryMsg) {
-        let mut slot = lock_recover(&self.history_tx);
-        let Some(sender) = slot.as_ref() else {
-            return;
-        };
-        match sender.try_send(message) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                slot.take();
-                drop(slot);
-                self.set_history_error("history queue full; recording stopped".to_string());
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                slot.take();
-                drop(slot);
-                let mut error = lock_recover(&self.history_error);
-                if error.is_none() {
-                    *error = Some("history writer stopped; recording stopped".to_string());
-                    drop(error);
-                    self.bump();
-                }
-            }
-        }
-    }
-
-    fn finish_recording(&self) {
-        let mut slot = lock_recover(&self.history_tx);
-        if let Some(sender) = slot.take() {
-            let _ = sender.try_send(HistoryMsg::Finish);
-            // Dropping the sender also lets the writer drain and finish if the
-            // finish message could not be queued.
         }
     }
 
@@ -884,7 +784,7 @@ impl Inner {
         outcomes
     }
 
-    /// Fold one assembled frame into statistics, route, timeline, and history.
+    /// Fold one assembled frame into statistics, route, and timeline.
     fn ingest_frame(
         &self,
         unix_ms: u64,
@@ -895,8 +795,6 @@ impl Inner {
         discovery: bool,
     ) -> Tick {
         let active_mask = active_mask & hop_mask(self.max_hops);
-        let mut history_route = None;
-        let mut history_interval = None;
         let mut responders = [None; MAX_HOPS];
 
         let (tick, clock_backwards, interval_changed) = {
@@ -924,7 +822,7 @@ impl Inner {
                     // A router's time-exceeded message carries a real RTT for
                     // that hop. A destination-unreachable is a loss: recording
                     // the ICMP error's round trip as a successful reply would
-                    // hide the outage and diverge from the history format.
+                    // hide the outage.
                     ProbeStatus::Reply | ProbeStatus::TimeExceeded => outcome.rtt_tenths,
                     ProbeStatus::Unreachable | ProbeStatus::Timeout => None,
                 });
@@ -933,7 +831,6 @@ impl Inner {
                 stats.record(rtt);
             }
 
-            let mut route_dirty = false;
             if target_changed {
                 // A DNS address change is a genuine new route: drop all
                 // multipath candidates so old alternates cannot influence the
@@ -966,7 +863,6 @@ impl Inner {
                             old,
                             new,
                         });
-                        route_dirty = true;
                     }
                 } else if active {
                     let old = state.route.get(ttl);
@@ -984,7 +880,6 @@ impl Inner {
                                 old,
                                 new,
                             });
-                            route_dirty = true;
                         }
                     }
                 }
@@ -992,20 +887,6 @@ impl Inner {
 
             if discovery {
                 self.update_discovery(&mut state, active_mask, outcomes);
-            }
-            // Record the target route length, not the temporary expansion
-            // window: replay uses this field to identify the target lane, and
-            // writing the probed hop count would point it at a router during
-            // route re-expansion.
-            let recorded_hops = if state.route_len > 0 {
-                state.route_len
-            } else {
-                state.active_hops
-            }
-            .clamp(1, self.max_hops);
-            if recorded_hops != state.last_active_recorded {
-                state.last_active_recorded = recorded_hops;
-                route_dirty = true;
             }
 
             for (slot, responder) in responders
@@ -1018,14 +899,6 @@ impl Inner {
                 }
             }
 
-            if route_dirty && recorded_hops > 0 {
-                history_route = Some((tick_ms, recorded_hops, Box::new(state.route.clone())));
-            }
-            let interval_ms = interval_ms.min(u64::from(u32::MAX)) as u32;
-            if interval_ms != state.last_interval_recorded {
-                history_interval = Some((tick_ms, interval_ms));
-                state.last_interval_recorded = interval_ms;
-            }
             state.ticks = state.ticks.saturating_add(1);
             (tick, backwards, interval_changed)
         };
@@ -1047,20 +920,6 @@ impl Inner {
                 asn.request(*address);
             }
         }
-        if let Some((unix_ms, active_hops, route)) = history_route {
-            self.send_history(HistoryMsg::Route {
-                unix_ms,
-                active_hops,
-                route,
-            });
-        }
-        if let Some((unix_ms, interval_ms)) = history_interval {
-            self.send_history(HistoryMsg::Interval {
-                unix_ms,
-                interval_ms,
-            });
-        }
-        self.send_history(HistoryMsg::Tick(tick));
         {
             let mut timeline = write_recover(&self.timeline);
             if interval_changed {
@@ -1233,190 +1092,14 @@ impl Monitor {
             latest_condvar: Condvar::new(),
             results: ResultBoard::new(),
             threads: Mutex::new(Threads::default()),
-            history_tx: Mutex::new(None),
-            history_bytes: AtomicU64::new(0),
-            history_error: Mutex::new(None),
-            replay_history_error: None,
-            history_path: Mutex::new(None),
             engine_error: Mutex::new(None),
             waker: Waker::default(),
         });
 
-        setup_history(&inner, &config, started, false);
         if let Err(error) = spawn_live_threads(&inner, endpoints, config.timeout_ms) {
             shutdown(&inner);
             return Err(error);
         }
-        Ok(Arc::new(Monitor { inner }))
-    }
-
-    /// Open a recorded session read-only.
-    ///
-    /// `retain_hours` is clamped to the documented 1..=168 range, so a direct
-    /// caller cannot load more history than the live ring would retain.
-    pub fn replay(path: &Path, retain_hours: u32) -> io::Result<Arc<Self>> {
-        let retain_hours = clamp_retain_hours(retain_hours);
-        let mut reader = HistoryReader::open(path).map_err(history_io)?;
-        let meta = reader.meta().clone();
-        let file_len = reader.file_len();
-        let loaded = reader.load(retain_hours).map_err(history_io)?;
-        let crate::history::LoadedHistory {
-            meta: _,
-            ticks,
-            events,
-            truncated_at,
-            trailing_bytes,
-        } = loaded;
-
-        let mut state = EngineState::new(meta.max_hops, u64::from(meta.initial_interval_ms));
-        let min_interval = events
-            .iter()
-            .filter_map(|event| match event {
-                HistoryEvent::Interval { interval_ms, .. } => Some(u64::from(*interval_ms)),
-                HistoryEvent::Route { .. } => None,
-            })
-            .min()
-            .unwrap_or(u64::from(meta.initial_interval_ms))
-            .min(u64::from(meta.initial_interval_ms));
-        let mut route = Route::default();
-        let mut interval_ms = u64::from(meta.initial_interval_ms);
-        let mut event_index = 0;
-        let mut last_mask = 0_u64;
-        let mut last_tick_ms = None;
-        for tick in &ticks {
-            while event_index < events.len() {
-                let event = &events[event_index];
-                let event_ms = match event {
-                    HistoryEvent::Route { unix_ms, .. }
-                    | HistoryEvent::Interval { unix_ms, .. } => *unix_ms,
-                };
-                if event_ms > tick.unix_ms {
-                    break;
-                }
-                apply_replay_event(
-                    &mut state,
-                    event,
-                    &mut route,
-                    &mut interval_ms,
-                    meta.max_hops,
-                );
-                event_index += 1;
-            }
-            for (slot, stats) in state
-                .hop_stats
-                .iter_mut()
-                .enumerate()
-                .take(usize::from(meta.max_hops))
-            {
-                let ttl = slot as u8 + 1;
-                if tick.active(ttl) {
-                    stats.record(tick.rtt(ttl));
-                }
-            }
-            state.ticks = state.ticks.saturating_add(1);
-            state.last_tick_ms = Some(tick.unix_ms);
-            last_mask = tick.active_mask;
-            last_tick_ms = Some(tick.unix_ms);
-        }
-        while event_index < events.len() {
-            apply_replay_event(
-                &mut state,
-                &events[event_index],
-                &mut route,
-                &mut interval_ms,
-                meta.max_hops,
-            );
-            event_index += 1;
-        }
-        let timeline = Timeline::adopt(ticks, retain_hours, min_interval, meta.max_hops);
-        state.route = route;
-        state.interval_ms = interval_ms;
-        state.last_interval_recorded = interval_ms.min(u64::from(u32::MAX)) as u32;
-
-        // A file written by an older build may have stored the re-expansion
-        // window instead of the target TTL. When the target is an IP literal,
-        // recover the correct lane by finding that address in the final route.
-        // Hostname targets cannot be recovered without a format change; newer
-        // files record the target route length directly.
-        if let Ok(target) = meta.target.parse::<IpAddr>() {
-            if let Some(ttl) = (1..=meta.max_hops).find(|ttl| state.route.get(*ttl) == Some(target))
-            {
-                state.route_len = ttl;
-                state.active_hops = ttl.max(1);
-            }
-        }
-        let highest = (u64::BITS - last_mask.leading_zeros()) as u8;
-        let resolved = meta
-            .target
-            .parse::<IpAddr>()
-            .ok()
-            .or_else(|| state.route.get(state.route_len));
-        let target_ttl = (state.route_len > 0).then(|| state.route_len.min(meta.max_hops));
-        state.active_hops = match target_ttl {
-            Some(ttl) => ttl.max(1),
-            None if last_tick_ms.is_some() => highest.min(meta.max_hops),
-            None => 0,
-        };
-        state.last_active_recorded = state.active_hops;
-        state.target_ttl = target_ttl;
-        state.resolved = resolved;
-
-        let mut warnings = Vec::new();
-        if let Some(offset) = truncated_at {
-            warnings.push(format!("history truncated at byte {offset}"));
-        }
-        if trailing_bytes > 0 {
-            warnings.push(format!(
-                "history has {trailing_bytes} trailing bytes after END"
-            ));
-        }
-        let replay_error = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
-
-        let generation = u64::from(state.ticks > 0);
-        let target = Arc::new(Mutex::new(TargetResolution {
-            address: state.resolved,
-            error: None,
-            attempts: 0,
-        }));
-        let inner = Arc::new(Inner {
-            mode: Mode::Replay,
-            target_name: meta.target.clone(),
-            transport: "REPLAY".to_string(),
-            max_hops: meta.max_hops,
-            started_unix_ms: meta.created_unix_ms,
-            state: Mutex::new(state),
-            timeline: std::sync::RwLock::new(timeline),
-            target,
-            ptr: None,
-            asn: None,
-            resolver_stop: None,
-            generation: Arc::new(AtomicU64::new(generation)),
-            stop: AtomicBool::new(false),
-            stop_done: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
-            interval_ms: AtomicU64::new(interval_ms),
-            pending_interval_ms: AtomicU64::new(0),
-            packet_size: AtomicU16::new(DEFAULT_PACKET_SIZE),
-            dscp: AtomicU8::new(DEFAULT_DSCP),
-            ip_version: Arc::new(AtomicU8::new(encode_ip_version(IpVersion::Auto))),
-            plan: Mutex::new(VecDeque::new()),
-            plan_condvar: Condvar::new(),
-            latest_plan: Mutex::new(None),
-            latest_condvar: Condvar::new(),
-            results: ResultBoard::new(),
-            threads: Mutex::new(Threads::default()),
-            history_tx: Mutex::new(None),
-            history_bytes: AtomicU64::new(file_len),
-            history_error: Mutex::new(None),
-            replay_history_error: replay_error,
-            history_path: Mutex::new(Some(path.to_path_buf())),
-            engine_error: Mutex::new(None),
-            waker: Waker::default(),
-        });
         Ok(Arc::new(Monitor { inner }))
     }
 
@@ -1433,7 +1116,6 @@ impl Monitor {
         let mut state = EngineState::new(max_hops, interval_ms);
         state.resolved = Some(DEMO_TARGET);
         state.active_hops = hops;
-        state.last_active_recorded = hops;
         state.route_len = hops;
         state.target_ttl = Some(hops);
         let timeline = Timeline::new(
@@ -1475,16 +1157,10 @@ impl Monitor {
             latest_condvar: Condvar::new(),
             results: ResultBoard::new(),
             threads: Mutex::new(Threads::default()),
-            history_tx: Mutex::new(None),
-            history_bytes: AtomicU64::new(0),
-            history_error: Mutex::new(None),
-            replay_history_error: None,
-            history_path: Mutex::new(None),
             engine_error: Mutex::new(None),
             waker: Waker::default(),
         });
 
-        setup_history(&inner, &config, started, true);
         for index in 0..prefill_count {
             let unix_ms = started.saturating_add(index.saturating_mul(interval_ms));
             let (mask, outcomes) = demo_frame(seed, index, hops);
@@ -1508,7 +1184,6 @@ impl Monitor {
         match spawned {
             Ok(handle) => lock_recover(&inner.threads).demo = Some(handle),
             Err(error) => {
-                inner.finish_recording();
                 return Err(io::Error::new(
                     error.kind(),
                     format!("cannot start the demo thread: {error}"),
@@ -1516,112 +1191,6 @@ impl Monitor {
             }
         }
         Ok(Arc::new(Monitor { inner }))
-    }
-}
-
-fn apply_replay_event(
-    state: &mut EngineState,
-    event: &HistoryEvent,
-    route: &mut Route,
-    interval_ms: &mut u64,
-    max_hops: u8,
-) {
-    match event {
-        HistoryEvent::Route {
-            unix_ms,
-            active_hops,
-            route: new_route,
-        } => {
-            for slot in 0..usize::from(max_hops) {
-                let ttl = slot as u8 + 1;
-                let old = route.get(ttl);
-                let new = if ttl <= *active_hops {
-                    new_route.get(ttl)
-                } else {
-                    None
-                };
-                if old != new {
-                    state.note_route_change(ttl);
-                    state.note_route_event(RouteEvent {
-                        unix_ms: *unix_ms,
-                        ttl,
-                        old,
-                        new,
-                    });
-                }
-            }
-            *route = (**new_route).clone();
-            state.route_len = *active_hops;
-            state.active_hops = (*active_hops).min(max_hops).max(1);
-        }
-        HistoryEvent::Interval {
-            interval_ms: new_interval,
-            ..
-        } => {
-            *interval_ms = u64::from(*new_interval);
-            state.interval_ms = u64::from(*new_interval);
-            state.last_interval_recorded = *new_interval;
-        }
-    }
-}
-
-fn history_target(target: &str) -> String {
-    let mut end = target.len().min(63);
-    while !target.is_char_boundary(end) {
-        end -= 1;
-    }
-    target[..end].to_string()
-}
-
-/// Start history recording only when the user asked for an explicit file.
-///
-/// Without `--history <PATH>` the session is memory-only: the engine resolves
-/// no state directory, creates no directory, and spawns no writer thread.
-/// `--no-save` still wins over an explicit path.
-fn setup_history(inner: &Arc<Inner>, config: &MonitorConfig, created_unix_ms: u64, demo: bool) {
-    if config.no_save {
-        return;
-    }
-    let Some(path) = config.history_path.as_ref() else {
-        return;
-    };
-    let meta = HistoryMeta::new(
-        config.max_hops,
-        demo,
-        config.interval_ms.min(u64::from(u32::MAX)) as u32,
-        created_unix_ms,
-        history_target(&config.target),
-    );
-
-    let writer = match HistoryWriter::create_with_cap(path, &meta, config.history_max_bytes) {
-        Ok(writer) => writer,
-        Err(error) => {
-            inner.set_history_error(format!(
-                "cannot create history file {}: {error}",
-                path.display()
-            ));
-            return;
-        }
-    };
-
-    *lock_recover(&inner.history_path) = Some(path.clone());
-    inner
-        .history_bytes
-        .store(writer.bytes_written(), Ordering::SeqCst);
-    let (sender, receiver) = mpsc::sync_channel::<HistoryMsg>(HISTORY_QUEUE_CAPACITY);
-    let writer_inner = Arc::clone(inner);
-    let spawned = thread::Builder::new()
-        .name("mtrg-history".to_string())
-        .stack_size(THREAD_STACK_BYTES)
-        .spawn(move || writer_loop(receiver, writer, writer_inner));
-    match spawned {
-        Ok(handle) => {
-            *lock_recover(&inner.history_tx) = Some(sender);
-            lock_recover(&inner.threads).writer = Some(handle);
-        }
-        Err(error) => {
-            inner.set_history_error(format!("cannot start the history writer thread: {error}"));
-        }
     }
 }
 
@@ -1821,7 +1390,6 @@ fn collector_loop(inner: Arc<Inner>) {
             let mut queue = lock_recover(&inner.plan);
             loop {
                 if inner.stop.load(Ordering::SeqCst) {
-                    inner.finish_recording();
                     return;
                 }
                 if let Some(plan) = queue.pop_front() {
@@ -1837,7 +1405,6 @@ fn collector_loop(inner: Arc<Inner>) {
         };
         let outcomes = inner.wait_for_results(&plan);
         if inner.stop.load(Ordering::SeqCst) {
-            inner.finish_recording();
             return;
         }
         inner.ingest_frame(
@@ -1849,58 +1416,6 @@ fn collector_loop(inner: Arc<Inner>) {
             true,
         );
     }
-}
-
-fn writer_loop(receiver: Receiver<HistoryMsg>, mut writer: HistoryWriter, inner: Arc<Inner>) {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        loop {
-            match receiver.recv() {
-                Ok(HistoryMsg::Route {
-                    unix_ms,
-                    active_hops,
-                    route,
-                }) => {
-                    if let Err(error) = writer.write_route(unix_ms, active_hops, &route) {
-                        inner.set_history_error(error.to_string());
-                        let _ = writer.finish(wall_ms());
-                        break;
-                    }
-                }
-                Ok(HistoryMsg::Interval {
-                    unix_ms,
-                    interval_ms,
-                }) => {
-                    if let Err(error) = writer.write_interval(unix_ms, interval_ms) {
-                        inner.set_history_error(error.to_string());
-                        let _ = writer.finish(wall_ms());
-                        break;
-                    }
-                }
-                Ok(HistoryMsg::Tick(tick)) => {
-                    if let Err(error) = writer.write_tick(&tick) {
-                        inner.set_history_error(error.to_string());
-                        let _ = writer.finish(wall_ms());
-                        break;
-                    }
-                }
-                Ok(HistoryMsg::Finish) | Err(mpsc::RecvError) => {
-                    if let Err(error) = writer.finish(wall_ms()) {
-                        inner.set_history_error(error.to_string());
-                    }
-                    break;
-                }
-            }
-            inner
-                .history_bytes
-                .store(writer.bytes_written(), Ordering::SeqCst);
-        }
-    }));
-    if result.is_err() {
-        inner.set_history_error("history writer thread panicked".to_string());
-    }
-    inner
-        .history_bytes
-        .store(writer.bytes_written(), Ordering::SeqCst);
 }
 
 fn shutdown(inner: &Arc<Inner>) {
@@ -1917,29 +1432,7 @@ fn shutdown(inner: &Arc<Inner>) {
         }
     }
     join_handle(inner, threads.collector);
-    inner.finish_recording();
-    join_writer_bounded(inner, threads.writer, Instant::now() + SHUTDOWN_JOIN_BUDGET);
     inner.bump();
-}
-
-/// Join the history writer under the shutdown budget.
-///
-/// A writer blocked in `flush`/`sync_all` (a stalled network mount or full
-/// disk) must not hang process exit. It is detached at the deadline; the file
-/// remains readable to its last complete block.
-fn join_writer_bounded(inner: &Arc<Inner>, handle: Option<JoinHandle<()>>, deadline: Instant) {
-    let Some(handle) = handle else {
-        return;
-    };
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    if handle.join().is_err() {
-        inner.note_engine_error("the history writer thread panicked");
-    }
 }
 
 fn join_handle(inner: &Arc<Inner>, handle: Option<JoinHandle<()>>) {
@@ -2052,7 +1545,6 @@ fn demo_loop(inner: Arc<Inner>, seed: u64, mut index: u64, hops: u8) {
     loop {
         let observed = inner.waker.sequence();
         if inner.stop.load(Ordering::SeqCst) {
-            inner.finish_recording();
             return;
         }
         if inner.paused.load(Ordering::SeqCst) {
@@ -2118,7 +1610,7 @@ impl MonitorSource for Monitor {
             let state = lock_recover(&inner.state);
             let resolved = target_address.or(state.resolved);
             let (active_hops, route_len, hops) =
-                snapshot_hop_rows(&state, inner.mode, resolved, inner.max_hops);
+                snapshot_hop_rows(&state, resolved, inner.max_hops);
             (
                 resolved,
                 state.interval_ms,
@@ -2140,7 +1632,7 @@ impl MonitorSource for Monitor {
             |address| inner.ptr.as_ref().and_then(|ptr| ptr.lookup(address)),
             |address| inner.asn.as_ref().and_then(|asn| asn.lookup(address)),
         );
-        let resolving = inner.mode != Mode::Replay && resolved.is_none();
+        let resolving = resolved.is_none();
         let target_ttl = if resolving { None } else { target_ttl };
 
         let (span, recent_loss_pct) = {
@@ -2154,16 +1646,15 @@ impl MonitorSource for Monitor {
             (span, loss)
         };
 
-        let state = match inner.mode {
-            Mode::Replay => RunState::Replay,
-            Mode::Live | Mode::Demo if inner.stop.load(Ordering::SeqCst) => RunState::Stopped,
-            Mode::Live | Mode::Demo if resolved.is_none() => RunState::Resolving,
-            Mode::Live | Mode::Demo if inner.paused.load(Ordering::SeqCst) => RunState::Paused,
-            Mode::Live | Mode::Demo => RunState::Live,
+        let state = if inner.stop.load(Ordering::SeqCst) {
+            RunState::Stopped
+        } else if resolved.is_none() {
+            RunState::Resolving
+        } else if inner.paused.load(Ordering::SeqCst) {
+            RunState::Paused
+        } else {
+            RunState::Live
         };
-        let history_path = lock_recover(&inner.history_path).clone();
-        let history_bytes = inner.history_bytes.load(Ordering::SeqCst);
-        let history_error = inner.recorded_history_error();
         let resolution_error = target_error.or_else(|| lock_recover(&inner.engine_error).clone());
 
         Snapshot {
@@ -2184,9 +1675,6 @@ impl MonitorSource for Monitor {
             hops,
             span,
             recent_loss_pct,
-            history_path,
-            history_bytes,
-            history_error,
             resolution_error,
             route_events,
             generation: inner.generation.load(Ordering::SeqCst),
@@ -2207,9 +1695,6 @@ impl MonitorSource for Monitor {
 
     fn set_paused(&self, paused: bool) {
         let inner = &self.inner;
-        if inner.mode == Mode::Replay {
-            return;
-        }
         if inner.stop.load(Ordering::SeqCst) {
             return;
         }
@@ -2226,9 +1711,6 @@ impl MonitorSource for Monitor {
             return Err(format!(
                 "interval must be within {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} ms"
             ));
-        }
-        if self.inner.mode == Mode::Replay {
-            return Err("cannot change the interval while replaying".to_string());
         }
         if self.inner.stop.load(Ordering::SeqCst) {
             return Err("monitor is stopped".to_string());
@@ -2250,9 +1732,6 @@ impl MonitorSource for Monitor {
                 "packet size must be within {MIN_PACKET_SIZE}..={MAX_PACKET_SIZE} B"
             ));
         }
-        if self.inner.mode == Mode::Replay {
-            return Err("cannot change packet size while replaying".to_string());
-        }
         if self.inner.stop.load(Ordering::SeqCst) {
             return Err("monitor is stopped".to_string());
         }
@@ -2265,9 +1744,6 @@ impl MonitorSource for Monitor {
     fn set_dscp(&self, dscp: u8) -> Result<(), String> {
         if dscp > MAX_DSCP {
             return Err(format!("DSCP must be within 0..={MAX_DSCP}"));
-        }
-        if self.inner.mode == Mode::Replay {
-            return Err("cannot change DSCP while replaying".to_string());
         }
         if self.inner.stop.load(Ordering::SeqCst) {
             return Err("monitor is stopped".to_string());
@@ -2292,23 +1768,11 @@ impl MonitorSource for Monitor {
         self.inner.bump();
     }
 
-    fn history_path(&self) -> Option<PathBuf> {
-        lock_recover(&self.inner.history_path).clone()
-    }
-
     fn stop(&self) {
-        if self.inner.mode == Mode::Replay {
-            self.inner.stop.store(true, Ordering::SeqCst);
-            return;
-        }
         if self.inner.stop_done.swap(true, Ordering::SeqCst) {
             return;
         }
         shutdown(&self.inner);
-    }
-
-    fn is_replay(&self) -> bool {
-        self.inner.mode == Mode::Replay
     }
 }
 
@@ -2345,28 +1809,15 @@ mod tests {
         let mut state = EngineState::new(30, 1000);
         state.active_hops = 30;
 
-        for mode in [Mode::Live, Mode::Demo] {
-            let (active_hops, route_len, hops) = snapshot_hop_rows(&state, mode, None, 30);
-            assert_eq!((active_hops, route_len, hops.len()), (0, 0, 0));
-        }
+        let (active_hops, route_len, hops) = snapshot_hop_rows(&state, None, 30);
+        assert_eq!((active_hops, route_len, hops.len()), (0, 0, 0));
 
         state.active_hops = 12;
         state.route_len = 12;
-        let (active_hops, route_len, hops) =
-            snapshot_hop_rows(&state, Mode::Live, Some(address), 30);
+        let (active_hops, route_len, hops) = snapshot_hop_rows(&state, Some(address), 30);
         assert_eq!((active_hops, route_len), (12, 12));
         assert_eq!(hops.len(), 12);
         assert_eq!(hops[11].ttl, 12);
-
-        // Replay still shows recorded lanes even when the target name was not
-        // resolved from the file metadata.
-        assert_eq!(
-            snapshot_lanes(Mode::Replay, None, 30, 0),
-            SnapshotLanes {
-                active_hops: 30,
-                route_len: 0,
-            }
-        );
     }
 
     #[test]
@@ -2384,7 +1835,7 @@ mod tests {
         assert!(!state.paths[0].observe(Some(first), Some(alternate), 5_100));
         state.last_tick_ms = Some(5_100);
 
-        let (active_hops, route_len, hops) = snapshot_hop_rows(&state, Mode::Live, Some(target), 3);
+        let (active_hops, route_len, hops) = snapshot_hop_rows(&state, Some(target), 3);
         assert_eq!((active_hops, route_len), (2, 0));
         assert_eq!(hops.len(), 2);
         assert_eq!(hops[0].addr, Some(first));
@@ -2433,9 +1884,6 @@ mod tests {
             dscp: crate::config::DEFAULT_DSCP,
             ip_version: crate::config::IpVersion::Auto,
             retain_hours: u32::MAX,
-            history_path: None,
-            no_save: true,
-            history_max_bytes: 0,
             no_rdns: true,
             demo: true,
         };
@@ -2472,9 +1920,6 @@ mod tests {
                 dscp: crate::config::DEFAULT_DSCP,
                 ip_version: crate::config::IpVersion::Auto,
                 retain_hours: 1,
-                history_path: None,
-                no_save: true,
-                history_max_bytes: 0,
                 no_rdns: true,
                 demo: false,
             };
@@ -2493,9 +1938,6 @@ mod tests {
             dscp: crate::config::DEFAULT_DSCP,
             ip_version: crate::config::IpVersion::Auto,
             retain_hours: 1,
-            history_path: None,
-            no_save: true,
-            history_max_bytes: 0,
             no_rdns: true,
             demo: false,
         };
@@ -2577,7 +2019,7 @@ mod tests {
         // 30 s fallback must never be what releases this wait.
         let waker = Arc::new(Waker::default());
         let observed = waker.sequence();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::channel();
         let waiter = Arc::clone(&waker);
         thread::scope(|scope| {
             scope.spawn(move || {

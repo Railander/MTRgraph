@@ -1,7 +1,5 @@
 //! Timeline ring and per-pixel aggregation tests.
 
-use std::collections::VecDeque;
-
 use mtrg::config::{MAX_RETAIN_HOURS, RING_BUDGET_BYTES};
 use mtrg::model::{MAX_HOPS, NO_REPLY, Tick};
 use mtrg::timeline::{MAX_VIEW_WIDTH, Timeline};
@@ -56,6 +54,8 @@ fn seven_day_capacity_is_time_bound_at_every_hop_count() {
 
     let wide_fast = Timeline::new(168, 100, 64);
     assert_eq!(wide_fast.capacity(), RING_BUDGET_BYTES / 144);
+    // Worst-case RAM state (64 hops @ 100 ms = 10 ticks/s) still holds >= 24 h.
+    assert!((wide_fast.capacity() as u64) * 100 >= MS_PER_DAY);
 
     // Hop counts outside the data model are clamped defensively.
     assert_eq!(Timeline::new(1, 1000, 0).tick_bytes(), 16 + 2);
@@ -175,47 +175,6 @@ fn push_ignores_active_bits_beyond_the_stride() {
     assert_eq!(view.rtt(8), Some(507));
     assert_eq!(view.rtt(9), None);
     assert_eq!(timeline.view(0, 10, 16).lanes.len(), 8);
-}
-
-#[test]
-fn adopt_preserves_packed_rows_and_trims_to_retention() {
-    let mut ticks = VecDeque::new();
-    for index in 0..5_000_u64 {
-        let rtt = if index % 3 == 0 {
-            NO_REPLY
-        } else {
-            (index % 1000) as u16
-        };
-        ticks.push_back(tick(index * 1000, all_active(2), &[(1, rtt), (2, 9)]));
-    }
-    let timeline = Timeline::adopt(ticks, 1, 1000, 30);
-    assert_eq!(timeline.capacity(), 3_600);
-    assert_eq!(timeline.len(), 3_600);
-    assert_eq!(timeline.oldest().expect("oldest").unix_ms, 1_400_000);
-    assert_eq!(timeline.newest().expect("newest").unix_ms, 4_999_000);
-    let first = timeline.oldest().expect("oldest");
-    assert_eq!(first.active_mask, all_active(2));
-    assert!(first.active(2));
-    assert_eq!(first.rtt(2), Some(9));
-    assert_eq!(timeline.iter().len(), 3_600);
-
-    let empty = Timeline::adopt(VecDeque::new(), 168, 1000, 30);
-    assert!(empty.is_empty());
-    assert_eq!(empty.capacity(), WEEK_TICKS_1S);
-}
-
-#[test]
-fn adopt_keeps_short_inputs_intact() {
-    let mut ticks = VecDeque::new();
-    for index in 0..10_u64 {
-        ticks.push_back(tick(index, all_active(1), &[(1, index as u16)]));
-    }
-    let timeline = Timeline::adopt(ticks, 168, 10_000, 1);
-    assert_eq!(timeline.capacity(), 60_480);
-    assert_eq!(timeline.len(), 10);
-    assert_eq!(timeline.span(), Some((0, 9)));
-    assert_eq!(timeline.oldest().expect("oldest").rtt(1), Some(0));
-    assert_eq!(timeline.newest().expect("newest").rtt(1), Some(9));
 }
 
 #[test]

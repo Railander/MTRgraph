@@ -67,11 +67,6 @@ pub fn install_stop_flag() -> &'static AtomicBool {
     sys::install_stop_flag()
 }
 
-/// Per-user state directory for default history files.
-pub fn state_dir() -> io::Result<PathBuf> {
-    sys::state_dir()
-}
-
 /// Per-user roaming configuration directory for persisted UI settings.
 ///
 /// Windows uses `%APPDATA%\MTRgraph`; Unix uses `$XDG_CONFIG_HOME/mtrg` or

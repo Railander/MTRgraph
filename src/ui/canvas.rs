@@ -186,13 +186,15 @@ impl Canvas {
         self.pixels[index] = blend_rgb_linear(color, self.pixels[index], alpha, blend_tables());
     }
 
-    /// Blit one coverage mask (`w * h` alpha bytes, row-major) in `color`.
+    /// Blit one coverage mask (`w * h` alpha bytes, row-major) in `color`,
+    /// scaled by `opacity` (`0..=255`).
     ///
     /// This is the text fast path: the destination rectangle is clipped once
     /// against the canvas and the optional clip rect, then rows are blended
     /// through direct slice access. Output is pixel-identical to calling
     /// [`Self::blend_pixel_linear`] for every non-zero mask byte.
-    pub(crate) fn blit_coverage(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blit_coverage_alpha(
         &mut self,
         x: i32,
         y: i32,
@@ -200,8 +202,9 @@ impl Canvas {
         h: u32,
         alpha: &[u8],
         color: u32,
+        opacity: u8,
     ) {
-        if w == 0 || h == 0 || self.width == 0 || self.height == 0 {
+        if opacity == 0 || w == 0 || h == 0 || self.width == 0 || self.height == 0 {
             return;
         }
         let w_usize = w as usize;
@@ -232,7 +235,15 @@ impl Canvas {
             let dst_start = py as usize * stride + left as usize;
             let src = &alpha[src_start..src_start + columns];
             let dst = &mut self.pixels[dst_start..dst_start + columns];
-            for (pixel, &a) in dst.iter_mut().zip(src) {
+            for (pixel, &raw_a) in dst.iter_mut().zip(src) {
+                if raw_a == 0 {
+                    continue;
+                }
+                let a = if opacity == 255 {
+                    raw_a
+                } else {
+                    ((u16::from(raw_a) * u16::from(opacity) + 127) / 255) as u8
+                };
                 if a == 0 {
                     continue;
                 }
@@ -368,6 +379,21 @@ impl Canvas {
         max_width: u32,
     ) -> u32 {
         font::draw_text_fit(self, x, y, text, color, scale, max_width)
+    }
+
+    /// Draw fitted text with overall opacity (`0..=255`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_fit_alpha(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: u32,
+        scale: u32,
+        max_width: u32,
+        opacity: u8,
+    ) -> u32 {
+        font::draw_text_fit_alpha(self, x, y, text, color, scale, max_width, opacity)
     }
 
     /// Fill a [`Rect`].
@@ -557,34 +583,70 @@ impl Canvas {
 
     /// Draw a 1-pixel SDF anti-aliased rounded border around `rect`.
     pub fn outline_rounded_rect(&mut self, rect: Rect, radius: i32, color: u32) {
-        if rect.is_empty() {
+        self.outline_rounded_rect_alpha(rect, radius, color, 255);
+    }
+
+    /// Draw a 1-pixel SDF anti-aliased rounded border around `rect` with opacity `alpha`.
+    pub fn outline_rounded_rect_alpha(&mut self, rect: Rect, radius: i32, color: u32, alpha: u8) {
+        if rect.is_empty() || alpha == 0 {
             return;
         }
         let max_r = (rect.width / 2).min(rect.height / 2);
         let r_int = radius.clamp(0, max_r);
         if r_int <= 0 {
-            self.outline(rect, color);
+            if alpha == 255 {
+                self.outline(rect, color);
+            } else {
+                self.fill_rect_alpha(rect.x, rect.y, rect.width, 1, color, alpha);
+                if rect.height > 1 {
+                    self.fill_rect_alpha(
+                        rect.x,
+                        rect.bottom().saturating_sub(1),
+                        rect.width,
+                        1,
+                        color,
+                        alpha,
+                    );
+                }
+                if rect.height > 2 {
+                    self.fill_rect_alpha(rect.x, rect.y + 1, 1, rect.height - 2, color, alpha);
+                    if rect.width > 1 {
+                        self.fill_rect_alpha(
+                            rect.right().saturating_sub(1),
+                            rect.y + 1,
+                            1,
+                            rect.height - 2,
+                            color,
+                            alpha,
+                        );
+                    }
+                }
+            }
             return;
         }
         let corner = (r_int + 1).min(max_r);
         let mid_w = rect.width - 2 * corner;
         if mid_w > 0 {
-            self.hline(rect.x + corner, rect.y, mid_w, color);
-            self.hline(
+            self.fill_rect_alpha(rect.x + corner, rect.y, mid_w, 1, color, alpha);
+            self.fill_rect_alpha(
                 rect.x + corner,
                 rect.bottom().saturating_sub(1),
                 mid_w,
+                1,
                 color,
+                alpha,
             );
         }
         let mid_h = rect.height - 2 * corner;
         if mid_h > 0 {
-            self.vline(rect.x, rect.y + corner, mid_h, color);
-            self.vline(
+            self.fill_rect_alpha(rect.x, rect.y + corner, 1, mid_h, color, alpha);
+            self.fill_rect_alpha(
                 rect.right().saturating_sub(1),
                 rect.y + corner,
+                1,
                 mid_h,
                 color,
+                alpha,
             );
         }
 
@@ -595,6 +657,7 @@ impl Canvas {
         let rf = r_int as f32;
         let bx = (hx - rf).max(0.0);
         let by = (hy - rf).max(0.0);
+        let a_scale = f32::from(alpha);
 
         let y_ranges = [
             (rect.y, rect.y + corner),
@@ -613,7 +676,7 @@ impl Canvas {
                         let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rf;
                         let stroke_dist = (dist + 0.5).abs();
                         let cov = (1.0 - stroke_dist).clamp(0.0, 1.0);
-                        let a = (cov * 255.0 + 0.5) as u8;
+                        let a = (cov * a_scale + 0.5) as u8;
                         if a == 255 {
                             self.pixel(px, py, color);
                         } else if a > 0 {
@@ -1195,7 +1258,7 @@ mod tests {
                 expected.blend_pixel_linear(x + col as i32, y + row as i32, color, a);
             }
         }
-        actual.blit_coverage(x, y, w, h, &alpha, color);
+        actual.blit_coverage_alpha(x, y, w, h, &alpha, color, 255);
         assert_eq!(actual.pixels(), expected.pixels());
 
         // Off-canvas origin plus a clip rect exercises the bulk clipping.
@@ -1217,7 +1280,7 @@ mod tests {
                 expected.blend_pixel_linear(x - 4 + col as i32, y - 3 + row as i32, color, a);
             }
         }
-        actual.blit_coverage(x - 4, y - 3, w, h, &alpha, color);
+        actual.blit_coverage_alpha(x - 4, y - 3, w, h, &alpha, color, 255);
         assert_eq!(actual.pixels(), expected.pixels());
     }
 

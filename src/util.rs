@@ -1,7 +1,4 @@
-//! Tiny shared utilities: poison-recovering locks, RTT conversion, CRC-32.
-//!
-//! This is the only CRC-32 implementation in the crate; the history format
-//! uses it for every block.
+//! Tiny shared utilities: poison-recovering locks, RTT conversion, target sanitization.
 
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,103 +40,29 @@ pub fn u16_tenths(duration: Duration) -> u16 {
         .min(max) as u16
 }
 
-/// Incremental CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Crc32 {
-    state: u32,
-}
-
-/// Lookup table for the reflected CRC-32 polynomial.
+/// Whether a character is disallowed in target/host display strings.
 ///
-/// The table is computed at compile time (no build script or generated code),
-/// one entry per byte, and turns the eight-shift inner loop into one lookup.
-/// History blocks are CRC-checked on every append and replay pass.
-static CRC_TABLE: [u32; 256] = build_crc_table();
-
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
-    let mut index = 0_usize;
-    while index < 256 {
-        let mut crc = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                0xEDB8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[index] = crc;
-        index += 1;
-    }
-    table
-}
-
-impl Crc32 {
-    /// Start a new CRC with the standard `0xFFFFFFFF` initial value.
-    pub const fn new() -> Self {
-        Self { state: 0xFFFF_FFFF }
-    }
-
-    /// Restart the computation.
-    pub fn reset(&mut self) {
-        self.state = 0xFFFF_FFFF;
-    }
-
-    /// Feed bytes into the running CRC.
-    pub fn update(&mut self, data: &[u8]) {
-        let mut crc = self.state;
-        for &byte in data {
-            crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
-        }
-        self.state = crc;
-    }
-
-    /// Finish the CRC with the standard final XOR.
-    pub fn finalize(self) -> u32 {
-        !self.state
-    }
-}
-
-impl Default for Crc32 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// One-shot CRC-32 over `data`.
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = Crc32::new();
-    crc.update(data);
-    crc.finalize()
+/// Rejects terminal controls, Unicode bidi embedding/override/isolate controls,
+/// and line/paragraph separators so untrusted names cannot reorder or forge
+/// output.
+pub fn is_disallowed_target_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
-
-    #[test]
-    fn crc32_matches_the_standard_check_vector() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b""), 0);
-        assert_eq!(crc32(b"a"), 0xE8B7_BE43);
-    }
-
-    #[test]
-    fn crc32_incremental_equals_one_shot() {
-        let one_shot = crc32(b"The quick brown fox jumps over the lazy dog");
-        let mut incremental = Crc32::new();
-        incremental.update(b"The quick ");
-        incremental.update(b"brown fox jumps ");
-        incremental.update(b"over the lazy dog");
-        assert_eq!(incremental.finalize(), one_shot);
-
-        incremental.reset();
-        incremental.update(b"The quick brown fox jumps over the lazy dog");
-        assert_eq!(incremental.finalize(), one_shot);
-    }
 
     #[test]
     fn u16_tenths_rounds_to_tenth_millisecond_and_saturates() {

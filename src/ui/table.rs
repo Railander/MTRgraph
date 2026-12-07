@@ -75,40 +75,15 @@ pub(crate) struct CellCopyHit {
     pub(crate) text: String,
 }
 
-/// One action in the hop right-click context menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ContextAction {
-    CopyIp,
-    CopyPtr,
-    CopyAsn,
-    CopyRow,
-    CopyTable,
-    Whois,
-    ToggleFocus,
-}
-
-/// Open hop right-click context menu state.
-#[derive(Clone, Debug)]
-pub(crate) struct ContextMenuState {
+/// Anchored `"copied: ..."` pop-up displayed directly above the clicked cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopyPopup {
+    /// Click X coordinate in canvas pixels.
     pub(crate) x: i32,
+    /// Click Y coordinate in canvas pixels.
     pub(crate) y: i32,
-    pub(crate) hop_index: usize,
-    pub(crate) responder: usize,
-    pub(crate) ip: Option<IpAddr>,
-    pub(crate) ptr: Option<String>,
-    pub(crate) asn: Option<u32>,
-    pub(crate) is_focused: bool,
-}
-
-/// Open WHOIS modal state.
-#[derive(Clone, Debug)]
-pub(crate) struct WhoisModalState {
-    pub(crate) ip: IpAddr,
-    pub(crate) server: String,
-    pub(crate) loading: bool,
-    pub(crate) lines: Vec<String>,
-    pub(crate) is_error: bool,
-    pub(crate) scroll: usize,
+    /// Formatted label (e.g. `copied: 192.0.2.1`).
+    pub(crate) text: String,
 }
 
 #[derive(Clone, Copy)]
@@ -2299,419 +2274,68 @@ pub(crate) fn table_copy_hit(
     None
 }
 
-/// Format one hop row as a plain-text line for clipboard export.
-pub(crate) fn format_hop_row_text(
-    hop: &HopSnapshot,
-    focus_stats: Option<&[WindowHopStats]>,
-) -> String {
-    let m = effective_hop_metrics(hop, focus_stats);
-    let ip = hop
-        .addr
-        .map_or_else(|| "* * *".to_string(), |a| a.to_string());
-    let ptr = hop.name.as_deref().unwrap_or("--");
-    let asn = hop
-        .asn
-        .map_or_else(|| "--".to_string(), |a| format!("AS{a}"));
-    let fmt_opt = |v: Option<f32>| v.map_or_else(|| "--".to_string(), |x| format!("{x:.1}"));
-    format!(
-        "{:>2}  {:<39}  {:<36}  {:<9}  Sent:{:<5} Lost:{:<4} ({:>5.1}%)  Avg:{:>6}  Min:{:>6}  Max:{:>6}  StDev:{:>5}  Jit:{:>5}",
-        hop.ttl,
-        ip,
-        ptr,
-        asn,
-        m.sent,
-        m.sent.saturating_sub(m.recv),
-        m.loss_pct.clamp(0.0, 100.0),
-        fmt_opt(m.avg_ms),
-        fmt_opt(m.min_ms),
-        fmt_opt(m.max_ms),
-        fmt_opt(m.stddev_ms),
-        fmt_opt(m.jitter_ms),
-    )
-}
-
-/// Format the entire active tab's MTR table as plain text for clipboard export.
-pub(crate) fn format_mtr_table_text(
-    snapshot: &Snapshot,
-    focus_stats: Option<&[WindowHopStats]>,
-) -> String {
-    let mut out = String::new();
-    let mode = if focus_stats.is_some() {
-        " [FOCUS]"
+/// Compute the screen rectangle of the floating copy pop-up anchored directly
+/// above `(popup.x, popup.y)` and clamped within the canvas.
+pub(crate) fn copy_popup_rect(layout: &Layout, scale: u32, popup: &CopyPopup) -> Rect {
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let pad_x = 10 * s;
+    let pad_y = 5 * s;
+    let gap = 10 * s;
+    let margin = 8 * s;
+    let max_w = (layout.width - 2 * margin).max(1);
+    let text_w = (font::text_width(&popup.text, scale) as i32).min((max_w - 2 * pad_x).max(1));
+    let w = (text_w + 2 * pad_x).min(max_w);
+    let h = line_h + 2 * pad_y;
+    let card_x = (popup.x - w / 2).clamp(margin, (layout.width - w - margin).max(margin));
+    let above_y = popup.y - h - gap;
+    let card_y = if above_y >= margin {
+        above_y
     } else {
-        ""
+        (popup.y + gap).min((layout.height - h - margin).max(margin))
     };
-    out.push_str(&format!(
-        "MTRgraph - {}{mode} (interval {} ms, size {} B, DSCP {})\n",
-        snapshot.target, snapshot.interval_ms, snapshot.packet_size, snapshot.dscp
-    ));
-    for hop in &snapshot.hops {
-        out.push_str(&format_hop_row_text(hop, focus_stats));
-        out.push('\n');
-    }
-    out
+    Rect::new(card_x, card_y, w, h)
 }
 
-fn context_menu_items(
-    menu: &ContextMenuState,
-    lang: Lang,
-) -> [(ContextAction, &'static str, bool); 7] {
-    [
-        (
-            ContextAction::CopyIp,
-            i18n::CTX_COPY_IP.get(lang),
-            menu.ip.is_some(),
-        ),
-        (
-            ContextAction::CopyPtr,
-            i18n::CTX_COPY_PTR.get(lang),
-            menu.ptr.is_some(),
-        ),
-        (
-            ContextAction::CopyAsn,
-            i18n::CTX_COPY_ASN.get(lang),
-            menu.asn.is_some(),
-        ),
-        (ContextAction::CopyRow, i18n::CTX_COPY_ROW.get(lang), true),
-        (
-            ContextAction::CopyTable,
-            i18n::CTX_COPY_TABLE.get(lang),
-            true,
-        ),
-        (
-            ContextAction::Whois,
-            i18n::CTX_WHOIS.get(lang),
-            menu.ip.is_some(),
-        ),
-        (
-            ContextAction::ToggleFocus,
-            if menu.is_focused {
-                i18n::CTX_SHOW_ALL_HOPS.get(lang)
-            } else {
-                i18n::CTX_FOCUS_HOP.get(lang)
-            },
-            true,
-        ),
-    ]
-}
-
-fn context_menu_layout(
-    menu: &ContextMenuState,
-    canvas_w: i32,
-    canvas_h: i32,
-    scale: u32,
-    lang: Lang,
-) -> (Rect, [Rect; 7]) {
-    let s = font::ui_scale(scale);
-    let line_h = font::line_height(scale) as i32;
-    let pad = 4 * s;
-    let row_h = line_h + 8 * s;
-    let items = context_menu_items(menu, lang);
-    let mut widest = 0_i32;
-    for (_, label, _) in items {
-        widest = widest.max(font::text_width(label, scale) as i32);
-    }
-    let w = (widest + 24 * s)
-        .max(140 * s)
-        .min((canvas_w - 16 * s).max(1));
-    let h = 7 * row_h + 2 * pad;
-    let x = menu.x.clamp(8 * s, (canvas_w - w - 8 * s).max(8 * s));
-    let y = menu.y.clamp(8 * s, (canvas_h - h - 8 * s).max(8 * s));
-    let card = Rect::new(x, y, w, h);
-    let mut rows = [Rect::EMPTY; 7];
-    for (i, r) in rows.iter_mut().enumerate() {
-        *r = Rect::new(
-            x + pad,
-            y + pad + i as i32 * row_h,
-            (w - 2 * pad).max(1),
-            row_h,
-        );
-    }
-    (card, rows)
-}
-
-/// Hit-test a pointer position against the open hop context menu.
-pub(crate) fn context_menu_hit(
-    menu: &ContextMenuState,
-    canvas_w: i32,
-    canvas_h: i32,
-    scale: u32,
-    lang: Lang,
-    x: i32,
-    y: i32,
-) -> Option<Option<ContextAction>> {
-    let (card, rows) = context_menu_layout(menu, canvas_w, canvas_h, scale, lang);
-    if !card.contains(x, y) {
-        return None;
-    }
-    let items = context_menu_items(menu, lang);
-    for (i, rect) in rows.iter().enumerate() {
-        if rect.contains(x, y) {
-            let (action, _, enabled) = items[i];
-            return Some(enabled.then_some(action));
-        }
-    }
-    Some(None)
-}
-
-/// Draw the floating hop right-click context menu.
-pub(crate) fn draw_context_menu(
-    canvas: &mut Canvas,
-    theme: &Theme,
-    menu: &ContextMenuState,
-    scale: u32,
-    hover: Option<(i32, i32)>,
-    lang: Lang,
-) {
-    let s = font::ui_scale(scale);
-    let line_h = font::line_height(scale) as i32;
-    let (card, rows) = context_menu_layout(
-        menu,
-        canvas.width() as i32,
-        canvas.height() as i32,
-        scale,
-        lang,
-    );
-    let radius = 4 * s;
-    canvas.fill_rounded_rect_alpha(
-        Rect::new(card.x + 2 * s, card.y + 3 * s, card.width, card.height),
-        radius,
-        0x0000_0000,
-        84,
-    );
-    canvas.fill_rounded_rect(card, radius, theme.panel);
-    canvas.outline_rounded_rect(card, radius, theme.grid);
-
-    let items = context_menu_items(menu, lang);
-    let disabled_color = blend(theme.muted, theme.panel, 5);
-    for (i, rect) in rows.iter().enumerate() {
-        let (_, label, enabled) = items[i];
-        let hovered = enabled && hover.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-        if hovered {
-            canvas.fill_rounded_rect(*rect, 3 * s, theme.row_hover);
-        }
-        let color = if !enabled {
-            disabled_color
-        } else if hovered {
-            theme.text
-        } else {
-            theme.muted
-        };
-        canvas.text_fit(
-            rect.x + 8 * s,
-            rect.y + (rect.height - line_h) / 2,
-            label,
-            color,
-            scale,
-            (rect.width - 16 * s).max(1) as u32,
-        );
-        if i == 2 || i == 4 {
-            canvas.hline(
-                card.x + 6 * s,
-                rect.bottom(),
-                (card.width - 12 * s).max(0),
-                blend(theme.grid, theme.panel, 3),
-            );
-        }
-    }
-}
-
-/// Geometry of the centered WHOIS modal (`card`, `copy_btn`, `close_btn`, `body_rect`).
-pub(crate) fn whois_modal_rects(
-    layout: &Layout,
-    scale: u32,
-    lang: Lang,
-) -> (Rect, Rect, Rect, Rect) {
-    let s = font::ui_scale(scale);
-    let pad = 16 * s;
-    let line_h = font::line_height(scale) as i32;
-    let title_h = line_h + 10 * s;
-    let width = (layout.width - 2 * pad).min(780 * s).max(1);
-    let height = (layout.height - 2 * pad).min(560 * s).max(1);
-    let card = Rect::new(
-        (layout.width - width) / 2,
-        (layout.height - height) / 2,
-        width,
-        height,
-    );
-    let close_side = (line_h + 8 * s).min(24 * s).max(16 * s);
-    let close_btn = Rect::new(
-        card.right() - pad - close_side,
-        card.y + pad - 3 * s,
-        close_side,
-        close_side,
-    );
-    let copy_label = i18n::WHOIS_COPY_ALL.get(lang);
-    let copy_w = font::text_width(copy_label, scale) as i32 + 14 * s;
-    let copy_h = line_h + 6 * s;
-    let copy_btn = Rect::new(
-        close_btn.x - 8 * s - copy_w,
-        close_btn.y + (close_side - copy_h) / 2,
-        copy_w,
-        copy_h,
-    );
-    let body_top = card.y + pad + title_h + 8 * s;
-    let body = Rect::new(
-        card.x + pad,
-        body_top,
-        (card.width - 2 * pad).max(1),
-        (card.bottom() - pad - body_top).max(1),
-    );
-    (card, copy_btn, close_btn, body)
-}
-
-/// Draw the centered WHOIS lookup modal overlay.
-pub(crate) fn draw_whois_modal(
+/// Draw the anchored `"copied: ..."` pop-up directly above the clicked cell
+/// with overall opacity `alpha` (`0..=255`).
+pub(crate) fn draw_copy_popup(
     canvas: &mut Canvas,
     theme: &Theme,
     layout: &Layout,
     scale: u32,
-    modal: &WhoisModalState,
-    hover: Option<(i32, i32)>,
-    lang: Lang,
+    popup: &CopyPopup,
+    alpha: u8,
 ) {
-    use std::fmt::Write as _;
-    let s = font::ui_scale(scale);
-    let pad = 16 * s;
-    let line_h = font::line_height(scale) as i32;
-    let line_step = line_h + 3 * s;
-
-    canvas.fill_rect_alpha(0, 0, layout.width, layout.height, 0x0000_0000, 110);
-    let (card, copy_btn, close_btn, body) = whois_modal_rects(layout, scale, lang);
-    let radius = 5 * s;
-    canvas.fill_rounded_rect_alpha(
-        Rect::new(card.x + 4 * s, card.y + 4 * s, card.width, card.height),
-        radius,
-        0x0000_0000,
-        84,
-    );
-    canvas.fill_rounded_rect(card, radius, theme.panel);
-    canvas.outline_rounded_rect(card, radius, theme.grid);
-
-    let mut title = TextBuf::<128>::new();
-    let _ = write!(title, "{} - {}", i18n::WHOIS_TITLE.get(lang), modal.ip);
-    if !modal.server.is_empty() && !modal.loading {
-        let _ = write!(title, " ({})", modal.server);
-    }
-    let title_room = (copy_btn.x - 8 * s - (card.x + pad)).max(1) as u32;
-    canvas.text_fit(
-        card.x + pad,
-        card.y + pad,
-        title.as_str(),
-        theme.text,
-        scale,
-        title_room,
-    );
-
-    if !modal.loading && !modal.lines.is_empty() {
-        let copy_hovered = hover.is_some_and(|(x, y)| copy_btn.contains(x, y));
-        canvas.fill_rounded_rect(
-            copy_btn,
-            3 * s,
-            if copy_hovered {
-                theme.row_hover
-            } else {
-                theme.panel_alt
-            },
-        );
-        canvas.outline_rounded_rect(
-            copy_btn,
-            3 * s,
-            if copy_hovered {
-                theme.accent
-            } else {
-                theme.grid
-            },
-        );
-        let label = i18n::WHOIS_COPY_ALL.get(lang);
-        let tw = font::text_width(label, scale) as i32;
-        canvas.text(
-            copy_btn.x + (copy_btn.width - tw) / 2,
-            copy_btn.y + (copy_btn.height - line_h) / 2,
-            label,
-            if copy_hovered {
-                theme.text
-            } else {
-                theme.muted
-            },
-            scale,
-        );
-    }
-
-    let close_hovered = hover.is_some_and(|(x, y)| close_btn.contains(x, y));
-    draw_close_button(canvas, theme, close_btn, scale, close_hovered);
-    canvas.hline(
-        card.x + pad,
-        body.y - 4 * s,
-        (card.width - 2 * pad).max(0),
-        theme.grid,
-    );
-
-    canvas.fill_rounded_rect(body, 3 * s, theme.panel_alt);
-    canvas.outline_rounded_rect(body, 3 * s, blend(theme.grid, theme.panel, 3));
-
-    let inner = Rect::new(
-        body.x + 8 * s,
-        body.y + 6 * s,
-        (body.width - 20 * s).max(1),
-        (body.height - 12 * s).max(1),
-    );
-    canvas.set_clip(Some(inner));
-    if modal.loading {
-        canvas.text_fit(
-            inner.x,
-            inner.y,
-            i18n::WHOIS_LOADING.get(lang),
-            theme.accent,
-            scale,
-            inner.width as u32,
-        );
-    } else {
-        let visible = (inner.height / line_step).max(1) as usize;
-        let max_scroll = modal.lines.len().saturating_sub(visible);
-        let scroll = modal.scroll.min(max_scroll);
-        let text_color = if modal.is_error {
-            theme.loss
-        } else {
-            theme.text
-        };
-        for (row, line) in modal
-            .lines
-            .iter()
-            .skip(scroll)
-            .take(visible + 1)
-            .enumerate()
-        {
-            let y = inner.y + row as i32 * line_step;
-            if y >= inner.bottom() {
-                break;
-            }
-            let color = if !modal.is_error && (line.starts_with('%') || line.starts_with('#')) {
-                theme.muted
-            } else {
-                text_color
-            };
-            canvas.text_fit(inner.x, y, line, color, scale, inner.width as u32);
-        }
-        canvas.set_clip(None);
-        if max_scroll > 0 {
-            draw_scrollbar(
-                canvas,
-                theme,
-                body.right() - 8 * s,
-                body.y + 4 * s,
-                8 * s,
-                (body.height - 8 * s).max(1),
-                visible,
-                modal.lines.len(),
-                scroll,
-                max_scroll,
-                s,
-            );
-        }
+    if alpha == 0 || popup.text.is_empty() {
         return;
     }
-    canvas.set_clip(None);
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let pad_x = 10 * s;
+    let card = copy_popup_rect(layout, scale, popup);
+    let radius = 4 * s;
+    let shadow_alpha = ((u16::from(alpha) * 72) / 255) as u8;
+    if shadow_alpha > 0 {
+        canvas.fill_rounded_rect_alpha(
+            Rect::new(card.x + 2 * s, card.y + 3 * s, card.width, card.height),
+            radius,
+            0x0000_0000,
+            shadow_alpha,
+        );
+    }
+    canvas.fill_rounded_rect_alpha(card, radius, theme.panel, alpha);
+    canvas.outline_rounded_rect_alpha(card, radius, theme.accent, alpha);
+    let room = (card.width - 2 * pad_x).max(1) as u32;
+    canvas.text_fit_alpha(
+        card.x + pad_x,
+        card.y + (card.height - line_h) / 2,
+        &popup.text,
+        theme.text,
+        scale,
+        room,
+        alpha,
+    );
 }
 
 /// Map a pointer position to a table row index, including a partially visible

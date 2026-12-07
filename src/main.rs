@@ -51,8 +51,6 @@ impl From<String> for RunFailure {
 /// Why the headless loop returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeadlessEnd {
-    /// Replay summary printed, or the loop ended normally.
-    Completed,
     /// SIGINT/SIGTERM stop flag.
     Interrupted,
     /// `--duration-secs` deadline.
@@ -146,9 +144,6 @@ fn monitor_config(args: &Args, ip_version: IpVersion) -> Result<MonitorConfig, S
         dscp: args.dscp,
         ip_version,
         retain_hours: args.retain_hours,
-        history_path: args.history.clone(),
-        no_save: args.no_save,
-        history_max_bytes: args.history_max_bytes(),
         no_rdns: args.no_rdns,
         demo: args.demo,
     })
@@ -156,18 +151,11 @@ fn monitor_config(args: &Args, ip_version: IpVersion) -> Result<MonitorConfig, S
 
 /// Build the monitor selected by the command line.
 fn start_monitor(args: &Args, ip_version: IpVersion) -> Result<Arc<Monitor>, String> {
-    if let Some(path) = args.replay.as_deref() {
-        return Monitor::replay(path, args.retain_hours)
-            .map_err(|error| format!("cannot open {}: {error}", status_path(path)));
-    }
     let config = monitor_config(args, ip_version)?;
     Monitor::start(config).map_err(|error| format!("cannot start the monitor: {error}"))
 }
 
 /// Per-run probe options shared by new and restored GUI tabs.
-///
-/// GUI tabs are live and memory-only: `history_path` is always empty and
-/// `no_save` is always true. Only the initial CLI tab can carry `--history`.
 #[derive(Clone, Copy)]
 struct TabDefaults {
     interval_ms: u64,
@@ -177,7 +165,6 @@ struct TabDefaults {
     dscp: u8,
     ip_version: IpVersion,
     retain_hours: u32,
-    history_max_bytes: u64,
     no_rdns: bool,
 }
 
@@ -191,7 +178,6 @@ impl TabDefaults {
             dscp: args.dscp,
             ip_version,
             retain_hours: args.retain_hours,
-            history_max_bytes: args.history_max_bytes(),
             no_rdns: args.no_rdns,
         }
     }
@@ -206,9 +192,6 @@ impl TabDefaults {
             dscp: dscp.min(MAX_DSCP),
             ip_version: self.ip_version,
             retain_hours: self.retain_hours,
-            history_path: None,
-            no_save: true,
-            history_max_bytes: self.history_max_bytes,
             no_rdns: self.no_rdns,
             demo: false,
         }
@@ -253,7 +236,7 @@ fn run(args: Args) -> Result<(), RunFailure> {
     // Install the process stop flag before any monitor or GUI thread starts.
     // The GUI backend requests the same process-wide singleton.
     let stop = platform::install_stop_flag();
-    let has_initial_monitor = args.target.is_some() || args.replay.is_some();
+    let has_initial_monitor = args.target.is_some();
     let persisted = load_persisted_ui(&args);
     let effective_lang = if args.lang_explicit {
         args.lang
@@ -273,11 +256,11 @@ fn run(args: Args) -> Result<(), RunFailure> {
             .map_or(IpVersion::Auto, |saved| saved.ip_version)
     };
 
-    // Headless, replay, and demo runs need a real monitor before the first
-    // status line or frame: failures must be reported immediately and demo
-    // screenshots must contain data. An ordinary interactive host tab starts
-    // its monitor on a background thread after the window is already visible.
-    let eager = args.headless || args.replay.is_some() || args.demo;
+    // Headless and demo runs need a real monitor before the first status line
+    // or frame: failures must be reported immediately and demo screenshots
+    // must contain data. An ordinary interactive host tab starts its monitor
+    // on a background thread after the window is already visible.
+    let eager = args.headless || args.demo;
     let monitor = if has_initial_monitor && eager {
         Some(start_monitor(&args, effective_ip_version)?)
     } else {
@@ -295,24 +278,17 @@ fn run(args: Args) -> Result<(), RunFailure> {
     let mut stdout_closed = false;
     let mut headless_end = None;
 
-    if let Some(source) = gui_source.as_ref() {
-        let initial = source.snapshot();
-        if args.headless {
+    if args.headless {
+        if let Some(source) = gui_source.as_ref() {
+            let initial = source.snapshot();
             match print_header(&initial) {
-                Ok(()) => {
-                    if let Some(error) = &initial.history_error {
-                        stderr_line(&format!("warning: {}", one_line(error)));
-                    }
-                }
+                Ok(()) => {}
                 Err(RunFailure::BrokenPipe) => stdout_closed = true,
                 Err(failure) => return Err(failure),
             }
-        } else {
-            report_gui_start(&initial);
         }
     }
 
-    let replay = gui_source.as_ref().is_some_and(|source| source.is_replay());
     let outcome: Result<Option<UiApp>, RunFailure> = if args.headless {
         let Some(monitor) = monitor.as_ref() else {
             return Err(RunFailure::Runtime(
@@ -323,7 +299,7 @@ fn run(args: Args) -> Result<(), RunFailure> {
             headless_end = Some(HeadlessEnd::BrokenPipe);
             Ok(None)
         } else {
-            match run_headless(monitor, &args, stop, replay) {
+            match run_headless(monitor, &args, stop) {
                 Ok(end) => {
                     if end == HeadlessEnd::BrokenPipe {
                         stdout_closed = true;
@@ -369,7 +345,6 @@ fn run(args: Args) -> Result<(), RunFailure> {
             ));
         }
     }
-    // Always finalize the initial recording too, even when its tab was closed.
     if let Some(source) = gui_source.as_ref() {
         source.stop();
     }
@@ -377,7 +352,7 @@ fn run(args: Args) -> Result<(), RunFailure> {
         monitor.stop();
     }
 
-    let final_snapshot = if args.headless && !replay {
+    let final_snapshot = if args.headless {
         monitor.as_ref().map(|monitor| monitor.snapshot())
     } else {
         None
@@ -417,7 +392,6 @@ fn run(args: Args) -> Result<(), RunFailure> {
     // broken stdout pipe or a user interrupt still exits cleanly.
     let unresolved_deadline = !stdout_closed
         && matches!(headless_end, Some(HeadlessEnd::Deadline))
-        && !replay
         && final_snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.resolved.is_none());
@@ -435,51 +409,13 @@ fn run(args: Args) -> Result<(), RunFailure> {
 /// One-line startup header for headless mode.
 fn print_header(snapshot: &Snapshot) -> Result<(), RunFailure> {
     let line = format!(
-        "mtrg: target={} resolved={} transport={} state={} interval_ms={} max_hops={} history={}",
+        "mtrg: target={} resolved={} transport={} state={} interval_ms={} max_hops={}",
         snapshot.target,
         format_resolved(snapshot),
         snapshot.transport,
         snapshot.state,
         snapshot.interval_ms,
         snapshot.max_hops,
-        format_history_path(snapshot),
-    );
-    stdout_line(&line)
-}
-
-/// Startup diagnostics for GUI mode (the window is the primary output).
-fn report_gui_start(snapshot: &Snapshot) {
-    match snapshot.history_path.as_deref() {
-        Some(path) if snapshot.state.is_replay() => {
-            stderr_line(&format!("replay: {}", status_path(path)));
-        }
-        Some(path) => stderr_line(&format!("recording: {}", status_path(path))),
-        None => stderr_line("recording: not recording"),
-    }
-    if let Some(error) = &snapshot.history_error {
-        stderr_line(&format!("warning: {}", one_line(error)));
-    }
-}
-
-/// Replay + headless: print the loaded metadata and exit without starting a
-/// status loop.
-fn print_replay(snapshot: &Snapshot) -> Result<(), RunFailure> {
-    let warnings = snapshot
-        .history_error
-        .as_deref()
-        .map_or_else(|| "none".to_string(), one_line);
-    let line = format!(
-        "replay: path={} target={} created_utc={} interval_ms={} max_hops={} ticks={} span={} span_ms={} state={} warnings={}",
-        format_history_path(snapshot),
-        snapshot.target,
-        timefmt::format_utc_iso8601(snapshot.started_unix_ms),
-        snapshot.interval_ms,
-        snapshot.max_hops,
-        snapshot.ticks,
-        timefmt::format_duration(snapshot.span),
-        snapshot.span,
-        snapshot.state,
-        warnings,
     );
     stdout_line(&line)
 }
@@ -488,13 +424,6 @@ fn format_resolved(snapshot: &Snapshot) -> String {
     snapshot
         .resolved
         .map_or_else(|| "resolving".to_string(), |address| address.to_string())
-}
-
-fn format_history_path(snapshot: &Snapshot) -> String {
-    snapshot
-        .history_path
-        .as_deref()
-        .map_or_else(|| "not recording".to_string(), status_path)
 }
 
 /// Render a user-supplied path for a one-line status or error message.
@@ -521,13 +450,7 @@ fn run_headless(
     monitor: &Arc<Monitor>,
     args: &Args,
     stop: &AtomicBool,
-    replay: bool,
 ) -> Result<HeadlessEnd, RunFailure> {
-    if replay {
-        print_replay(&monitor.snapshot())?;
-        return Ok(HeadlessEnd::Completed);
-    }
-
     let started = Instant::now();
     let deadline = args.duration_secs.map(Duration::from_secs);
     let mut next_status = Duration::ZERO;
@@ -561,8 +484,6 @@ struct HeadlessSummary {
     loss: String,
     last: String,
     average: String,
-    history: String,
-    history_error: Option<String>,
 }
 
 fn headless_summary(snapshot: &Snapshot) -> HeadlessSummary {
@@ -578,34 +499,26 @@ fn headless_summary(snapshot: &Snapshot) -> HeadlessSummary {
     let average = target
         .and_then(|hop| hop.avg_ms)
         .map_or_else(|| "-".to_string(), |rtt| format!("{rtt:.1}ms"));
-    let (history, history_error) = history_status(snapshot);
     HeadlessSummary {
         loss,
         last,
         average,
-        history,
-        history_error,
     }
 }
 
 /// Compact one-line status for the headless loop.
 fn print_status(snapshot: &Snapshot) -> Result<(), RunFailure> {
     let summary = headless_summary(snapshot);
-    let mut line = format!(
-        "state={} ticks={} active={} target_loss={} last={} avg={} history={} resolution_error={}",
+    let line = format!(
+        "state={} ticks={} active={} target_loss={} last={} avg={} resolution_error={}",
         snapshot.state,
         snapshot.ticks,
         snapshot.active_hops,
         summary.loss,
         summary.last,
         summary.average,
-        summary.history,
         format_resolution_error(snapshot),
     );
-    if let Some(error) = summary.history_error {
-        line.push_str(" history_error=");
-        line.push_str(&error);
-    }
     stdout_line(&line)
 }
 
@@ -613,7 +526,7 @@ fn print_status(snapshot: &Snapshot) -> Result<(), RunFailure> {
 fn print_final(snapshot: &Snapshot) -> Result<(), RunFailure> {
     let summary = headless_summary(snapshot);
     let line = format!(
-        "final: state={} ticks={} active={} span={} target_loss={} last={} avg={} history={} path={} resolution_error={}",
+        "final: state={} ticks={} active={} span={} target_loss={} last={} avg={} resolution_error={}",
         snapshot.state,
         snapshot.ticks,
         snapshot.active_hops,
@@ -621,31 +534,9 @@ fn print_final(snapshot: &Snapshot) -> Result<(), RunFailure> {
         summary.loss,
         summary.last,
         summary.average,
-        summary.history,
-        format_history_path(snapshot),
         format_resolution_error(snapshot),
     );
-    stdout_line(&line)?;
-    if let Some(error) = summary.history_error {
-        stdout_line(&format!("final_warning: {error}"))?;
-    }
-    Ok(())
-}
-
-fn history_status(snapshot: &Snapshot) -> (String, Option<String>) {
-    if snapshot.history_path.is_some() {
-        (
-            format!("{}B", snapshot.history_bytes),
-            snapshot.history_error.as_deref().map(one_line),
-        )
-    } else if snapshot.history_error.is_some() {
-        (
-            "error".to_string(),
-            snapshot.history_error.as_deref().map(one_line),
-        )
-    } else {
-        ("off".to_string(), None)
-    }
+    stdout_line(&line)
 }
 
 fn target_hop(snapshot: &Snapshot) -> Option<&HopSnapshot> {
@@ -662,11 +553,10 @@ struct PersistedUi {
 
 /// Resolve and load `ui-state.conf` for an ordinary live GUI run.
 ///
-/// Headless, replay, demo, and screenshot modes skip the file entirely so
-/// their output stays deterministic and they never overwrite a user's tabs.
+/// Headless, demo, and screenshot modes skip the file entirely so their output
+/// stays deterministic and they never overwrite a user's tabs.
 fn load_persisted_ui(args: &Args) -> PersistedUi {
-    let persist =
-        !args.headless && args.screenshot.is_none() && args.replay.is_none() && !args.demo;
+    let persist = !args.headless && args.screenshot.is_none() && !args.demo;
     if !persist {
         return PersistedUi {
             state_path: None,
@@ -797,7 +687,7 @@ fn one_line(text: &str) -> String {
         if clean.len() >= 200 {
             break;
         }
-        clean.push(if mtrg::history::is_disallowed_target_char(character) {
+        clean.push(if mtrg::util::is_disallowed_target_char(character) {
             '?'
         } else {
             character
@@ -811,11 +701,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_path_status_stays_on_one_line() {
-        let mut snapshot = Snapshot::empty();
-        snapshot.history_path = Some(std::path::PathBuf::from("bad\n\u{1b}name.mtrg"));
-        let text = format_history_path(&snapshot);
-        assert_eq!(text, "bad??name.mtrg");
+    fn status_path_stays_on_one_line() {
+        let text = status_path(Path::new("bad\n\u{1b}name.ppm"));
+        assert_eq!(text, "bad??name.ppm");
         assert!(!text.contains('\n'), "path split the status line");
         assert!(!text.contains('\u{1b}'), "escape sequence reached stdout");
     }

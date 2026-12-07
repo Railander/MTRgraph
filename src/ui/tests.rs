@@ -235,15 +235,7 @@ impl MonitorSource for StaticSource {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-
     fn stop(&self) {}
-
-    fn is_replay(&self) -> bool {
-        false
-    }
 }
 
 /// Mutable source used by the frozen-view and refresh-parity tests.
@@ -300,15 +292,7 @@ impl MonitorSource for MutableViewSource {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-
     fn stop(&self) {}
-
-    fn is_replay(&self) -> bool {
-        false
-    }
 }
 
 fn app_with_target(target: &str) -> UiApp {
@@ -669,20 +653,12 @@ impl MonitorSource for CountingSource {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-
     fn stop(&self) {
         if !self.stop_delay.is_zero() {
             std::thread::sleep(self.stop_delay);
         }
         self.stops
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn is_replay(&self) -> bool {
-        false
     }
 }
 
@@ -1264,44 +1240,6 @@ fn factory_errors_are_visible_and_keep_the_field_open() {
 }
 
 #[test]
-fn history_errors_are_toasted_once_per_new_error() {
-    let mut snapshot = Snapshot::empty();
-    snapshot.target = "recording.example".to_string();
-    snapshot.history_error = Some("disk full at block 42".to_string());
-    let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
-    assert!(app.update());
-    let status = app.footer_status.as_ref().expect("history error toast");
-    assert_eq!(status.kind, StatusKind::Error);
-    assert!(
-        status.text.contains("recording stopped") && status.text.contains("disk full at block 42"),
-        "{}",
-        status.text
-    );
-
-    // The same persistent error does not re-post after the toast expires.
-    app.footer_status = None;
-    app.footer_status_at = None;
-    app.needs_redraw = false;
-    assert!(!app.update());
-    assert!(app.footer_status.is_none());
-
-    // Replay wording is distinct.
-    let mut snapshot = Snapshot::empty();
-    snapshot.target = "replay.example".to_string();
-    snapshot.state = RunState::Replay;
-    snapshot.history_error = Some("bad ROUTE payload".to_string());
-    let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
-    assert!(app.update());
-    let status = app.footer_status.as_ref().expect("replay error toast");
-    assert_eq!(status.kind, StatusKind::Error);
-    assert!(
-        status.text.contains("replay error") && status.text.contains("bad ROUTE payload"),
-        "{}",
-        status.text
-    );
-}
-
-#[test]
 fn tab_limit_is_eight_and_stop_all_reaches_every_source() {
     let (factory, stops) = counting_factory(false);
     let mut app = UiApp::empty(UiOptions::default(), Some(factory));
@@ -1427,13 +1365,7 @@ fn tab_creation_reads_the_generation_before_the_snapshot() {
         fn set_interval(&self, _interval_ms: u64) -> Result<(), String> {
             Ok(())
         }
-        fn history_path(&self) -> Option<std::path::PathBuf> {
-            None
-        }
         fn stop(&self) {}
-        fn is_replay(&self) -> bool {
-            false
-        }
     }
 
     let source = Arc::new(BumpingSource {
@@ -1973,9 +1905,6 @@ fn draggable_dividers_brush_zoom_and_mtr_hop_selection() {
         dscp: crate::config::DEFAULT_DSCP,
         ip_version: crate::config::IpVersion::Auto,
         retain_hours: crate::config::DEFAULT_RETAIN_HOURS,
-        history_path: None,
-        no_save: true,
-        history_max_bytes: crate::config::DEFAULT_HISTORY_MAX_MB * crate::config::MIB_BYTES,
         no_rdns: true,
         demo: true,
     };
@@ -2398,15 +2327,7 @@ impl MonitorSource for PerfSource {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-
     fn stop(&self) {}
-
-    fn is_replay(&self) -> bool {
-        false
-    }
 }
 
 fn perf_source(width: u32) -> PerfSource {
@@ -2805,7 +2726,7 @@ fn settings_ip_protocol_dropdown_sits_above_language_and_switches_protocol() {
 }
 
 #[test]
-fn click_to_copy_ip_ptr_asn_and_right_click_context_menu_work_in_both_table_views() {
+fn right_click_copies_ip_ptr_asn_with_anchored_fading_popup_and_left_click_selects_hop() {
     let mut snapshot = snapshot_with_hops(2);
     snapshot.hops[0].name = Some("gw.example.net".to_string());
     snapshot.hops[0].asn = Some(64512);
@@ -2819,9 +2740,9 @@ fn click_to_copy_ip_ptr_asn_and_right_click_context_menu_work_in_both_table_view
     });
     let mut canvas = Canvas::new(1, 1);
     app.draw(&mut canvas);
-    let initial_selected = app.tabs[0].selected_hop;
+    assert_eq!(app.tabs[0].selected_hop, Some(1));
 
-    // Mini-MTR: click IP, PTR, and ASN lines on row 0.
+    // Mini-MTR coordinates for row 0's IP, PTR, and ASN lines.
     let s = font::ui_scale(app.font_px);
     let line_h = font::line_height(app.font_px) as i32;
     let rows_top = app.layout.stats.y + app.layout.metrics.table_header_h;
@@ -2832,52 +2753,73 @@ fn click_to_copy_ip_ptr_asn_and_right_click_context_menu_work_in_both_table_view
     let line3_y = line2_y + line_h + s;
     let click_x = app.layout.stats.x + 36 * s;
 
+    // Left-clicking the IP text toggles hop selection instead of copying.
     assert!(app.handle(UiEvent::MouseDown {
         x: click_x,
         y: line1_y + 2,
         button: MouseButton::Left,
     }));
+    assert_eq!(app.take_clipboard_text(), None);
+    assert!(app.copy_flash.is_none());
+    assert!(app.copy_popup.is_none());
+    assert_eq!(app.tabs[0].selected_hop, Some(0));
+
+    // Right-clicking IP copies it, flashes the cell, and anchors the pop-up right above the click.
+    let click_y = line1_y + 2;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: click_x,
+        y: click_y,
+        button: MouseButton::Right,
+    }));
     assert_eq!(app.take_clipboard_text().as_deref(), Some("192.0.2.1"));
     assert!(app.copy_flash.is_some());
-    assert_eq!(
-        app.tabs[0].selected_hop, initial_selected,
-        "copying IP must not toggle hop selection"
+    assert!(
+        app.footer_status.is_none(),
+        "copy feedback uses anchored pop-up, not bottom status toast"
     );
-    // Draw with copy_flash active so the visual highlight halo path is exercised.
+    let (popup, alpha) = app.active_copy_popup().expect("anchored copy popup");
+    assert_eq!(alpha, 255);
+    assert_eq!((popup.x, popup.y), (click_x, click_y));
+    assert!(popup.text.contains("192.0.2.1"));
+    let rect = table::copy_popup_rect(&app.layout, app.font_px, popup);
+    assert!(
+        rect.bottom() <= click_y,
+        "popup must sit directly above the click point: rect={rect:?}, click_y={click_y}"
+    );
+    assert!(rect.x >= 0 && rect.right() <= app.layout.width);
+    assert!(rect.y >= 0 && rect.bottom() <= app.layout.height);
+    assert_eq!(
+        app.tabs[0].selected_hop,
+        Some(0),
+        "right-clicking IP must not toggle hop selection"
+    );
+    // Draw with copy_flash and copy_popup active.
     app.draw(&mut canvas);
 
+    // Right-click PTR and ASN lines.
     assert!(app.handle(UiEvent::MouseDown {
         x: click_x,
         y: line2_y + 2,
-        button: MouseButton::Left,
+        button: MouseButton::Right,
     }));
     assert_eq!(app.take_clipboard_text().as_deref(), Some("gw.example.net"));
 
     assert!(app.handle(UiEvent::MouseDown {
         x: click_x,
         y: line3_y + 2,
-        button: MouseButton::Left,
+        button: MouseButton::Right,
     }));
     assert_eq!(app.take_clipboard_text().as_deref(), Some("64512"));
 
-    // Right-click opens hop context menu; Copy full MTR table works and closes menu.
-    assert!(app.handle(UiEvent::MouseDown {
-        x: app.layout.stats.x + 60,
+    // Right-clicking a numeric metric cell (not IP/PTR/ASN) does nothing (no context menu).
+    assert!(!app.handle(UiEvent::MouseDown {
+        x: app.layout.stats.right() - 20,
         y: rows_top + 10,
         button: MouseButton::Right,
     }));
-    assert!(app.context_menu.is_some());
-    app.draw(&mut canvas);
-    let menu = app.context_menu.clone().unwrap();
-    app.execute_context_action(&menu, table::ContextAction::CopyTable);
-    let table_text = app.take_clipboard_text().expect("table copied");
-    assert!(table_text.contains("192.0.2.1"));
-    assert!(table_text.contains("gw.example.net"));
-    assert!(table_text.contains("AS64512"));
-    assert!(app.handle(UiEvent::Key { key: Key::Escape }));
-    assert!(app.context_menu.is_none());
+    assert_eq!(app.take_clipboard_text(), None);
 
-    // Switch to full-MTR view and verify click-to-copy works there too.
+    // Switch to full-MTR view and verify right-click copy works there too.
     app.tabs[0].mtr_only = true;
     app.recompute_layout();
     app.draw(&mut canvas);
@@ -2885,32 +2827,27 @@ fn click_to_copy_ip_ptr_asn_and_right_click_context_menu_work_in_both_table_view
     assert!(app.handle(UiEvent::MouseDown {
         x: app.layout.stats.x + 50,
         y: mtr_row_y,
-        button: MouseButton::Left,
+        button: MouseButton::Right,
     }));
     assert_eq!(app.take_clipboard_text().as_deref(), Some("192.0.2.1"));
     assert!(app.copy_flash.is_some());
+    assert!(app.active_copy_popup().is_some());
     app.draw(&mut canvas);
 
-    // WHOIS modal renders, copies all lines, and closes on Escape.
-    app.whois = Some(table::WhoisModalState {
-        ip: "192.0.2.1".parse().unwrap(),
-        server: "whois.iana.org".to_string(),
-        loading: false,
-        lines: vec!["NetName: TEST-NET-1".to_string(), "OrgId: IANA".to_string()],
-        is_error: false,
-        scroll: 0,
-    });
-    app.draw(&mut canvas);
-    let (_, copy_btn, _, _) = table::whois_modal_rects(&app.layout, app.font_px, app.lang);
-    assert!(app.handle(UiEvent::MouseDown {
-        x: copy_btn.x + 4,
-        y: copy_btn.y + 4,
-        button: MouseButton::Left,
-    }));
-    assert_eq!(
-        app.take_clipboard_text().as_deref(),
-        Some("NetName: TEST-NET-1\nOrgId: IANA")
+    // Verify exact 1 s hold + 1 s fade curve.
+    assert_eq!(copy_popup_alpha(Duration::ZERO), Some(255));
+    assert_eq!(copy_popup_alpha(Duration::from_millis(999)), Some(255));
+    assert_eq!(copy_popup_alpha(Duration::from_millis(1_000)), Some(255));
+    let mid = copy_popup_alpha(Duration::from_millis(1_500)).expect("mid fade");
+    assert!(
+        (120..=135).contains(&mid),
+        "expected ~128 at 1.5s, got {mid}"
     );
-    assert!(app.handle(UiEvent::Key { key: Key::Escape }));
-    assert!(app.whois.is_none());
+    let late = copy_popup_alpha(Duration::from_millis(1_900)).expect("late fade");
+    assert!(
+        late > 0 && late < 40,
+        "expected faint alpha at 1.9s, got {late}"
+    );
+    assert_eq!(copy_popup_alpha(Duration::from_millis(2_000)), None);
+    assert_eq!(copy_popup_alpha(Duration::from_millis(2_500)), None);
 }

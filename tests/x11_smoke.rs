@@ -77,15 +77,7 @@ impl MonitorSource for Fixture {
         Ok(())
     }
 
-    fn history_path(&self) -> Option<PathBuf> {
-        None
-    }
-
     fn stop(&self) {}
-
-    fn is_replay(&self) -> bool {
-        false
-    }
 }
 
 /// `DISPLAY` values safe to open: a non-zero local display number such as

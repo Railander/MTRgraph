@@ -30,13 +30,11 @@ MTRgraph - per-hop latency and packet-loss monitor
 USAGE:
   mtrg [OPTIONS] <HOST>
   mtrg [OPTIONS]            GUI host launcher (no monitor started)
-  mtrg --replay <FILE> [OPTIONS]
 
 TARGET:
   <HOST>                    ASCII hostname, IPv4, or IPv6 address (max 253 bytes)
-  A positional path ending in .mtrg is treated as --replay.
   Without a target the GUI opens an empty launcher or restores the saved
-  live tabs; --headless and --history still require a target.
+  live tabs; --headless still requires a target.
 
 OPTIONS:
   --interval-ms <100..10000>     sampling interval (default 1000)
@@ -46,13 +44,9 @@ OPTIONS:
   --dscp <0..63>                 6-bit DSCP code point (default 0)
   --ip-version <auto|ipv4|ipv6>  IP protocol preference (default: saved, else auto)
   --retain-hours <1..168>        in-memory retention (default 168)
-  --history <PATH>               explicit history file
-  --no-save                      do not record history
-  --history-max-mb <16..4096>    history cap (default 512)
   --no-rdns                      disable reverse-DNS and ASN lookups
   --headless                     no GUI; status lines on stdout
   --duration-secs <N>            clean exit after N seconds
-  --replay <FILE>                view a recorded session; send no packets
   --demo                         deterministic synthetic 12-hop session
   --theme <dark|light>           UI theme (default: saved, else build)
   --lang <en|ptbr>               UI language (default: saved, else build)
@@ -63,10 +57,7 @@ OPTIONS:
   --version                      print the version and exit 0
 
 CONFLICTS:
-  --replay with probe flags (--interval-ms, --timeout-ms, --max-hops,
-  --packet-size, --dscp, --ip-version, --no-rdns), --history, or a positional
-  target; --demo with --replay; --screenshot with --headless; --no-save with
-  --history.
+  --screenshot with --headless.
 
 EXIT CODES:
   0 clean completion, 1 runtime error, 2 usage or validation error.
@@ -75,7 +66,7 @@ EXIT CODES:
 /// Parsed options for a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Args {
-    /// Target hostname or IPv4 literal; `None` only for replay.
+    /// Target hostname or IP literal; `None` opens the GUI host launcher.
     pub target: Option<String>,
     /// Sampling interval in milliseconds.
     pub interval_ms: u64,
@@ -93,20 +84,12 @@ pub struct Args {
     pub ip_version_explicit: bool,
     /// In-memory retention in hours.
     pub retain_hours: u32,
-    /// Explicit history output path.
-    pub history: Option<PathBuf>,
-    /// Disable recording.
-    pub no_save: bool,
-    /// History cap in mebibytes.
-    pub history_max_mb: u64,
     /// Disable reverse-DNS.
     pub no_rdns: bool,
     /// Run without a window.
     pub headless: bool,
     /// Clean exit after this many seconds.
     pub duration_secs: Option<u64>,
-    /// Recorded session to replay.
-    pub replay: Option<PathBuf>,
     /// Use the synthetic demo engine.
     pub demo: bool,
     /// Dark or light UI theme.
@@ -141,13 +124,9 @@ impl Default for Args {
             ip_version: IpVersion::Auto,
             ip_version_explicit: false,
             retain_hours: config::DEFAULT_RETAIN_HOURS,
-            history: None,
-            no_save: false,
-            history_max_mb: config::DEFAULT_HISTORY_MAX_MB,
             no_rdns: false,
             headless: false,
             duration_secs: None,
-            replay: None,
             demo: false,
             theme: ThemeChoice::default(),
             lang: Lang::default(),
@@ -159,13 +138,6 @@ impl Default for Args {
             exit_after_ms: config::DEFAULT_SCREENSHOT_EXIT_MS,
             exit_after_explicit: false,
         }
-    }
-}
-
-impl Args {
-    /// History cap in bytes, derived from `--history-max-mb`.
-    pub fn history_max_bytes(&self) -> u64 {
-        self.history_max_mb.saturating_mul(config::MIB_BYTES)
     }
 }
 
@@ -237,9 +209,7 @@ impl fmt::Display for CliError {
                 write!(f, "value for {option} must be in {min}..={max}")
             }
             Self::InvalidTarget(reason) => write!(f, "invalid target: {reason}"),
-            Self::MissingTarget => {
-                f.write_str("expected a target host, --replay <FILE>, or --demo")
-            }
+            Self::MissingTarget => f.write_str("expected a target host or --demo"),
             Self::MultipleTargets => f.write_str("only one target may be given"),
             Self::Conflict { a, b } => write!(f, "{a} conflicts with {b}"),
         }
@@ -328,13 +298,7 @@ where
     let mut out = Args::default();
     let mut it = args.into_iter();
 
-    let mut interval_set = false;
     let mut timeout_set = false;
-    let mut max_hops_set = false;
-    let mut packet_size_set = false;
-    let mut dscp_set = false;
-    let mut no_rdns_set = false;
-    let mut history_set = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -348,7 +312,6 @@ where
                     config::MIN_INTERVAL_MS,
                     config::MAX_INTERVAL_MS,
                 )?;
-                interval_set = true;
             }
             "--timeout-ms" => {
                 let value = take_value(&mut it, "--timeout-ms")?;
@@ -369,7 +332,6 @@ where
                     u64::from(config::MAX_MAX_HOPS),
                 )?;
                 out.max_hops = hops as u8;
-                max_hops_set = true;
             }
             "--packet-size" => {
                 let value = take_value(&mut it, "--packet-size")?;
@@ -380,13 +342,11 @@ where
                     u64::from(config::MAX_PACKET_SIZE),
                 )?;
                 out.packet_size = size as u16;
-                packet_size_set = true;
             }
             "--dscp" => {
                 let value = take_value(&mut it, "--dscp")?;
                 let dscp = parse_bounded(&value, "--dscp", 0, u64::from(config::MAX_DSCP))?;
                 out.dscp = dscp as u8;
-                dscp_set = true;
             }
             "--ip-version" => {
                 let value = take_value(&mut it, "--ip-version")?;
@@ -406,39 +366,11 @@ where
                 )?;
                 out.retain_hours = hours as u32;
             }
-            "--history" => {
-                let value = take_value(&mut it, "--history")?;
-                out.history = Some(PathBuf::from(value));
-                history_set = true;
-            }
-            "--no-save" => out.no_save = true,
-            "--history-max-mb" => {
-                let value = take_value(&mut it, "--history-max-mb")?;
-                out.history_max_mb = parse_bounded(
-                    &value,
-                    "--history-max-mb",
-                    config::MIN_HISTORY_MAX_MB,
-                    config::MAX_HISTORY_MAX_MB,
-                )?;
-            }
-            "--no-rdns" => {
-                out.no_rdns = true;
-                no_rdns_set = true;
-            }
+            "--no-rdns" => out.no_rdns = true,
             "--headless" => out.headless = true,
             "--duration-secs" => {
                 let value = take_value(&mut it, "--duration-secs")?;
                 out.duration_secs = Some(parse_unbounded(&value, "--duration-secs")?);
-            }
-            "--replay" => {
-                let value = take_value(&mut it, "--replay")?;
-                if out.replay.is_some() {
-                    return Err(CliError::Conflict {
-                        a: "--replay",
-                        b: "a second replay file",
-                    });
-                }
-                out.replay = Some(PathBuf::from(value));
             }
             "--demo" => out.demo = true,
             "--theme" => {
@@ -474,25 +406,10 @@ where
             }
             _ if arg.starts_with('-') => return Err(CliError::UnknownOption(arg)),
             _ => {
-                if arg.len() > 5 && arg[arg.len() - 5..].eq_ignore_ascii_case(".mtrg")
-                    || arg.eq_ignore_ascii_case(".mtrg")
-                {
-                    if out.target.is_some() {
-                        return Err(CliError::MultipleTargets);
-                    }
-                    if out.replay.is_some() {
-                        return Err(CliError::Conflict {
-                            a: "--replay",
-                            b: "a second replay file",
-                        });
-                    }
-                    out.replay = Some(PathBuf::from(arg));
-                } else {
-                    if out.target.is_some() {
-                        return Err(CliError::MultipleTargets);
-                    }
-                    out.target = Some(arg);
+                if out.target.is_some() {
+                    return Err(CliError::MultipleTargets);
                 }
+                out.target = Some(arg);
             }
         }
     }
@@ -501,52 +418,16 @@ where
         out.timeout_ms = out.interval_ms.min(config::DEFAULT_TIMEOUT_MS);
     }
 
-    if out.replay.is_some() {
-        if out.demo {
-            return Err(conflict("--replay", "--demo"));
-        }
-        if out.target.is_some() {
-            return Err(conflict("--replay", "a positional target"));
-        }
-        if history_set {
-            return Err(conflict("--replay", "--history"));
-        }
-        if interval_set {
-            return Err(conflict("--replay", "--interval-ms"));
-        }
-        if timeout_set {
-            return Err(conflict("--replay", "--timeout-ms"));
-        }
-        if max_hops_set {
-            return Err(conflict("--replay", "--max-hops"));
-        }
-        if packet_size_set {
-            return Err(conflict("--replay", "--packet-size"));
-        }
-        if dscp_set {
-            return Err(conflict("--replay", "--dscp"));
-        }
-        if out.ip_version_explicit {
-            return Err(conflict("--replay", "--ip-version"));
-        }
-        if no_rdns_set {
-            return Err(conflict("--replay", "--no-rdns"));
-        }
-    }
-
     if out.screenshot.is_some() && out.headless {
         return Err(conflict("--screenshot", "--headless"));
     }
-    if out.no_save && history_set {
-        return Err(conflict("--no-save", "--history"));
-    }
 
-    if out.replay.is_none() && out.target.is_none() {
+    if out.target.is_none() {
         if out.demo {
             out.target = Some("demo".to_string());
-        } else if out.headless || history_set {
-            // A window without a target is a valid empty launcher, but the
-            // non-GUI modes still need a session to work with.
+        } else if out.headless {
+            // A window without a target is a valid empty launcher, but
+            // headless mode still needs a target to monitor.
             return Err(CliError::MissingTarget);
         }
     }
@@ -683,13 +564,9 @@ mod tests {
         assert_eq!(parsed.timeout_ms, 1000);
         assert_eq!(parsed.max_hops, 30);
         assert_eq!(parsed.retain_hours, config::DEFAULT_RETAIN_HOURS);
-        assert_eq!(parsed.history, None);
-        assert!(!parsed.no_save);
-        assert_eq!(parsed.history_max_mb, 512);
         assert!(!parsed.no_rdns);
         assert!(!parsed.headless);
         assert_eq!(parsed.duration_secs, None);
-        assert_eq!(parsed.replay, None);
         assert!(!parsed.demo);
         assert_eq!(parsed.theme, ThemeChoice::default());
         assert_eq!(parsed.lang, Lang::default());
@@ -700,7 +577,6 @@ mod tests {
         assert_eq!(parsed.screenshot, None);
         assert_eq!(parsed.exit_after_ms, 1500);
         assert!(!parsed.exit_after_explicit);
-        assert_eq!(parsed.history_max_bytes(), 512 * config::MIB_BYTES);
     }
 
     #[test]
@@ -714,10 +590,6 @@ mod tests {
             "12",
             "--retain-hours",
             "6",
-            "--history",
-            "/tmp/session.mtrg",
-            "--history-max-mb",
-            "64",
             "--no-rdns",
             "--headless",
             "--duration-secs",
@@ -736,8 +608,6 @@ mod tests {
         assert_eq!(parsed.timeout_ms, 200);
         assert_eq!(parsed.max_hops, 12);
         assert_eq!(parsed.retain_hours, 6);
-        assert_eq!(parsed.history, Some(PathBuf::from("/tmp/session.mtrg")));
-        assert_eq!(parsed.history_max_mb, 64);
         assert!(parsed.no_rdns);
         assert!(parsed.headless);
         assert_eq!(parsed.duration_secs, Some(30));
@@ -754,8 +624,7 @@ mod tests {
 
     #[test]
     fn boolean_flags_work_without_values() {
-        let parsed = args(&["--no-save", "--no-rdns", "--headless", "127.0.0.1"]);
-        assert!(parsed.no_save);
+        let parsed = args(&["--no-rdns", "--headless", "127.0.0.1"]);
         assert!(parsed.no_rdns);
         assert!(parsed.headless);
     }
@@ -800,12 +669,6 @@ mod tests {
                 CliError::OutOfRange { .. }
             ));
         }
-        for value in ["15", "4097"] {
-            assert!(matches!(
-                error(&["--history-max-mb", value, "example.com"]),
-                CliError::OutOfRange { .. }
-            ));
-        }
         for value in ["0", "3"] {
             assert!(matches!(
                 error(&["--ui-scale", value, "example.com"]),
@@ -835,8 +698,6 @@ mod tests {
                 "1",
                 "--retain-hours",
                 "1",
-                "--history-max-mb",
-                "16",
                 "--ui-scale",
                 "1",
                 "a.example",
@@ -854,8 +715,6 @@ mod tests {
                 "64",
                 "--retain-hours",
                 &max_retain,
-                "--history-max-mb",
-                "4096",
                 "--ui-scale",
                 "2",
                 "a.example",
@@ -887,22 +746,6 @@ mod tests {
                 env!("CARGO_PKG_VERSION_MINOR")
             )
         );
-    }
-
-    #[test]
-    fn replay_accepts_a_path_and_no_target() {
-        let parsed = args(&["--replay", "/tmp/session.mtrg"]);
-        assert_eq!(parsed.replay, Some(PathBuf::from("/tmp/session.mtrg")));
-        assert_eq!(parsed.target, None);
-    }
-
-    #[test]
-    fn mtrg_positional_is_replay() {
-        let parsed = args(&["/tmp/session.mtrg"]);
-        assert_eq!(parsed.replay, Some(PathBuf::from("/tmp/session.mtrg")));
-        assert_eq!(parsed.target, None);
-        let parsed = args(&["relative name.mtrg"]);
-        assert_eq!(parsed.replay, Some(PathBuf::from("relative name.mtrg")));
     }
 
     #[test]
@@ -945,57 +788,9 @@ mod tests {
     #[test]
     fn documented_conflicts_are_rejected() {
         assert!(matches!(
-            error(&["--replay", "a.mtrg", "--demo"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "example.com"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--interval-ms", "500"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--timeout-ms", "500"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--max-hops", "10"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--no-rdns"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--history", "out.mtrg"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
             error(&["--screenshot", "a.ppm", "--headless", "example.com"]),
             CliError::Conflict { .. }
         ));
-        assert!(matches!(
-            error(&["--no-save", "--history", "out.mtrg", "example.com"]),
-            CliError::Conflict { .. }
-        ));
-    }
-
-    #[test]
-    fn replay_allows_view_options() {
-        let parsed = args(&[
-            "--replay",
-            "a.mtrg",
-            "--retain-hours",
-            "6",
-            "--duration-secs",
-            "5",
-            "--headless",
-        ]);
-        assert_eq!(parsed.retain_hours, 6);
-        assert_eq!(parsed.duration_secs, Some(5));
-        assert!(parsed.headless);
     }
 
     #[test]
@@ -1005,12 +800,12 @@ mod tests {
             CliError::MissingValue("--interval-ms")
         ));
         assert!(matches!(
-            error(&["--interval-ms", "--no-save", "example.com"]),
+            error(&["--interval-ms", "--no-rdns", "example.com"]),
             CliError::MissingValue("--interval-ms")
         ));
         assert!(matches!(
-            error(&["--history", "", "example.com"]),
-            CliError::MissingValue("--history")
+            error(&["--screenshot", "", "example.com"]),
+            CliError::MissingValue("--screenshot")
         ));
         assert!(matches!(
             error(&["--bogus", "example.com"]),
@@ -1029,20 +824,15 @@ mod tests {
     }
 
     #[test]
-    fn target_is_required_for_headless_and_file_outputs() {
+    fn target_is_required_for_headless_mode() {
         // A GUI run without a target is the empty host launcher, not an error.
         let launcher = args(&[]);
         assert_eq!(launcher.target, None);
-        assert_eq!(launcher.replay, None);
         assert!(!launcher.demo);
         assert!(!launcher.headless);
 
         assert_eq!(
             error(&["--headless", "--duration-secs", "5"]),
-            CliError::MissingTarget
-        );
-        assert_eq!(
-            error(&["--history", "/tmp/out.mtrg"]),
             CliError::MissingTarget
         );
     }
@@ -1067,22 +857,6 @@ mod tests {
             error(&["example.com", "other.example"]),
             CliError::MultipleTargets
         );
-        assert_eq!(
-            error(&["example.com", "session.mtrg"]),
-            CliError::MultipleTargets
-        );
-    }
-
-    #[test]
-    fn duplicate_replay_sources_are_rejected() {
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--replay", "b.mtrg"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "b.mtrg"]),
-            CliError::Conflict { .. }
-        ));
     }
 
     #[test]
@@ -1204,28 +978,5 @@ mod tests {
             error(&["--ip-version", "ipv5", "example.com"]),
             CliError::InvalidValue { .. }
         ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--packet-size", "64"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--dscp", "46"]),
-            CliError::Conflict { .. }
-        ));
-        assert!(matches!(
-            error(&["--replay", "a.mtrg", "--ip-version", "ipv6"]),
-            CliError::Conflict { .. }
-        ));
-    }
-
-    #[test]
-    fn positional_mtrg_extension_is_case_insensitive() {
-        match parse(["SESSION.MTRG".to_string()]).expect("uppercase .MTRG parses") {
-            Action::Run(args) => {
-                assert_eq!(args.replay, Some(PathBuf::from("SESSION.MTRG")));
-                assert_eq!(args.target, None);
-            }
-            other => panic!("unexpected action: {other:?}"),
-        }
     }
 }

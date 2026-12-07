@@ -140,7 +140,6 @@ texts! {
     TARGET_PLACEHOLDER = ("target", "alvo"),
     WAITING_ROUTE = ("Waiting for route data", "Aguardando dados da rota"),
     WAITING_DATA = ("Waiting for data", "Aguardando dados"),
-    REPLAY_EMPTY = ("Replay contains no samples", "A reprodução não contém amostras"),
     MONITORING_STOPPED = ("Monitoring stopped", "Monitoramento parado"),
     TRACING_ROUTE = ("Tracing route...", "Rastreando a rota..."),
     NO_TARGET_ROUTE = ("No target route yet", "Ainda sem rota até o alvo"),
@@ -165,7 +164,7 @@ texts! {
     HELP_SCROLL = ("Move hop focus and scroll it into view", "Mover o foco do salto e rolar até ele"),
     HELP_DRAG = ("Brush-zoom or pan the timeline graph", "Arraste para ampliar ou mover o gráfico da linha do tempo"),
     HELP_UNITS = ("Units: RTT in milliseconds, loss in percent.", "Unidades: RTT em milissegundos, perda em porcentagem."),
-    HELP_ICMP = ("ICMP caveat: routers may deprioritize replies, so intermediate-hop loss is not necessarily end-to-end loss. Only the target lane measures target reachability. Replay is read-only; demo sessions are synthetic.", "Aviso ICMP: roteadores podem dar menos prioridade às respostas, então a perda em saltos intermediários não é necessariamente perda de ponta a ponta. Somente o salto do alvo mede o alcance do alvo. A reprodução é somente leitura; sessões de demonstração são sintéticas."),
+    HELP_ICMP = ("ICMP caveat: routers may deprioritize replies, so intermediate-hop loss is not necessarily end-to-end loss. Only the target lane measures target reachability. Demo sessions are synthetic.", "Aviso ICMP: roteadores podem dar menos prioridade às respostas, então a perda em saltos intermediários não é necessariamente perda de ponta a ponta. Somente o salto do alvo mede o alcance do alvo. Sessões de demonstração são sintéticas."),
 
     // Settings popover.
     SETTINGS = ("Settings", "Configurações"),
@@ -180,20 +179,9 @@ texts! {
     LANGUAGE = ("Language", "Idioma"),
     RESTORE_DEFAULTS = ("Restore defaults", "Restaurar padrões"),
 
-    // Probe controls and hop context menu / WHOIS.
+    // Probe controls.
     PACKET_SIZE_TIP = ("ICMP payload size (16-1472 B): click to edit or scroll", "Tamanho do pacote ICMP (16-1472 B): clique para editar ou role"),
     DSCP_TIP = ("DSCP / ToS (0-63): click to edit or scroll", "DSCP / ToS (0-63): clique para editar ou role"),
-    CTX_COPY_IP = ("Copy IP", "Copiar IP"),
-    CTX_COPY_PTR = ("Copy PTR", "Copiar PTR"),
-    CTX_COPY_ASN = ("Copy ASN", "Copiar ASN"),
-    CTX_COPY_ROW = ("Copy hop row", "Copiar linha do salto"),
-    CTX_COPY_TABLE = ("Copy MTR table", "Copiar tabela MTR"),
-    CTX_WHOIS = ("WHOIS lookup", "Consulta WHOIS"),
-    CTX_FOCUS_HOP = ("Focus this hop", "Focar este salto"),
-    CTX_SHOW_ALL_HOPS = ("Show all hops", "Mostrar todos os saltos"),
-    WHOIS_TITLE = ("WHOIS", "WHOIS"),
-    WHOIS_LOADING = ("Querying WHOIS...", "Consultando WHOIS..."),
-    WHOIS_COPY_ALL = ("Copy all", "Copiar tudo"),
 
     // Host entry and launcher.
     INPUT_PLACEHOLDER = ("Add new host", "Adicionar novo host"),
@@ -204,7 +192,7 @@ texts! {
     LAUNCHER_CLICK = ("Select any hop in the table to focus its full graph.", "Selecione um salto na tabela para focar o gráfico completo dele."),
     LAUNCHER_DRAG = ("Drag on the main graph to focus and zoom; click graph to reset.", "Arraste no gráfico principal para focar e ampliar; clique para redefinir."),
     LAUNCHER_HELP = ("Open keyboard shortcuts and controls at any time.", "Abra os atalhos de teclado e controles a qualquer momento."),
-    LAUNCHER_FOOTNOTE = ("Memory-only by default; up to 8 concurrent host tabs.", "Somente em memória por padrão; até 8 abas de hosts simultâneas."),
+    LAUNCHER_FOOTNOTE = ("Memory-only; up to 8 concurrent host tabs.", "Somente em memória; até 8 abas de hosts simultâneas."),
     LAUNCHER_DISABLED = ("Host entry is disabled for this session.", "A entrada de host está desativada nesta sessão."),
     MTR_VIEW = ("MTR", "MTR"),
 
@@ -222,7 +210,6 @@ texts! {
     PAUSED_MONITORING = ("paused monitoring", "monitoramento pausado"),
     RESUMED_MONITORING = ("resumed monitoring", "monitoramento retomado"),
     SETTINGS_RESET = ("settings restored to defaults", "configurações restauradas para o padrão"),
-    REPLAY_READ_ONLY = ("replay is read-only", "a reprodução é somente leitura"),
     HOST_FALLBACK = ("host", "alvo"),
 
     // Target validation reasons.
@@ -370,14 +357,6 @@ pub fn screenshot_failed(lang: Lang, error: &str) -> String {
     }
 }
 
-/// `recording stopped: <error>` for a transient error toast.
-pub fn recording_stopped(lang: Lang, error: &str) -> String {
-    match lang {
-        Lang::En => format!("recording stopped: {error}"),
-        Lang::PtBr => format!("gravação interrompida: {error}"),
-    }
-}
-
 /// Localized label for an [`IpVersion`] setting.
 pub const fn ip_version_label(version: IpVersion, lang: Lang) -> &'static str {
     match version {
@@ -416,14 +395,6 @@ pub fn copied_status(lang: Lang, text: &str) -> String {
     match lang {
         Lang::En => format!("copied: {preview}"),
         Lang::PtBr => format!("copiado: {preview}"),
-    }
-}
-
-/// `replay error: <error>` for a transient error toast.
-pub fn replay_error(lang: Lang, error: &str) -> String {
-    match lang {
-        Lang::En => format!("replay error: {error}"),
-        Lang::PtBr => format!("erro de reprodução: {error}"),
     }
 }
 
