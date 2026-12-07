@@ -39,7 +39,7 @@ fn net_linux_loopback_and_ttl_one() {
     }
     assert_eq!(reply.status, ProbeStatus::Reply, "{reply:?}");
     assert_eq!(reply.responder, Some(Ipv4Addr::LOCALHOST));
-    assert!(reply.rtt_ms.is_some(), "{reply:?}");
+    assert!(reply.rtt_tenths.is_some(), "{reply:?}");
 
     // TTL 1 toward loopback is delivered locally (no forwarding hop to expire
     // it), so either a reply or an ICMP error is a valid observation.

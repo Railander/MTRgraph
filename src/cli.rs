@@ -827,7 +827,14 @@ mod tests {
         ));
         assert!(usage().contains("--interval-ms"));
         assert_eq!(version_line(), format!("mtrg {VERSION}"));
-        assert_eq!(RELEASE_LABEL, "v1.0");
+        assert_eq!(
+            RELEASE_LABEL,
+            format!(
+                "v{}.{}",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR")
+            )
+        );
     }
 
     #[test]

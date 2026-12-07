@@ -543,7 +543,7 @@ fn headless_summary(snapshot: &Snapshot) -> HeadlessSummary {
     };
     let last = target
         .and_then(|hop| hop.last_ms)
-        .map_or_else(|| "-".to_string(), |rtt| format!("{rtt}ms"));
+        .map_or_else(|| "-".to_string(), |rtt| format!("{rtt:.1}ms"));
     let average = target
         .and_then(|hop| hop.avg_ms)
         .map_or_else(|| "-".to_string(), |rtt| format!("{rtt:.1}ms"));

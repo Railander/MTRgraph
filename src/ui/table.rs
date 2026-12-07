@@ -496,9 +496,9 @@ pub(crate) fn draw_table(
         text_need[3] = text_need[3].max(font::text_width(text, scale) as i32);
         let text = buffer.optional_one_decimal(hop.avg_ms);
         text_need[4] = text_need[4].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_u16(hop.min_ms);
+        let text = buffer.optional_one_decimal(hop.min_ms);
         text_need[5] = text_need[5].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_u16(hop.max_ms);
+        let text = buffer.optional_one_decimal(hop.max_ms);
         text_need[6] = text_need[6].max(font::text_width(text, scale) as i32);
         let text = buffer.optional_one_decimal(hop.stddev_ms);
         text_need[7] = text_need[7].max(font::text_width(text, scale) as i32);
@@ -748,8 +748,8 @@ pub(crate) fn draw_table(
                 row_loss_color,
             ),
             (avg.optional_one_decimal(hop.avg_ms), theme.text),
-            (min.optional_u16(hop.min_ms), theme.muted),
-            (max.optional_u16(hop.max_ms), theme.muted),
+            (min.optional_one_decimal(hop.min_ms), theme.muted),
+            (max.optional_one_decimal(hop.max_ms), theme.muted),
             (stddev.optional_one_decimal(hop.stddev_ms), theme.muted),
             (jitter.optional_one_decimal(hop.jitter_ms), theme.muted),
         ];
@@ -1030,10 +1030,10 @@ fn mtr_column_widths(snapshot: &Snapshot, inner_w: i32, scale: u32, lang: Lang) 
         let text = buffer.optional_one_decimal(hop.avg_ms);
         need[7] = need[7].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_u16(hop.min_ms);
+        let text = buffer.optional_one_decimal(hop.min_ms);
         need[8] = need[8].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_u16(hop.max_ms);
+        let text = buffer.optional_one_decimal(hop.max_ms);
         need[9] = need[9].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
         let text = buffer.optional_one_decimal(hop.stddev_ms);
@@ -1314,8 +1314,8 @@ fn draw_mtr_table(
                 row_loss_color,
             ),
             (avg.optional_one_decimal(hop.avg_ms), theme.text),
-            (min.optional_u16(hop.min_ms), theme.muted),
-            (max.optional_u16(hop.max_ms), theme.muted),
+            (min.optional_one_decimal(hop.min_ms), theme.muted),
+            (max.optional_one_decimal(hop.max_ms), theme.muted),
             (stddev.optional_one_decimal(hop.stddev_ms), theme.muted),
             (jitter.optional_one_decimal(hop.jitter_ms), theme.muted),
         ];

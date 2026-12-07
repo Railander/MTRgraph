@@ -2,17 +2,16 @@
 # Build native and portable Windows release executables for MTRgraph.
 #
 # Output:
-#   target/release/mtrg                                native binary
-#   target/x86_64-pc-windows-gnu/release/mtrg.exe      Windows (English default)
-#   target/ptbr/x86_64-pc-windows-gnu/release/mtrg.exe Windows (PT-BR default)
+#   target/release/mtrg                           native binary
+#   target/x86_64-pc-windows-gnu/release/mtrg.exe Windows portable executable
 #
 # Usage:
-#   scripts/build.sh                 build native + both Windows variants
+#   scripts/build.sh                 build native + Windows executable
 #   scripts/build.sh --windows-only  skip the native build
 #
 # The Windows build needs the x86_64-pc-windows-gnu target and MinGW-w64.
-# The executables use the static GNU runtime and import only Windows system
-# DLLs, so each is a single portable file with no installer or runtime.
+# The executable uses the static GNU runtime and imports only Windows system
+# DLLs, so it is a single portable file with no installer or runtime.
 
 set -eu
 
@@ -62,33 +61,7 @@ if [ "$windows_only" -eq 0 ]; then
 fi
 
 win_target=x86_64-pc-windows-gnu
-win_rustflags_base=${RUSTFLAGS:-}
-
-# build_windows <label> <target dir> [extra cargo args...]
-# Sets built_exe to the produced executable.
-build_windows() {
-    label=$1
-    build_dir=$2
-    shift 2
-    echo "build: Windows $label release"
-    win_rustflags=$win_rustflags_base
-    if [ -f "$root/assets/mtrg.rc" ] && command -v x86_64-w64-mingw32-windres >/dev/null 2>&1; then
-        mkdir -p "$build_dir/$win_target"
-        res_obj="$build_dir/$win_target/mtrg-icon.o"
-        x86_64-w64-mingw32-windres -I "$root/assets" "$root/assets/mtrg.rc" -O coff -o "$res_obj"
-        win_rustflags="${win_rustflags:+$win_rustflags }-C link-arg=$res_obj"
-    fi
-    if ! RUSTFLAGS="$win_rustflags" "$CARGO" build --release --locked --target "$win_target" \
-        --target-dir "$build_dir" "$@"; then
-        windows_failure
-    fi
-    built_exe=$build_dir/$win_target/release/mtrg.exe
-    if [ ! -f "$built_exe" ]; then
-        echo "build: expected executable not found: $built_exe" >&2
-        exit 1
-    fi
-    check_windows_exe "$built_exe"
-}
+win_rustflags=${RUSTFLAGS:-}
 
 windows_failure() {
     cat >&2 <<'EOF'
@@ -100,7 +73,6 @@ EOF
     exit 1
 }
 
-# check_windows_exe <path>
 check_windows_exe() {
     exe=$1
     if command -v file >/dev/null 2>&1; then
@@ -142,11 +114,23 @@ check_windows_exe() {
     fi
 }
 
-build_windows "English" "$target_dir"
-en_exe=$built_exe
-
-build_windows "PT-BR" "$target_dir/ptbr" --features default-ptbr
-pt_exe=$built_exe
+echo "build: Windows release"
+if [ -f "$root/assets/mtrg.rc" ] && command -v x86_64-w64-mingw32-windres >/dev/null 2>&1; then
+    mkdir -p "$target_dir/$win_target"
+    res_obj="$target_dir/$win_target/mtrg-icon.o"
+    x86_64-w64-mingw32-windres -I "$root/assets" "$root/assets/mtrg.rc" -O coff -o "$res_obj"
+    win_rustflags="${win_rustflags:+$win_rustflags }-C link-arg=$res_obj"
+fi
+if ! RUSTFLAGS="$win_rustflags" "$CARGO" build --release --locked --target "$win_target" \
+    --target-dir "$target_dir"; then
+    windows_failure
+fi
+win_exe=$target_dir/$win_target/release/mtrg.exe
+if [ ! -f "$win_exe" ]; then
+    echo "build: expected executable not found: $win_exe" >&2
+    exit 1
+fi
+check_windows_exe "$win_exe"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -158,8 +142,6 @@ digest() {
     fi
 }
 
-printf 'built: %s (%s bytes)\n' "$en_exe" "$(wc -c < "$en_exe" | tr -d ' ')"
-printf 'sha256: %s\n' "$(digest "$en_exe")"
-printf 'built: %s (%s bytes)\n' "$pt_exe" "$(wc -c < "$pt_exe" | tr -d ' ')"
-printf 'sha256: %s\n' "$(digest "$pt_exe")"
+printf 'built: %s (%s bytes)\n' "$win_exe" "$(wc -c < "$win_exe" | tr -d ' ')"
+printf 'sha256: %s\n' "$(digest "$win_exe")"
 printf 'portable: static GNU runtime, Windows system DLLs only\n'

@@ -58,8 +58,8 @@ fn ipv4_from_network_u32(address: u32) -> Ipv4Addr {
     Ipv4Addr::from(address.to_ne_bytes())
 }
 
-fn clamp_rtt(rtt_ms: u32) -> u16 {
-    u16::try_from(rtt_ms)
+fn clamp_rtt_tenths(rtt_tenths: u32) -> u16 {
+    u16::try_from(rtt_tenths)
         .unwrap_or(u16::MAX - 1)
         .min(u16::MAX - 1)
 }
@@ -83,31 +83,31 @@ fn known_status(status: u32) -> bool {
 }
 
 /// Map an `ICMP_ECHO_REPLY.Status` (or `GetLastError` after a zero return) to
-/// the platform-neutral outcome. `round_trip_time` is `None` when
-/// `IcmpSendEcho` returned 0 replies so no RTT is fabricated.
-fn classify_status(status: u32, address: u32, round_trip_time: Option<u32>) -> ProbeOutcome {
+/// the platform-neutral outcome. `rtt_tenths` is `None` when `IcmpSendEcho`
+/// returned 0 replies so no RTT is fabricated.
+fn classify_status(status: u32, address: u32, rtt_tenths: Option<u32>) -> ProbeOutcome {
     let responder = (address != 0).then(|| ipv4_from_network_u32(address));
     match status {
         IP_SUCCESS => ProbeOutcome {
             status: ProbeStatus::Reply,
             responder,
-            rtt_ms: round_trip_time.map(clamp_rtt),
+            rtt_tenths: rtt_tenths.map(clamp_rtt_tenths),
         },
         IP_TTL_EXPIRED_TRANSIT | IP_TTL_EXPIRED_REASSEM => ProbeOutcome {
             status: ProbeStatus::TimeExceeded,
             responder,
-            rtt_ms: round_trip_time.map(clamp_rtt),
+            rtt_tenths: rtt_tenths.map(clamp_rtt_tenths),
         },
         IP_REQ_TIMED_OUT => ProbeOutcome::timeout(),
         status if unreachable_family(status) => ProbeOutcome {
             status: ProbeStatus::Unreachable,
             responder,
-            rtt_ms: round_trip_time.filter(|&rtt| rtt != 0).map(clamp_rtt),
+            rtt_tenths: rtt_tenths.filter(|&rtt| rtt != 0).map(clamp_rtt_tenths),
         },
         _ => ProbeOutcome {
             status: ProbeStatus::Unreachable,
             responder: None,
-            rtt_ms: None,
+            rtt_tenths: None,
         },
     }
 }
@@ -250,6 +250,7 @@ mod imp {
                 .unwrap_or(u32::MAX)
                 .max(1);
             let mut reply = ReplyBuffer([0; REPLY_BUFFER_BYTES]);
+            let sent_at = std::time::Instant::now();
 
             // SAFETY: The handle is owned by this probe and used on one thread;
             // the token and options are live stack values for the call; the
@@ -267,6 +268,7 @@ mod imp {
                     timeout_ms,
                 )
             };
+            let elapsed_tenths = u32::from(crate::util::u16_tenths(sent_at.elapsed()));
 
             if count == 0 {
                 let error = io::Error::last_os_error();
@@ -295,10 +297,10 @@ mod imp {
                     if !token_ok {
                         return ProbeOutcome::timeout();
                     }
-                    classify_status(status, reply.address, Some(reply.round_trip_time))
+                    classify_status(status, reply.address, Some(elapsed_tenths))
                 }
                 IP_TTL_EXPIRED_TRANSIT | IP_TTL_EXPIRED_REASSEM => {
-                    classify_status(status, reply.address, Some(reply.round_trip_time))
+                    classify_status(status, reply.address, Some(elapsed_tenths))
                 }
                 _ => {
                     // TTL-expired and unreachable replies come from routers;
@@ -308,7 +310,8 @@ mod imp {
                     if !known_status(status) {
                         self.warn_unknown(status);
                     }
-                    classify_status(status, reply.address, Some(reply.round_trip_time))
+                    let rtt = (reply.round_trip_time != 0).then_some(elapsed_tenths);
+                    classify_status(status, reply.address, rtt)
                 }
             }
         }
@@ -345,19 +348,19 @@ mod tests {
 
     #[test]
     fn success_maps_to_reply_with_responder_and_rtt() {
-        let outcome = classify_status(IP_SUCCESS, network([192, 0, 2, 1]), Some(7));
+        let outcome = classify_status(IP_SUCCESS, network([192, 0, 2, 1]), Some(74));
         assert_eq!(outcome.status, ProbeStatus::Reply);
         assert_eq!(outcome.responder, Some(Ipv4Addr::new(192, 0, 2, 1)));
-        assert_eq!(outcome.rtt_ms, Some(7));
+        assert_eq!(outcome.rtt_tenths, Some(74));
     }
 
     #[test]
     fn ttl_expiry_maps_to_time_exceeded_with_router() {
         for status in [IP_TTL_EXPIRED_TRANSIT, IP_TTL_EXPIRED_REASSEM] {
-            let outcome = classify_status(status, network([10, 0, 0, 1]), Some(3));
+            let outcome = classify_status(status, network([10, 0, 0, 1]), Some(35));
             assert_eq!(outcome.status, ProbeStatus::TimeExceeded);
             assert_eq!(outcome.responder, Some(Ipv4Addr::new(10, 0, 0, 1)));
-            assert_eq!(outcome.rtt_ms, Some(3));
+            assert_eq!(outcome.rtt_tenths, Some(35));
         }
     }
 
@@ -366,12 +369,12 @@ mod tests {
         let outcome = classify_status(IP_TTL_EXPIRED_TRANSIT, 0, None);
         assert_eq!(outcome.status, ProbeStatus::TimeExceeded);
         assert_eq!(outcome.responder, None);
-        assert_eq!(outcome.rtt_ms, None);
+        assert_eq!(outcome.rtt_tenths, None);
     }
 
     #[test]
     fn timeout_has_no_responder_or_rtt() {
-        let outcome = classify_status(IP_REQ_TIMED_OUT, network([192, 0, 2, 9]), Some(12));
+        let outcome = classify_status(IP_REQ_TIMED_OUT, network([192, 0, 2, 9]), Some(120));
         assert_eq!(outcome, ProbeOutcome::timeout());
     }
 
@@ -380,7 +383,7 @@ mod tests {
         let outcome = classify_status(IP_DEST_HOST_UNREACHABLE, network([192, 0, 2, 2]), Some(0));
         assert_eq!(outcome.status, ProbeStatus::Unreachable);
         assert_eq!(outcome.responder, Some(Ipv4Addr::new(192, 0, 2, 2)));
-        assert_eq!(outcome.rtt_ms, None);
+        assert_eq!(outcome.rtt_tenths, None);
 
         let zero = classify_status(IP_DEST_HOST_UNREACHABLE, 0, None);
         assert_eq!(zero.status, ProbeStatus::Unreachable);
@@ -389,10 +392,10 @@ mod tests {
 
     #[test]
     fn unknown_status_is_unreachable_without_details() {
-        let outcome = classify_status(11050, network([192, 0, 2, 3]), Some(5));
+        let outcome = classify_status(11050, network([192, 0, 2, 3]), Some(50));
         assert_eq!(outcome.status, ProbeStatus::Unreachable);
         assert_eq!(outcome.responder, None);
-        assert_eq!(outcome.rtt_ms, None);
+        assert_eq!(outcome.rtt_tenths, None);
     }
 
     #[test]
@@ -407,10 +410,10 @@ mod tests {
 
     #[test]
     fn rtt_saturates_below_the_no_reply_sentinel() {
-        assert_eq!(clamp_rtt(0), 0);
-        assert_eq!(clamp_rtt(42), 42);
-        assert_eq!(clamp_rtt(65_535), 65_534);
-        assert_eq!(clamp_rtt(u32::MAX), 65_534);
+        assert_eq!(clamp_rtt_tenths(0), 0);
+        assert_eq!(clamp_rtt_tenths(420), 420);
+        assert_eq!(clamp_rtt_tenths(65_535), 65_534);
+        assert_eq!(clamp_rtt_tenths(u32::MAX), 65_534);
     }
 
     #[test]

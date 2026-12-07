@@ -19,7 +19,7 @@ fn tick(unix_ms: u64, active_mask: u64, rtts: &[(u8, u16)]) -> Tick {
     for (ttl, rtt) in rtts {
         let slot = usize::from(*ttl - 1);
         if slot < MAX_HOPS {
-            tick.rtt_ms[slot] = *rtt;
+            tick.rtt_tenths[slot] = *rtt;
         }
     }
     tick
@@ -72,9 +72,9 @@ fn seven_day_view_aggregates_every_sample() {
         let unix_ms = start + index * interval;
         let loss = index % 7 == 0;
         let rtts = if loss {
-            [(1, NO_REPLY), (2, 20)]
+            [(1, NO_REPLY), (2, 200)]
         } else {
-            [(1, 10), (2, 20)]
+            [(1, 100), (2, 200)]
         };
         timeline.push(tick(unix_ms, all_active(2), &rtts));
     }
@@ -94,8 +94,8 @@ fn seven_day_view_aggregates_every_sample() {
             bucket.replies == 5 || bucket.replies == 6,
             "column {column}"
         );
-        assert_eq!(bucket.min_ms, 10);
-        assert_eq!(bucket.max_ms, 10);
+        assert_eq!(bucket.min_tenths, 100);
+        assert_eq!(bucket.max_tenths, 100);
     }
     let mut lane_one_samples = 0_u64;
     let mut lane_one_replies = 0_u64;
@@ -128,7 +128,7 @@ fn sixty_four_hop_values_round_trip() {
         active_mask: u64::MAX,
         ..Tick::default()
     };
-    for (slot, rtt) in source.rtt_ms.iter_mut().enumerate() {
+    for (slot, rtt) in source.rtt_tenths.iter_mut().enumerate() {
         *rtt = if slot % 9 == 0 {
             NO_REPLY
         } else {
@@ -162,7 +162,7 @@ fn push_ignores_active_bits_beyond_the_stride() {
         active_mask: u64::MAX,
         ..Tick::default()
     };
-    for (slot, rtt) in source.rtt_ms.iter_mut().enumerate() {
+    for (slot, rtt) in source.rtt_tenths.iter_mut().enumerate() {
         *rtt = 500 + slot as u16;
     }
     let mut timeline = Timeline::new(1, 1000, 8);
@@ -225,7 +225,7 @@ fn one_sample_per_pixel_maps_to_the_right_columns() {
         timeline.push(tick(
             1000 + index * 1000,
             all_active(1),
-            &[(1, 10 + index as u16)],
+            &[(1, 100 + index as u16 * 10)],
         ));
     }
     let view = timeline.view(1000, 5000, 4);
@@ -234,8 +234,8 @@ fn one_sample_per_pixel_maps_to_the_right_columns() {
     for (column, bucket) in view.lanes[0].iter().enumerate() {
         assert_eq!(bucket.samples, 1);
         assert_eq!(bucket.replies, 1);
-        assert_eq!(bucket.min_ms, 10 + column as u16);
-        assert_eq!(bucket.max_ms, 10 + column as u16);
+        assert_eq!(bucket.min_tenths, 100 + column as u16 * 10);
+        assert_eq!(bucket.max_tenths, 100 + column as u16 * 10);
     }
     assert_eq!(view.y_max_ms, 20);
 }
@@ -257,9 +257,12 @@ fn many_samples_per_pixel_aggregate_min_max_sum_and_loss() {
     assert_eq!(first.samples, 10);
     assert_eq!(first.replies, 8);
     assert!(!first.is_loss());
-    assert_eq!(first.min_ms, 10);
-    assert_eq!(first.max_ms, 13);
-    assert_eq!(first.sum_ms, (11 + 12 + 13 + 10 + 12 + 13 + 10 + 11) as u64);
+    assert_eq!(first.min_tenths, 10);
+    assert_eq!(first.max_tenths, 13);
+    assert_eq!(
+        first.sum_tenths,
+        (11 + 12 + 13 + 10 + 12 + 13 + 10 + 11) as u64
+    );
     assert_eq!(first.samples - first.replies, 2);
 }
 
@@ -293,10 +296,10 @@ fn partial_ranges_exclude_outside_ticks_and_clamp_edges() {
     }
     let view = timeline.view(200, 700, 5);
     assert_eq!(view.lanes.len(), 1);
-    assert_eq!(view.lanes[0][0].min_ms, 2);
-    assert_eq!(view.lanes[0][0].max_ms, 2);
-    assert_eq!(view.lanes[0][4].min_ms, 6);
-    assert_eq!(view.lanes[0][4].max_ms, 6);
+    assert_eq!(view.lanes[0][0].min_tenths, 2);
+    assert_eq!(view.lanes[0][0].max_tenths, 2);
+    assert_eq!(view.lanes[0][4].min_tenths, 6);
+    assert_eq!(view.lanes[0][4].max_tenths, 6);
     assert_eq!(
         view.lanes[0]
             .iter()
@@ -367,7 +370,7 @@ fn ring_evicts_by_time_and_capacity() {
 #[test]
 fn y_scale_is_shared_and_never_below_ten_ms() {
     let mut timeline = Timeline::new(1, 1000, 30);
-    timeline.push(tick(0, all_active(2), &[(1, 11), (2, 3)]));
+    timeline.push(tick(0, all_active(2), &[(1, 110), (2, 30)]));
     let view = timeline.view(0, 1000, 10);
     assert_eq!(view.lanes.len(), 2);
     assert_eq!(view.y_max_ms, 20);
@@ -377,7 +380,7 @@ fn y_scale_is_shared_and_never_below_ten_ms() {
     assert_eq!(timeline.view(0, 1000, 10).y_max_ms, 10);
 
     let mut timeline = Timeline::new(1, 1000, 30);
-    timeline.push(tick(0, all_active(1), &[(1, 21)]));
+    timeline.push(tick(0, all_active(1), &[(1, 201)]));
     assert_eq!(timeline.view(0, 1000, 10).y_max_ms, 25);
 }
 

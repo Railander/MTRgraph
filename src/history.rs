@@ -25,8 +25,11 @@ use crate::util::Crc32;
 /// File magic (`MTRGv1\0\0`).
 pub const FILE_MAGIC: [u8; 8] = *b"MTRGv1\0\0";
 
-/// Format version written in the file header.
-pub const VERSION: u16 = 1;
+/// Format version written in the file header (v2 stores RTTs in 0.1 ms tenths).
+pub const VERSION: u16 = 2;
+
+/// Legacy format version still accepted on read (v1 stored RTTs in whole ms).
+pub const LEGACY_VERSION: u16 = 1;
 
 /// Exact file-header size in bytes.
 pub const HEADER_LEN: usize = 128;
@@ -410,7 +413,7 @@ impl HistoryWriter {
         payload[0..8].copy_from_slice(&ts.to_le_bytes());
         payload[8..16].copy_from_slice(&tick.active_mask.to_le_bytes());
         for (slot, rtt) in tick
-            .rtt_ms
+            .rtt_tenths
             .iter()
             .take(usize::from(self.max_hops))
             .enumerate()
@@ -526,7 +529,7 @@ pub fn is_disallowed_target_char(ch: char) -> bool {
 }
 
 fn validate_meta(meta: &HistoryMeta) -> Result<(), HistoryError> {
-    if meta.version != VERSION {
+    if meta.version != VERSION && meta.version != LEGACY_VERSION {
         return Err(HistoryError::InvalidHeader("unsupported version"));
     }
     if meta.max_hops == 0 || usize::from(meta.max_hops) > MAX_HOPS {
@@ -807,7 +810,7 @@ fn read_header<R: Read>(reader: &mut R) -> Result<HistoryMeta, HistoryError> {
         return Err(HistoryError::InvalidHeader("bad magic"));
     }
     let version = u16::from_le_bytes([header[8], header[9]]);
-    if version != VERSION {
+    if version != VERSION && version != LEGACY_VERSION {
         return Err(HistoryError::InvalidHeader("unsupported version"));
     }
     let header_len = u16::from_le_bytes([header[10], header[11]]);
@@ -1057,7 +1060,13 @@ fn read_block_with<R: Read>(
                 .take(usize::from(meta.max_hops))
                 .enumerate()
             {
-                tick.rtt_ms[slot] = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                tick.rtt_tenths[slot] =
+                    if meta.version == LEGACY_VERSION && raw != crate::model::NO_REPLY {
+                        raw.saturating_mul(10).min(crate::model::NO_REPLY - 1)
+                    } else {
+                        raw
+                    };
             }
             Ok(Some(ParsedBlock::Tick(tick)))
         }
@@ -1428,7 +1437,7 @@ mod tests {
     #[test]
     fn format_sizes_match_the_documentation() {
         assert_eq!(FILE_MAGIC, *b"MTRGv1\0\0");
-        assert_eq!(VERSION, 1);
+        assert_eq!(VERSION, 2);
         assert_eq!(HEADER_LEN, 128);
         assert_eq!(BLOCK_MAGIC, *b"MB01");
         assert_eq!(BLOCK_HEADER_LEN, 16);
@@ -1682,7 +1691,7 @@ mod tests {
 
         let mutations: [(usize, &[u8]); 8] = [
             (0, &[0x00]),         // magic
-            (8, &[0x02]),         // version
+            (8, &[0x03]),         // version
             (10, &[0x7f]),        // header length
             (12, &[0x00]),        // max_hops
             (13, &[0x02]),        // unknown flags
@@ -1715,6 +1724,32 @@ mod tests {
             .expect("load");
         assert_eq!(loaded.meta.created_unix_ms, 42);
         assert_eq!(loaded.meta.target, "Example.com");
+    }
+
+    #[test]
+    fn legacy_v1_whole_ms_files_scale_to_tenths_on_load() {
+        let dir = TempDir::new("legacy-v1");
+        let path = dir.0.join("v1.mtrg");
+        let mut writer = HistoryWriter::create(&path, &meta()).expect("writer");
+        writer
+            .write_tick(&tick(1_700_000_000_000, &[Some(12), None, Some(7000)]))
+            .expect("tick");
+        writer.finish(1_700_000_001_000).expect("finish");
+
+        // Rewrite header version from v2 to legacy v1 (whole-ms slots).
+        let mut bytes = read_bytes(&path);
+        bytes[8..10].copy_from_slice(&LEGACY_VERSION.to_le_bytes());
+        write_bytes(&path, &bytes);
+
+        let loaded = HistoryReader::open(&path)
+            .expect("v1 header accepted")
+            .load(24)
+            .expect("v1 load");
+        assert_eq!(loaded.meta.version, LEGACY_VERSION);
+        assert_eq!(loaded.ticks.len(), 1);
+        assert_eq!(loaded.ticks[0].rtt(1), Some(120));
+        assert_eq!(loaded.ticks[0].rtt(2), None);
+        assert_eq!(loaded.ticks[0].rtt(3), Some(crate::model::NO_REPLY - 1));
     }
 
     #[test]

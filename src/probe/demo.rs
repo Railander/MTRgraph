@@ -34,7 +34,7 @@ impl Probe for DemoProbe {
             return ProbeOutcome {
                 status: ProbeStatus::Reply,
                 responder: Some(target),
-                rtt_ms: Some(20 + (sequence % 15)),
+                rtt_tenths: Some(200 + (sequence % 150)),
             };
         }
 
@@ -42,7 +42,7 @@ impl Probe for DemoProbe {
         ProbeOutcome {
             status: ProbeStatus::TimeExceeded,
             responder: Some(Ipv4Addr::new(10, 0, 0, octet)),
-            rtt_ms: Some(3 + (sequence.wrapping_add(u16::from(ttl)) % 8)),
+            rtt_tenths: Some(30 + (sequence.wrapping_add(u16::from(ttl)) % 80)),
         }
     }
 

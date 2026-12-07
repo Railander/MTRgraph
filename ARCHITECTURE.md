@@ -145,7 +145,7 @@ pub const NO_REPLY: u16 = u16::MAX;
 pub struct Tick {
     pub unix_ms: u64,          // wall clock, monotonically clamped
     pub active_mask: u64,      // bit i => hop i+1 was probed
-    pub rtt_ms: [u16; MAX_HOPS], // NO_REPLY = timeout/unreachable
+    pub rtt_tenths: [u16; MAX_HOPS], // 0.1 ms units; NO_REPLY = timeout/unreachable
 }
 
 pub struct Route { pub addr: [Option<Ipv4Addr>; MAX_HOPS] }
@@ -182,9 +182,10 @@ Conventions:
   fabricated lane. Replay always uses the recorded route.
 - `NO_REPLY` means the hop was active but produced no RTT. Unreachable is
   recorded as no RTT; the UI labels loss, not zero latency.
-- RTTs are whole milliseconds (`u16`) because both transports report
-  milliseconds. Sub-millisecond LAN values show as 0; this is a documented
-  limitation of the v1 file/UI format.
+- RTTs are stored in tenths of a millisecond (`u16` in `0..=65534`, covering
+  `0.0..=6553.4 ms` with `NO_REPLY = 0xFFFF`). Both transports measure RTT
+  with a monotonic `Instant` around the probe so sub-millisecond hops and
+  fine latency jitter appear accurately in the graph, tooltips, and table.
 - `unix_ms` is wall-clock for display and correlation. Cadence uses
   `Instant`; if the wall clock jumps backwards, timestamps are clamped to
   `last + 1` and a warning event is logged.
@@ -233,8 +234,9 @@ pub trait Probe: Send {
   `TimeExceeded` means a router answered the TTL-expired probe.
   `Unreachable` may carry a responder (ICMP destination unreachable).
   `Timeout` has no responder.
-- RTT is measured from immediately before send to the matching receive; the
-  Windows API's `RoundTripTime` is used directly.
+- RTT is measured with a monotonic `Instant` from immediately before send
+  (or `IcmpSendEcho`) to the matching receive, rounded to tenths of a
+  millisecond (`0.1 ms`) and saturating at `u16::MAX - 1` (`6553.4 ms`).
 
 ### Linux (`SOCK_DGRAM`, `IPPROTO_ICMP`)
 
@@ -261,8 +263,8 @@ Per worker (one socket per TTL):
    `sock_extended_err` distinguishes TTL exceeded from unreachable; the
    `sockaddr_in` address is the router that generated the error. Match the
    embedded sequence in the quoted original packet. Ignore stale entries.
-7. Compute RTT from a monotonic `Instant`; round to milliseconds, saturating
-   at `u16::MAX - 1`.
+7. Compute RTT from a monotonic `Instant`; round to tenths of a millisecond
+   (`0.1 ms`), saturating at `u16::MAX - 1` (`6553.4 ms`).
 
 Important implementation notes verified on Linux 6.x:
 
@@ -1065,7 +1067,7 @@ mtrg --replay <FILE> [OPTIONS]
   cadences (250 ms and below) retain less than 7 days.
 - Host entry is ASCII-only (no IME), capped at 253 bytes, and there is no
   window drag-and-drop; a `.mtrg` path still replays from the command line.
-- RTT resolution is 1 ms; a LAN hop shows 0 ms.
+- RTT resolution is 0.1 ms (tenths of a millisecond), saturating at 6553.4 ms.
 - Local time is computed per displayed timestamp.
 - Reverse DNS may be unavailable; the UI falls back to IP addresses.
 - Windows behaviour is smoke-tested under Wine; native Windows validation is

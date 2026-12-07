@@ -70,7 +70,7 @@ jobs:
       - name: Clippy (Windows)
         run: cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
 
-      - name: Build portable Windows executables
+      - name: Build portable Windows executable
         run: scripts/build.sh --windows-only
 
       - name: Stage release assets
@@ -78,8 +78,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/x86_64-pc-windows-gnu/release/mtrg.exe dist/MTRgraph-windows-x86_64.exe
-          cp target/ptbr/x86_64-pc-windows-gnu/release/mtrg.exe dist/MTRgraph-windows-x86_64-ptbr.exe
-          (cd dist && sha256sum MTRgraph-windows-x86_64.exe MTRgraph-windows-x86_64-ptbr.exe > SHA256SUMS.txt)
+          (cd dist && sha256sum MTRgraph-windows-x86_64.exe > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -90,7 +89,6 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" \
             dist/MTRgraph-windows-x86_64.exe \
-            dist/MTRgraph-windows-x86_64-ptbr.exe \
             dist/SHA256SUMS.txt \
             --title "MTRgraph ${TAG}" \
             --generate-notes

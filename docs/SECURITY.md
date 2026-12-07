@@ -69,7 +69,9 @@ Windows path:
 - `IcmpSendEcho` owns reply parsing; still validate the returned `DataSize`
   and payload token before accepting a reply. Check `Status` against the
   documented set; unknown statuses are unreachable with no RTT.
-- `RoundTripTime` is capped to `u16::MAX - 1` on conversion.
+- Elapsed RTT is measured with a monotonic `Instant` around `IcmpSendEcho` in
+  tenths of a millisecond (`0.1 ms`) and saturated at `u16::MAX - 1`
+  (`6553.4 ms`).
 - Handles are closed with `IcmpCloseHandle`; no handle is shared across
   threads.
 
@@ -250,5 +252,5 @@ The reader is the larger attack surface. Rules:
 - Windows GUI runs in the user's session; a compromised user account can read
   any explicitly recorded session files. Full-disk encryption is the
   appropriate mitigation. With no `--history`, there is no session file.
-- The 1 ms RTT format truncates sub-millisecond values; this is a precision
-  limit, not a security issue.
+- The 0.1 ms RTT format stores tenths of a millisecond in `u16` (saturating
+  at 6553.4 ms); this is a precision/range choice, not a security issue.

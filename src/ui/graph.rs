@@ -8,7 +8,7 @@
 
 use crate::i18n::{self, Lang};
 use crate::model::{RouteEvent, SampleAgg, Snapshot, ViewData};
-use crate::stats::nice_ceiling;
+use crate::stats::{nice_ceiling, nice_ceiling_tenths};
 use crate::ui::Layout;
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::font::{self, TextBuf};
@@ -341,18 +341,22 @@ fn draw_graph_region(
             canvas.fill(data, bg);
         }
 
-        let hop_max_ms = view
+        let hop_max_tenths = view
             .and_then(|v| v.lanes.get(sel_idx))
             .map(|lane| {
                 lane.iter()
                     .filter(|agg| agg.replies > 0)
-                    .map(|agg| agg.max_ms)
+                    .map(|agg| agg.max_tenths)
                     .max()
                     .unwrap_or(0)
             })
             .unwrap_or(0);
-        let single_y_max =
-            nice_ceiling(if hop_max_ms > 0 { hop_max_ms } else { y_max }.max(10)).min(9999);
+        let single_y_max = if hop_max_tenths > 0 {
+            nice_ceiling_tenths(hop_max_tenths)
+        } else {
+            nice_ceiling(y_max.max(10))
+        }
+        .min(9999);
 
         draw_time_axis(
             canvas,
@@ -1222,7 +1226,7 @@ fn draw_lane(
         return;
     }
     let s = font::ui_scale(scale);
-    let y_max = i32::from(y_max.max(1));
+    let y_max_tenths = i32::from(y_max.max(1)).saturating_mul(10);
     let plot_top = lane.y + 3 * s;
     let plot_bottom = lane.bottom() - 4 * s;
     if plot_bottom <= plot_top {
@@ -1260,7 +1264,7 @@ fn draw_lane(
     // 2x, plus the over-scale warning threshold.
     let second_line = is_target || s == 2;
     let second_color = blend(color, bg, 5);
-    let y_limit = u64::try_from(y_max).unwrap_or(u64::MAX);
+    let y_limit = u64::try_from(y_max_tenths).unwrap_or(u64::MAX);
 
     for (index, agg) in data.iter().take(columns).enumerate() {
         let x = lane.x + index as i32;
@@ -1312,8 +1316,8 @@ fn draw_lane(
                 loss_wash,
             );
         }
-        let avg = agg.sum_ms / u64::from(agg.replies);
-        let y = y_for(avg, plot_top, plot_bottom, y_max);
+        let avg_tenths = (agg.sum_tenths + u64::from(agg.replies) / 2) / u64::from(agg.replies);
+        let y = y_for(avg_tenths, plot_top, plot_bottom, y_max_tenths);
 
         // Smooth area fill under the waveform, interpolating across bridged
         // sub-tick columns so the fill has no vertical picket-fence stripes.
@@ -1337,9 +1341,19 @@ fn draw_lane(
             canvas.vline(x, y + 1, plot_bottom - y - 1, fill_color);
         }
         // Min-max variance envelope when aggregated over multiple samples.
-        if agg.max_ms > agg.min_ms {
-            let top = y_for(u64::from(agg.max_ms), plot_top, plot_bottom, y_max);
-            let bottom = y_for(u64::from(agg.min_ms), plot_top, plot_bottom, y_max);
+        if agg.max_tenths > agg.min_tenths {
+            let top = y_for(
+                u64::from(agg.max_tenths),
+                plot_top,
+                plot_bottom,
+                y_max_tenths,
+            );
+            let bottom = y_for(
+                u64::from(agg.min_tenths),
+                plot_top,
+                plot_bottom,
+                y_max_tenths,
+            );
             canvas.vline(x, top, (bottom - top).max(1), range_color);
         }
         if let Some((previous_x, previous_y)) = previous {
@@ -1376,7 +1390,7 @@ fn draw_lane(
         previous = Some((x, y));
         last_good_x = Some(x);
         last_measured_x = Some(x);
-        if u64::from(agg.max_ms) > y_limit {
+        if u64::from(agg.max_tenths) > y_limit {
             let mark_w = (2 * s).min((lane.right() - x).max(0));
             canvas.fill_rect(x, plot_top, mark_w, 2 * s, theme.warning);
         }
@@ -1682,8 +1696,13 @@ fn draw_hover(
     // Precision sample marker on the hovered lane's curve.
     if let Some(agg) = hovered_agg {
         if agg.replies > 0 && hovered_row < visible && plot_bottom > plot_top {
-            let avg = agg.sum_ms / u64::from(agg.replies);
-            let sample_y = y_for(avg, plot_top, plot_bottom, i32::from(y_max.max(1)));
+            let avg_tenths = (agg.sum_tenths + u64::from(agg.replies) / 2) / u64::from(agg.replies);
+            let sample_y = y_for(
+                avg_tenths,
+                plot_top,
+                plot_bottom,
+                i32::from(y_max.max(1)).saturating_mul(10),
+            );
             canvas.circle_dot(cross_x, sample_y, 3 * s, theme.accent);
             canvas.circle_dot(cross_x, sample_y, s, theme.background);
         }
@@ -1705,11 +1724,12 @@ fn draw_hover(
     let mut latency_buf = TextBuf::<48>::new();
     let (latency_text, latency_color) = if let Some(agg) = hovered_agg {
         if agg.replies > 0 {
-            let avg = (agg.sum_ms / u64::from(agg.replies)).min(9999);
-            let min_v = u64::from(agg.min_ms).min(9999);
-            let max_v = u64::from(agg.max_ms).min(9999);
+            let avg = ((agg.sum_tenths + u64::from(agg.replies) / 2) / u64::from(agg.replies))
+                .min(99_999);
+            let min_v = u64::from(agg.min_tenths).min(99_999);
+            let max_v = u64::from(agg.max_tenths).min(99_999);
             if agg.replies == 1 || min_v == max_v {
-                let _ = write!(latency_buf, "{avg} ms");
+                let _ = write!(latency_buf, "{}.{} ms", avg / 10, avg % 10);
             } else {
                 i18n::write_latency_avg(&mut latency_buf, lang, min_v, max_v, avg);
             }
@@ -2012,7 +2032,7 @@ mod tests {
     use super::*;
 
     fn sample(agg: &mut SampleAgg) {
-        agg.push(Some(10));
+        agg.push(Some(100));
     }
 
     #[test]
@@ -2344,7 +2364,7 @@ mod tests {
         let y_max: u16 = 20;
         let plot_top = lane.y + 3;
         let plot_bottom = lane.bottom() - 4;
-        let y = y_for(10, plot_top, plot_bottom, i32::from(y_max));
+        let y = y_for(100, plot_top, plot_bottom, i32::from(y_max) * 10);
         let fill = blend(theme.hop_colors[0], theme.background, 1);
 
         let mut short = vec![SampleAgg::default(); 100];
@@ -2486,5 +2506,19 @@ mod tests {
         assert!(!route_event_in_target(&snapshot, &event(0, prev)));
         snapshot.route_len = 0;
         assert!(!route_event_in_target(&snapshot, &event(1, prev)));
+    }
+
+    #[test]
+    fn fractional_tenth_ms_samples_plot_at_distinct_rows() {
+        let top = 10;
+        let bottom = 210;
+        let y_max_tenths = 100; // 10.0 ms scale across 200 px (2 px per 0.1 ms)
+        let y_zero = y_for(0, top, bottom, y_max_tenths);
+        let y_04 = y_for(4, top, bottom, y_max_tenths);
+        let y_09 = y_for(9, top, bottom, y_max_tenths);
+        let y_10 = y_for(10, top, bottom, y_max_tenths);
+        assert!(y_zero > y_04, "0.4 ms must plot higher than 0.0 ms");
+        assert!(y_04 > y_09, "0.9 ms must plot higher than 0.4 ms");
+        assert!(y_09 > y_10, "1.0 ms must plot higher than 0.9 ms");
     }
 }

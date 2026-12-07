@@ -29,13 +29,18 @@ pub fn write_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Convert a duration to whole milliseconds, saturating at `u16::MAX - 1`.
+/// Convert a duration to tenths of a millisecond (0.1 ms), rounded to the
+/// nearest tenth and saturating at `u16::MAX - 1` (`6553.4 ms`).
 ///
 /// `u16::MAX` is reserved as the [`crate::model::NO_REPLY`] sentinel, so a
 /// real RTT never uses it.
-pub fn u16_ms(duration: Duration) -> u16 {
+pub fn u16_tenths(duration: Duration) -> u16 {
     let max = u128::from(u16::MAX - 1);
-    duration.as_millis().min(max) as u16
+    duration
+        .as_micros()
+        .saturating_add(50)
+        .div_euclid(100)
+        .min(max) as u16
 }
 
 /// Incremental CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
@@ -137,13 +142,20 @@ mod tests {
     }
 
     #[test]
-    fn u16_ms_truncates_sub_milliseconds_and_saturates() {
-        assert_eq!(u16_ms(Duration::from_millis(0)), 0);
-        assert_eq!(u16_ms(Duration::from_micros(999)), 0);
-        assert_eq!(u16_ms(Duration::from_millis(1)), 1);
-        assert_eq!(u16_ms(Duration::from_secs(1)), 1000);
-        assert_eq!(u16_ms(Duration::from_secs(86_400)), u16::MAX - 1);
-        assert_eq!(u16_ms(Duration::from_secs(u64::MAX / 2)), u16::MAX - 1);
+    fn u16_tenths_rounds_to_tenth_millisecond_and_saturates() {
+        assert_eq!(u16_tenths(Duration::from_micros(0)), 0);
+        assert_eq!(u16_tenths(Duration::from_micros(49)), 0);
+        assert_eq!(u16_tenths(Duration::from_micros(50)), 1);
+        assert_eq!(u16_tenths(Duration::from_micros(420)), 4);
+        assert_eq!(u16_tenths(Duration::from_micros(999)), 10);
+        assert_eq!(u16_tenths(Duration::from_millis(1)), 10);
+        assert_eq!(u16_tenths(Duration::from_micros(12_340)), 123);
+        assert_eq!(u16_tenths(Duration::from_micros(12_360)), 124);
+        assert_eq!(u16_tenths(Duration::from_secs(1)), 10_000);
+        assert_eq!(u16_tenths(Duration::from_micros(6_553_400)), u16::MAX - 1);
+        assert_eq!(u16_tenths(Duration::from_secs(10)), u16::MAX - 1);
+        assert_eq!(u16_tenths(Duration::from_secs(86_400)), u16::MAX - 1);
+        assert_eq!(u16_tenths(Duration::from_secs(u64::MAX / 2)), u16::MAX - 1);
     }
 
     #[test]

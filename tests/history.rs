@@ -53,7 +53,7 @@ fn tick(unix_ms: u64, mask: u64, rtts: &[u16]) -> Tick {
     };
     for (slot, rtt) in rtts.iter().copied().enumerate().take(64) {
         if mask & (1_u64 << slot) != 0 {
-            tick.rtt_ms[slot] = rtt;
+            tick.rtt_tenths[slot] = rtt;
         }
     }
     tick
@@ -177,7 +177,7 @@ fn round_trip_works_for_every_hop_count() {
         for (actual, expected) in loaded.ticks.iter().zip(ticks.iter()) {
             assert_eq!(actual.unix_ms, expected.unix_ms);
             assert_eq!(actual.active_mask, expected.active_mask);
-            assert_eq!(actual.rtt_ms, expected.rtt_ms);
+            assert_eq!(actual.rtt_tenths, expected.rtt_tenths);
         }
         match &loaded.events[0] {
             HistoryEvent::Route {
@@ -211,7 +211,8 @@ fn every_validated_header_field_is_rejected_when_corrupt() {
     let corruptions: &[(usize, &[u8])] = &[
         (0, &[0]),
         (7, &[1]),
-        (8, &[2]),
+        (8, &[0]),
+        (8, &[3]),
         (10, &[0x7F]),
         (12, &[0]),
         (12, &[65]),

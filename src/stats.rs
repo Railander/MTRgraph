@@ -29,12 +29,12 @@ impl HopStats {
         Self::default()
     }
 
-    /// Record one active probe result.
+    /// Record one active probe result (RTT in tenths of a millisecond).
     ///
     /// `None` and `Some(NO_REPLY)` both count as a sent probe without a reply.
-    pub fn record(&mut self, rtt_ms: Option<u16>) {
+    pub fn record(&mut self, rtt_tenths: Option<u16>) {
         self.sent = self.sent.saturating_add(1);
-        let Some(rtt) = rtt_ms.filter(|rtt| *rtt != NO_REPLY) else {
+        let Some(rtt) = rtt_tenths.filter(|rtt| *rtt != NO_REPLY) else {
             return;
         };
 
@@ -81,9 +81,12 @@ impl HopStats {
             (None, None)
         } else {
             let count = self.recv as f64;
-            let mean = self.sum as f64 / count;
-            let variance = (self.sum_sq as f64 / count - mean * mean).max(0.0);
-            (Some(mean as f32), Some(variance.sqrt() as f32))
+            let mean_tenths = self.sum as f64 / count;
+            let variance_tenths = (self.sum_sq as f64 / count - mean_tenths * mean_tenths).max(0.0);
+            (
+                Some((mean_tenths / 10.0) as f32),
+                Some((variance_tenths.sqrt() / 10.0) as f32),
+            )
         };
 
         HopSnapshot {
@@ -94,16 +97,22 @@ impl HopStats {
             sent: self.sent,
             recv: self.recv,
             loss_pct,
-            last_ms: self.last,
-            min_ms: self.min,
-            max_ms: self.max,
+            last_ms: self.last.map(|v| f32::from(v) / 10.0),
+            min_ms: self.min.map(|v| f32::from(v) / 10.0),
+            max_ms: self.max.map(|v| f32::from(v) / 10.0),
             avg_ms,
             stddev_ms,
-            jitter_ms: self.jitter_ema,
+            jitter_ms: self.jitter_ema.map(|v| v / 10.0),
             route_changes: self.route_changes,
             alternates: Vec::new(),
         }
     }
+}
+
+/// Round a maximum RTT (in tenths of a millisecond) up to a stable graph scale
+/// in whole milliseconds, with a 10 ms minimum.
+pub fn nice_ceiling_tenths(max_tenths: u16) -> u16 {
+    nice_ceiling(max_tenths.div_ceil(10))
 }
 
 /// Round a maximum RTT up to a stable graph scale, with a 10 ms minimum.
@@ -146,17 +155,17 @@ mod tests {
     #[test]
     fn known_series_produces_loss_mean_stddev_and_jitter() {
         let mut stats = HopStats::new();
-        stats.record(Some(10));
-        stats.record(Some(20));
-        stats.record(Some(30));
+        stats.record(Some(100));
+        stats.record(Some(200));
+        stats.record(Some(300));
         stats.record(None);
         let snapshot = stats.snapshot(1, None, None, None);
         assert_eq!(snapshot.sent, 4);
         assert_eq!(snapshot.recv, 3);
         close(snapshot.loss_pct, 25.0);
-        assert_eq!(snapshot.last_ms, Some(30));
-        assert_eq!(snapshot.min_ms, Some(10));
-        assert_eq!(snapshot.max_ms, Some(30));
+        close(snapshot.last_ms.expect("last"), 30.0);
+        close(snapshot.min_ms.expect("min"), 10.0);
+        close(snapshot.max_ms.expect("max"), 30.0);
         close(snapshot.avg_ms.expect("mean"), 20.0);
         close(
             snapshot.stddev_ms.expect("stddev"),
@@ -168,11 +177,14 @@ mod tests {
     #[test]
     fn one_sample_has_zero_stddev_and_no_jitter() {
         let mut stats = HopStats::new();
-        stats.record(Some(7));
+        stats.record(Some(75));
         let snapshot = stats.snapshot(1, None, None, None);
         close(snapshot.stddev_ms.expect("stddev"), 0.0);
         assert_eq!(snapshot.jitter_ms, None);
-        close(snapshot.avg_ms.expect("mean"), 7.0);
+        close(snapshot.avg_ms.expect("mean"), 7.5);
+        close(snapshot.last_ms.expect("last"), 7.5);
+        close(snapshot.min_ms.expect("min"), 7.5);
+        close(snapshot.max_ms.expect("max"), 7.5);
     }
 
     #[test]

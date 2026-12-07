@@ -52,8 +52,8 @@ pub struct ProbeOutcome {
     pub status: ProbeStatus,
     /// Responder address when the protocol carried one.
     pub responder: Option<Ipv4Addr>,
-    /// Measured RTT in whole milliseconds, if any.
-    pub rtt_ms: Option<u16>,
+    /// Measured RTT in tenths of a millisecond (0.1 ms), if any.
+    pub rtt_tenths: Option<u16>,
 }
 
 impl ProbeOutcome {
@@ -62,7 +62,7 @@ impl ProbeOutcome {
         Self {
             status: ProbeStatus::Timeout,
             responder: None,
-            rtt_ms: None,
+            rtt_tenths: None,
         }
     }
 }

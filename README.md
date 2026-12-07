@@ -46,7 +46,7 @@ mtrg example.com --headless --duration-secs 60            # Headless terminal mo
 mtrg --demo                                               # Deterministic 12-hop synthetic demo
 ```
 
-**Windows:** Download `MTRgraph-windows-x86_64.exe` (English) or `MTRgraph-windows-x86_64-ptbr.exe` (Brazilian Portuguese) from [GitHub Releases](https://github.com/Railander/MTRgraph/releases) and double-click it — no installer, no runtime DLLs, and no console window flash (it is linked as a Windows GUI-subsystem binary). Launching from a terminal still attaches to the parent console for `--headless`, `--help`, and `--version`. Passing or dropping a `.mtrg` file onto the executable opens it in replay mode.
+**Windows:** Download `MTRgraph-windows-x86_64.exe` from [GitHub Releases](https://github.com/Railander/MTRgraph/releases) and double-click it — no installer, no runtime DLLs, and no console window flash (it is linked as a Windows GUI-subsystem binary). Language (English / Brazilian Portuguese) and theme (dark / light) can be switched at any time in Settings. Launching from a terminal still attaches to the parent console for `--headless`, `--help`, and `--version`. Passing or dropping a `.mtrg` file onto the executable opens it in replay mode.
 
 **Linux:** Runs under X11 or XWayland (`libX11.so.6` is loaded dynamically only in GUI mode; `--headless` requires no X11 libraries at all).
 
@@ -116,8 +116,8 @@ mtrg --demo                                               # Deterministic 12-hop
 
 ```text
 mtrg: target=demo resolved=192.0.2.12 transport=DEMO state=LIVE interval_ms=1000 max_hops=30 history=not recording
-state=LIVE ticks=600 active=12 target_loss=20.0% last=26ms avg=27.0ms history=off resolution_error=none
-final: state=STOPPED ticks=600 active=12 span=00:09:59 target_loss=20.0% last=26ms avg=27.0ms history=off path=not recording resolution_error=none
+state=LIVE ticks=600 active=12 target_loss=20.0% last=26.4ms avg=27.0ms history=off resolution_error=none
+final: state=STOPPED ticks=600 active=12 span=00:09:59 target_loss=20.0% last=26.4ms avg=27.0ms history=off path=not recording resolution_error=none
 ```
 
 ---
@@ -143,18 +143,17 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 # Output: target/x86_64-pc-windows-gnu/release/mtrg.exe
 ```
 
-### Full release script (Linux + Windows EN + Windows PT-BR)
+### Full release script (Linux + Windows)
 
 ```sh
 ./scripts/build.sh
-# Linux:            target/release/mtrg
-# Windows (EN):     target/x86_64-pc-windows-gnu/release/mtrg.exe
-# Windows (PT-BR):  target/ptbr/x86_64-pc-windows-gnu/release/mtrg.exe
+# Linux:    target/release/mtrg
+# Windows:  target/x86_64-pc-windows-gnu/release/mtrg.exe
 ```
 
-Pass `--windows-only` to skip the native Linux build. The script links the static GNU runtime, embeds the application icon when `windres` is available, and verifies that every Windows binary uses the **Windows GUI** subsystem and imports **Windows system DLLs only** (no bundled MinGW DLLs). Both release variants default to dark mode; the PT-BR variant enables `--features default-ptbr`, and `--features default-light` is also available if you want a custom build that starts in light mode.
+Pass `--windows-only` to skip the native Linux build. The script links the static GNU runtime, embeds the application icon when `windres` is available, and verifies that the Windows binary uses the **Windows GUI** subsystem and imports **Windows system DLLs only** (no bundled MinGW DLLs). Default builds start in English with dark mode; optional `--features default-ptbr` and `--features default-light` are available for custom builds.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs formatting, Clippy, tests, the unsafe audit, dependency checks, and uploads both portable Windows executables as build artifacts on every push. Pushing a version tag (`v*`) triggers `.github/workflows/release.yml` to publish a GitHub Release with `MTRgraph-windows-x86_64.exe` (English), `MTRgraph-windows-x86_64-ptbr.exe` (Brazilian Portuguese), and `SHA256SUMS.txt`.
+GitHub Actions (`.github/workflows/ci.yml`) runs formatting, Clippy, tests, the unsafe audit, dependency checks, and uploads the portable Windows executable as a build artifact on every push. Pushing a version tag (`v*`) triggers `.github/workflows/release.yml` to publish a GitHub Release with `MTRgraph-windows-x86_64.exe` and `SHA256SUMS.txt`.
 
 ---
 
@@ -192,7 +191,7 @@ Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` a
 ## Limitations
 
 - **IPv4 and ICMP echo only** (no IPv6, TCP, or UDP probes).
-- **1 ms RTT granularity** (sub-millisecond LAN hops display as `0 ms`).
+- **0.1 ms RTT granularity** (values are tracked in tenths of a millisecond, saturating at `6553.4 ms`).
 - **Up to 8 tabs per process**; launch multiple instances if you need more hosts.
 - **ASCII hostnames only** in the GUI host entry field (max 253 bytes; no IME or window drag-and-drop).
 - **Intermediate router ICMP rate-limiting** can show loss on a hop while the destination is unaffected; always read the target row/lane for end-to-end reachability.

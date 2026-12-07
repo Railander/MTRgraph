@@ -2410,9 +2410,9 @@ fn perf_source(width: u32) -> PerfSource {
             hop.name = Some(format!("hop{ttl}.perf.example"));
             hop.sent = 604_800;
             hop.recv = 600_000;
-            hop.last_ms = Some(10 + u16::from(ttl));
-            hop.min_ms = Some(8 + u16::from(ttl));
-            hop.max_ms = Some(30 + u16::from(ttl));
+            hop.last_ms = Some(10.0 + f32::from(ttl));
+            hop.min_ms = Some(8.0 + f32::from(ttl));
+            hop.max_ms = Some(30.0 + f32::from(ttl));
             hop.avg_ms = Some(15.5 + f32::from(ttl));
             hop.stddev_ms = Some(3.5);
             hop.jitter_ms = Some(1.5);
@@ -2430,10 +2430,10 @@ fn perf_source(width: u32) -> PerfSource {
                 agg.push(None);
                 continue;
             }
-            let value = 10 + ((column as u64 * 7 + hop * 13) % 47) as u16;
+            let value = (100 + ((column as u64 * 7 + hop * 13) % 470)) as u16;
             agg.push(Some(value));
-            agg.push(Some(value.saturating_add(3)));
-            highest = highest.max(value.saturating_add(3));
+            agg.push(Some(value.saturating_add(30)));
+            highest = highest.max(value.saturating_add(30));
         }
         lanes.push(lane);
     }
@@ -2444,7 +2444,7 @@ fn perf_source(width: u32) -> PerfSource {
             t0_ms: now.saturating_sub(span),
             t1_ms: now,
             width,
-            y_max_ms: crate::stats::nice_ceiling(highest),
+            y_max_ms: crate::stats::nice_ceiling_tenths(highest),
             lanes,
         },
         generation: std::sync::atomic::AtomicU64::new(0),

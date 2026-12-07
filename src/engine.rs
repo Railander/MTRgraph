@@ -911,7 +911,7 @@ impl Inner {
                     // that hop. A destination-unreachable is a loss: recording
                     // the ICMP error's round trip as a successful reply would
                     // hide the outage and diverge from the history format.
-                    ProbeStatus::Reply | ProbeStatus::TimeExceeded => outcome.rtt_ms,
+                    ProbeStatus::Reply | ProbeStatus::TimeExceeded => outcome.rtt_tenths,
                     ProbeStatus::Unreachable | ProbeStatus::Timeout => None,
                 });
                 let rtt = rtt.filter(|rtt| *rtt != NO_REPLY);
@@ -1975,12 +1975,14 @@ fn demo_frame(seed: u64, index: u64, hops: u8) -> (u64, [Option<ProbeOutcome>; M
             outcomes[slot] = Some(ProbeOutcome::timeout());
             continue;
         }
-        let base = 2_i32 + i32::from(ttl) * 2;
+        let base_tenths = 20_i32 + i32::from(ttl) * 20;
         let phase = index as f64 * 0.11 + f64::from(ttl) * 0.7;
-        let wave = (phase.sin() * 2.0).round() as i32;
-        let jitter = (splitmix64(seed ^ index.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ u64::from(ttl))
-            % 3) as i32;
-        let rtt = (base + wave + jitter).clamp(1, i32::from(u16::MAX - 1)) as u16;
+        let wave_tenths = (phase.sin() * 20.0).round() as i32;
+        let jitter_tenths =
+            (splitmix64(seed ^ index.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ u64::from(ttl)) % 25)
+                as i32;
+        let rtt =
+            (base_tenths + wave_tenths + jitter_tenths).clamp(1, i32::from(u16::MAX - 1)) as u16;
         outcomes[slot] = Some(ProbeOutcome {
             status: if ttl == hops {
                 ProbeStatus::Reply
@@ -1988,7 +1990,7 @@ fn demo_frame(seed: u64, index: u64, hops: u8) -> (u64, [Option<ProbeOutcome>; M
                 ProbeStatus::TimeExceeded
             },
             responder: Some(demo_address(ttl, index, hops)),
-            rtt_ms: Some(rtt),
+            rtt_tenths: Some(rtt),
         });
     }
     (mask, outcomes)
@@ -2504,7 +2506,7 @@ mod tests {
         let outcome = ProbeOutcome {
             status: ProbeStatus::Reply,
             responder: Some(Ipv4Addr::LOCALHOST),
-            rtt_ms: Some(7),
+            rtt_tenths: Some(74),
         };
         board.store(
             0,

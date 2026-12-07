@@ -64,7 +64,8 @@ fn history_tick(index: u64, hops: usize) -> Tick {
         ..Tick::default()
     };
     for slot in 0..hops {
-        tick.rtt_ms[slot] = (slot as u16 * 3 + (index % 41) as u16 + 1).min(u16::MAX - 1);
+        tick.rtt_tenths[slot] =
+            (slot as u16 * 30 + (index % 41) as u16 * 10 + 10).min(u16::MAX - 1);
     }
     tick
 }
@@ -80,7 +81,7 @@ fn synthetic_tick(unix_ms: u64, index: u64, hops: usize) -> Tick {
         ..Tick::default()
     };
     for slot in 0..hops {
-        tick.rtt_ms[slot] = if (index + slot as u64) % 251 == 0 {
+        tick.rtt_tenths[slot] = if (index + slot as u64) % 251 == 0 {
             NO_REPLY
         } else {
             (slot as u16 * 3 + (index % 41) as u16 + 1).min(u16::MAX - 1)

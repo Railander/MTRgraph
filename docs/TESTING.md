@@ -165,22 +165,20 @@ import -display :99 -window root /tmp/mtrg-x11.png
 
 ## 6. Windows packaging and Wine smoke test
 
-The build script produces the native binary and both portable Windows
-executables (English default and PT-BR default), verifying each PE import table:
+The build script produces the native binary and the portable Windows
+executable, verifying its PE subsystem and import table:
 
 ```sh
 scripts/build.sh
-# native:           target/release/mtrg
-# Windows (EN):     target/x86_64-pc-windows-gnu/release/mtrg.exe
-# Windows (PT-BR):  target/ptbr/x86_64-pc-windows-gnu/release/mtrg.exe
+# native:   target/release/mtrg
+# Windows:  target/x86_64-pc-windows-gnu/release/mtrg.exe
 ```
 
-The default Windows build starts in English with the dark theme; the PT-BR
-variant enables `--features default-ptbr` and starts in Brazilian Portuguese.
-`--lang`/`--theme` override either default. `scripts/build.sh --windows-only`
-skips the native build. CI uses `--windows-only`, builds both variants, and
-uploads them as `mtrg-windows-x86_64` and `mtrg-windows-x86_64-ptbr`. Each
-executable is a single file with no installer or third-party runtime DLLs.
+The default build starts in English with the dark theme; `--lang`/`--theme`
+(or Settings) switch language and theme at runtime. `scripts/build.sh
+--windows-only` skips the native build. CI uses `--windows-only` and uploads
+the executable as `mtrg-windows-x86_64`. The executable is a single file with
+no installer or third-party runtime DLLs.
 
 ```sh
 WIN_EXE=target/x86_64-pc-windows-gnu/release/mtrg.exe

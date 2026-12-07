@@ -69,19 +69,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
 
-      - name: Package portable executables
+      - name: Package portable executable
         run: scripts/build.sh --windows-only
 
-      - name: Upload Windows executable (English)
+      - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: mtrg-windows-x86_64
           path: target/x86_64-pc-windows-gnu/release/mtrg.exe
-          if-no-files-found: error
-
-      - name: Upload Windows executable (PT-BR)
-        uses: actions/upload-artifact@v4
-        with:
-          name: mtrg-windows-x86_64-ptbr
-          path: target/ptbr/x86_64-pc-windows-gnu/release/mtrg.exe
           if-no-files-found: error

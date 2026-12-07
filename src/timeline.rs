@@ -19,7 +19,7 @@ use std::mem::size_of;
 
 use crate::config::{MAX_HOPS, RING_BUDGET_BYTES};
 use crate::model::{NO_REPLY, SampleAgg, Tick, ViewData, hop_mask};
-use crate::stats::nice_ceiling;
+use crate::stats::nice_ceiling_tenths;
 use crate::timefmt::MS_PER_HOUR;
 
 /// Largest accepted view width, bounding per-view allocation.
@@ -283,8 +283,8 @@ impl Timeline {
         self.times.push_back(tick.unix_ms);
         let active_mask = tick.active_mask & hop_mask(stride as u8);
         self.masks.push_back(active_mask);
-        self.rtts.extend(tick.rtt_ms[..stride].iter().copied());
-        for (slot, &rtt) in tick.rtt_ms[..stride].iter().enumerate() {
+        self.rtts.extend(tick.rtt_tenths[..stride].iter().copied());
+        for (slot, &rtt) in tick.rtt_tenths[..stride].iter().enumerate() {
             if active_mask & (1_u64 << slot) == 0 {
                 continue;
             }
@@ -432,7 +432,7 @@ impl Timeline {
             t0_ms,
             t1_ms,
             width,
-            y_max_ms: nice_ceiling(max_rtt),
+            y_max_ms: nice_ceiling_tenths(max_rtt),
             lanes,
         }
     }
@@ -490,7 +490,7 @@ impl Timeline {
                 ) {
                     dst.copy_from_slice(src);
                     for bucket in src {
-                        max_rtt = max_rtt.max(bucket.max_ms);
+                        max_rtt = max_rtt.max(bucket.max_tenths);
                     }
                 }
             }
@@ -527,7 +527,7 @@ impl Timeline {
             t0_ms,
             t1_ms,
             width,
-            y_max_ms: nice_ceiling(max_rtt),
+            y_max_ms: nice_ceiling_tenths(max_rtt),
             lanes,
         }
     }
@@ -623,7 +623,7 @@ impl Timeline {
                     for &rtt in row {
                         let bucket = &mut lanes[slot][column];
                         bucket.push_raw(rtt);
-                        *max_rtt = (*max_rtt).max(bucket.max_ms);
+                        *max_rtt = (*max_rtt).max(bucket.max_tenths);
                         slot += 1;
                     }
                 }
@@ -635,11 +635,11 @@ impl Timeline {
                             // `needed` grows the lane list and every lane has
                             // `column_count` buckets, so both indexes are in
                             // range for a consistent ring. The bucket's own
-                            // `max_ms` folds into the shared Y scale without
+                            // `max_tenths` folds into the shared Y scale without
                             // re-testing the sentinel here.
                             let bucket = &mut lanes[slot][column];
                             bucket.push_raw(rtt);
-                            *max_rtt = (*max_rtt).max(bucket.max_ms);
+                            *max_rtt = (*max_rtt).max(bucket.max_tenths);
                         }
                         slot += 1;
                         bit <<= 1;
@@ -782,8 +782,8 @@ mod tests {
     fn view_aggregates_replies_loss_and_gaps() {
         let mut timeline = Timeline::new(1, 1000, 30);
         // Two ticks in the first half, one loss-only tick, one inactive tick.
-        timeline.push(tick(1000, &[1, 2], &[Some(10), Some(20)]));
-        timeline.push(tick(2000, &[1, 2], &[Some(20), None]));
+        timeline.push(tick(1000, &[1, 2], &[Some(100), Some(200)]));
+        timeline.push(tick(2000, &[1, 2], &[Some(200), None]));
         timeline.push(tick(3000, &[2], &[None]));
         timeline.push(tick(4000, &[], &[]));
         let view = timeline.view(0, 5000, 2);
@@ -791,9 +791,9 @@ mod tests {
         assert_eq!(view.lanes.len(), 2);
         assert_eq!(view.lanes[0][0].samples, 2);
         assert_eq!(view.lanes[0][0].replies, 2);
-        assert_eq!(view.lanes[0][0].min_ms, 10);
-        assert_eq!(view.lanes[0][0].max_ms, 20);
-        assert_eq!(view.lanes[0][0].sum_ms, 30);
+        assert_eq!(view.lanes[0][0].min_tenths, 100);
+        assert_eq!(view.lanes[0][0].max_tenths, 200);
+        assert_eq!(view.lanes[0][0].sum_tenths, 300);
         assert_eq!(view.lanes[1][0].samples, 2);
         assert_eq!(view.lanes[1][0].replies, 1);
         assert!(!view.lanes[1][0].is_loss());
@@ -860,7 +860,7 @@ mod tests {
                     "t0={t0} span={span} width={width} column={column}"
                 );
                 assert_eq!(
-                    view.lanes[0][column].sum_ms, expected_sum[column],
+                    view.lanes[0][column].sum_tenths, expected_sum[column],
                     "t0={t0} span={span} width={width} column={column} sum"
                 );
             }
@@ -1228,8 +1228,8 @@ mod tests {
         let view = timeline.view(1000, 3000, 2);
         let samples: u32 = view.lanes[0].iter().map(|bucket| bucket.samples).sum();
         assert_eq!(samples, 3);
-        assert_eq!(view.lanes[0][0].min_ms, 10);
-        assert_eq!(view.lanes[0][0].max_ms, 20);
+        assert_eq!(view.lanes[0][0].min_tenths, 10);
+        assert_eq!(view.lanes[0][0].max_tenths, 20);
     }
 
     #[test]
@@ -1408,6 +1408,6 @@ mod tests {
         timeline.push(tick(20_000, &[1], &[Some(25)]));
         let second = timeline.view_reusing(&first, 0, 60_000, 60);
         assert_eq!(second.lanes[0][20].replies, 1);
-        assert_eq!(second.lanes[0][20].max_ms, 25);
+        assert_eq!(second.lanes[0][20].max_tenths, 25);
     }
 }

@@ -86,7 +86,7 @@ enough to hand someone as a single executable.
 - Defaults: interval 1000 ms, max hops 30, timeout `min(1000 ms, interval)`,
   retention 168 h (7 days). Bounds: interval 100..10000 ms, max hops 1..=64,
   timeout 50..10000 ms, retention 1..=168 h.
-- Record per hop per tick: timestamp, whole-millisecond RTT, responder IPv4,
+- Record per hop per tick: timestamp, RTT in tenths of a millisecond (0.1 ms), responder IPv4,
   timeout, unreachable, active state, and route changes.
 - Reverse DNS and origin-ASN lookups for public responders are display-only,
   cached, and never block monitoring or the UI; `--no-rdns` disables them. DNS

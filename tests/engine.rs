@@ -401,7 +401,7 @@ fn replay_uses_last_route_length_for_current_lanes() {
             ..Tick::default()
         };
         for (slot, rtt) in tick
-            .rtt_ms
+            .rtt_tenths
             .iter_mut()
             .enumerate()
             .take(usize::from(max_hops))
@@ -534,8 +534,8 @@ fn snapshot_invariants_hold() {
             assert!(min <= max);
         }
         if let (Some(min), Some(max), Some(avg)) = (hop.min_ms, hop.max_ms, hop.avg_ms) {
-            assert!(avg + 0.001 >= f32::from(min));
-            assert!(avg <= f32::from(max) + 0.001);
+            assert!(avg + 0.001 >= min);
+            assert!(avg <= max + 0.001);
         }
     }
     assert!(

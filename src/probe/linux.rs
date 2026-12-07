@@ -21,7 +21,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use super::{Probe, ProbeOutcome, ProbeStatus};
-use crate::util::u16_ms;
+use crate::util::u16_tenths;
 
 const AF_INET: c_int = 2;
 const SOCK_DGRAM: c_int = 2;
@@ -363,7 +363,7 @@ impl LinuxProbe {
             return Some(ProbeOutcome {
                 status,
                 responder: error.router.filter(|address| !address.is_unspecified()),
-                rtt_ms: Some(u16_ms(sent_at.elapsed())),
+                rtt_tenths: Some(u16_tenths(sent_at.elapsed())),
             });
         }
         None
@@ -416,7 +416,7 @@ impl LinuxProbe {
             return Some(ProbeOutcome {
                 status: ProbeStatus::Reply,
                 responder: source,
-                rtt_ms: Some(u16_ms(sent_at.elapsed())),
+                rtt_tenths: Some(u16_tenths(sent_at.elapsed())),
             });
         }
         None

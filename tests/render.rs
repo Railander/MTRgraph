@@ -15,7 +15,7 @@ use mtrg::model::{
     HopSnapshot, MonitorSource, RouteEvent, RunState, SampleAgg, Snapshot, ViewData,
 };
 use mtrg::state::SavedSelection;
-use mtrg::stats::nice_ceiling;
+use mtrg::stats::nice_ceiling_tenths;
 use mtrg::ui::canvas::Canvas;
 use mtrg::ui::font;
 use mtrg::ui::screenshot::write_ppm;
@@ -66,9 +66,10 @@ fn hop(
     last: Option<u16>,
     route_changes: u32,
 ) -> HopSnapshot {
-    let min = last.map(|value| value.saturating_sub(4));
-    let max = last.map(|value| value.saturating_add(6));
-    let avg = last.map(|value| value as f32 + 1.5);
+    let min = last.map(|value| f32::from(value.saturating_sub(4)));
+    let max = last.map(|value| f32::from(value.saturating_add(6)));
+    let avg = last.map(|value| f32::from(value) + 1.5);
+    let last_f = last.map(f32::from);
     HopSnapshot {
         ttl,
         addr: address.map(addr),
@@ -89,7 +90,7 @@ fn hop(
         } else {
             (sent.saturating_sub(recv) as f32 / sent as f32) * 100.0
         },
-        last_ms: last,
+        last_ms: last_f,
         min_ms: min,
         max_ms: max,
         avg_ms: avg,
@@ -313,11 +314,14 @@ impl MonitorSource for Fixture {
                 } else {
                     0
                 };
-                let value = base.saturating_add(wave).saturating_add(spike);
+                let value = base
+                    .saturating_add(wave)
+                    .saturating_add(spike)
+                    .saturating_mul(10);
                 highest = highest.max(value);
                 let _ = hop;
                 agg.push(Some(value));
-                agg.push(Some(value.saturating_add(3)));
+                agg.push(Some(value.saturating_add(30)));
             }
             if let Some(limit) = sparse_view_columns {
                 for agg in lane.iter_mut().skip(limit) {
@@ -333,7 +337,7 @@ impl MonitorSource for Fixture {
             t0_ms,
             t1_ms,
             width,
-            y_max_ms: nice_ceiling(highest),
+            y_max_ms: nice_ceiling_tenths(highest),
             lanes,
         }
     }
@@ -1859,7 +1863,7 @@ fn extreme_numbers_and_nan_do_not_panic() {
             hop.stddev_ms = Some(f32::NAN);
             hop.jitter_ms = Some(f32::NEG_INFINITY);
             hop.route_changes = u32::MAX;
-            hop.last_ms = Some(u16::MAX - 1);
+            hop.last_ms = Some(f32::from(u16::MAX - 1) / 10.0);
         }
         guard.snapshot = snapshot;
     }

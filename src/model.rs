@@ -35,8 +35,8 @@ pub struct Tick {
     pub unix_ms: u64,
     /// Bit `i` set means TTL `i + 1` was probed.
     pub active_mask: u64,
-    /// RTT per TTL in whole milliseconds; [`NO_REPLY`] means no RTT.
-    pub rtt_ms: [u16; MAX_HOPS],
+    /// RTT per TTL in tenths of a millisecond (0.1 ms); [`NO_REPLY`] means no RTT.
+    pub rtt_tenths: [u16; MAX_HOPS],
 }
 
 impl Default for Tick {
@@ -44,7 +44,7 @@ impl Default for Tick {
         Self {
             unix_ms: 0,
             active_mask: 0,
-            rtt_ms: [NO_REPLY; MAX_HOPS],
+            rtt_tenths: [NO_REPLY; MAX_HOPS],
         }
     }
 }
@@ -75,18 +75,18 @@ impl Tick {
                 self.active_mask |= bit;
             } else {
                 self.active_mask &= !bit;
-                self.rtt_ms[slot] = NO_REPLY;
+                self.rtt_tenths[slot] = NO_REPLY;
             }
         }
     }
 
-    /// The RTT for TTL `ttl` if the hop was active and replied.
+    /// The RTT for TTL `ttl` in tenths of a millisecond if the hop was active and replied.
     pub fn rtt(&self, ttl: u8) -> Option<u16> {
         let slot = Self::slot(ttl)?;
         if self.active_mask & (1 << slot) == 0 {
             return None;
         }
-        match self.rtt_ms[slot] {
+        match self.rtt_tenths[slot] {
             NO_REPLY => None,
             rtt => Some(rtt),
         }
@@ -97,13 +97,13 @@ impl Tick {
         self.rtt(ttl).is_some()
     }
 
-    /// Store an RTT for TTL `ttl`; `None` stores [`NO_REPLY`].
+    /// Store an RTT in tenths of a millisecond for TTL `ttl`; `None` stores [`NO_REPLY`].
     ///
     /// This does not change the active mask. TTLs outside `1..=64` and
     /// `Some(NO_REPLY)` are normalized safely.
-    pub fn set_rtt(&mut self, ttl: u8, rtt_ms: Option<u16>) {
+    pub fn set_rtt(&mut self, ttl: u8, rtt_tenths: Option<u16>) {
         if let Some(slot) = Self::slot(ttl) {
-            self.rtt_ms[slot] = match rtt_ms {
+            self.rtt_tenths[slot] = match rtt_tenths {
                 Some(NO_REPLY) | None => NO_REPLY,
                 Some(rtt) => rtt,
             };
@@ -235,12 +235,12 @@ pub struct HopSnapshot {
     pub recv: u64,
     /// `(sent - recv) / sent`, in percent; zero when no probe was sent.
     pub loss_pct: f32,
-    /// Most recent RTT.
-    pub last_ms: Option<u16>,
-    /// Smallest observed RTT.
-    pub min_ms: Option<u16>,
-    /// Largest observed RTT.
-    pub max_ms: Option<u16>,
+    /// Most recent RTT in milliseconds (0.1 ms resolution).
+    pub last_ms: Option<f32>,
+    /// Smallest observed RTT in milliseconds (0.1 ms resolution).
+    pub min_ms: Option<f32>,
+    /// Largest observed RTT in milliseconds (0.1 ms resolution).
+    pub max_ms: Option<f32>,
     /// Mean RTT over received samples.
     pub avg_ms: Option<f32>,
     /// Population standard deviation over received samples.
@@ -369,19 +369,19 @@ impl Snapshot {
     }
 }
 
-/// Per-pixel-column aggregation for one hop.
+/// Per-pixel-column aggregation for one hop (values in tenths of a millisecond).
 ///
 /// `samples` counts active probes in the bucket; `replies` counts those with
 /// an RTT. A bucket with `samples == 0` is a gap, while
 /// `samples > 0 && replies == 0` is packet loss.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SampleAgg {
-    /// Smallest RTT in the bucket, meaningful when `replies > 0`.
-    pub min_ms: u16,
-    /// Largest RTT in the bucket, meaningful when `replies > 0`.
-    pub max_ms: u16,
-    /// Sum of RTTs in the bucket.
-    pub sum_ms: u64,
+    /// Smallest RTT in tenths of a millisecond, meaningful when `replies > 0`.
+    pub min_tenths: u16,
+    /// Largest RTT in tenths of a millisecond, meaningful when `replies > 0`.
+    pub max_tenths: u16,
+    /// Sum of RTTs in tenths of a millisecond.
+    pub sum_tenths: u64,
     /// Replies in the bucket.
     pub replies: u32,
     /// Active samples in the bucket.
@@ -389,13 +389,14 @@ pub struct SampleAgg {
 }
 
 impl SampleAgg {
-    /// Fold one active probe into the aggregate.
-    pub fn push(&mut self, rtt_ms: Option<u16>) {
-        self.push_raw(rtt_ms.unwrap_or(NO_REPLY));
+    /// Fold one active probe (tenths of a millisecond) into the aggregate.
+    pub fn push(&mut self, rtt_tenths: Option<u16>) {
+        self.push_raw(rtt_tenths.unwrap_or(NO_REPLY));
     }
 
     /// Sentinel form of [`Self::push`] used by the timeline's aggregation
-    /// loop: `NO_REPLY` counts as an active loss, any other value as a reply.
+    /// loop: `NO_REPLY` counts as an active loss, any other value as a reply
+    /// in tenths of a millisecond.
     ///
     /// The counters are plain additions because one bucket can only receive
     /// as many pushes as there are retained ticks (bounded by the ring
@@ -408,14 +409,14 @@ impl SampleAgg {
             return;
         }
         if self.replies == 0 {
-            self.min_ms = rtt;
-            self.max_ms = rtt;
+            self.min_tenths = rtt;
+            self.max_tenths = rtt;
         } else {
-            self.min_ms = self.min_ms.min(rtt);
-            self.max_ms = self.max_ms.max(rtt);
+            self.min_tenths = self.min_tenths.min(rtt);
+            self.max_tenths = self.max_tenths.max(rtt);
         }
         self.replies += 1;
-        self.sum_ms += u64::from(rtt);
+        self.sum_tenths += u64::from(rtt);
     }
 
     /// Merge another bucket with identical column semantics.
@@ -425,24 +426,34 @@ impl SampleAgg {
         }
         if other.replies > 0 {
             if self.replies == 0 {
-                self.min_ms = other.min_ms;
-                self.max_ms = other.max_ms;
+                self.min_tenths = other.min_tenths;
+                self.max_tenths = other.max_tenths;
             } else {
-                self.min_ms = self.min_ms.min(other.min_ms);
-                self.max_ms = self.max_ms.max(other.max_ms);
+                self.min_tenths = self.min_tenths.min(other.min_tenths);
+                self.max_tenths = self.max_tenths.max(other.max_tenths);
             }
-            self.sum_ms = self.sum_ms.saturating_add(other.sum_ms);
+            self.sum_tenths = self.sum_tenths.saturating_add(other.sum_tenths);
         }
         self.replies = self.replies.saturating_add(other.replies);
         self.samples = self.samples.saturating_add(other.samples);
     }
 
-    /// Mean RTT, if there was at least one reply.
+    /// Mean RTT in tenths of a millisecond (rounded), if there was at least one reply.
+    pub fn avg_tenths(&self) -> Option<u64> {
+        if self.replies == 0 {
+            None
+        } else {
+            let replies = u64::from(self.replies);
+            Some((self.sum_tenths + replies / 2) / replies)
+        }
+    }
+
+    /// Mean RTT in milliseconds, if there was at least one reply.
     pub fn avg_ms(&self) -> Option<f32> {
         if self.replies == 0 {
             None
         } else {
-            Some(self.sum_ms as f32 / self.replies as f32)
+            Some(self.sum_tenths as f32 / (self.replies as f32 * 10.0))
         }
     }
 
@@ -534,7 +545,7 @@ mod tests {
     fn default_tick_uses_no_reply_slots() {
         let tick = Tick::default();
         assert_eq!(tick.active_mask, 0);
-        assert!(tick.rtt_ms.iter().all(|rtt| *rtt == NO_REPLY));
+        assert!(tick.rtt_tenths.iter().all(|rtt| *rtt == NO_REPLY));
         assert_eq!(tick.active_hops(), 0);
     }
 
@@ -552,7 +563,7 @@ mod tests {
         assert_eq!(tick.rtt(65), None);
         tick.set_active(3, false);
         assert_eq!(tick.rtt(3), None);
-        assert_eq!(tick.rtt_ms[2], NO_REPLY);
+        assert_eq!(tick.rtt_tenths[2], NO_REPLY);
     }
 
     #[test]
@@ -579,11 +590,11 @@ mod tests {
         agg.push(None);
         assert!(agg.is_loss());
         assert_eq!(agg.samples, 1);
-        agg.push(Some(10));
-        agg.push(Some(20));
+        agg.push(Some(100));
+        agg.push(Some(200));
         assert_eq!(agg.replies, 2);
-        assert_eq!(agg.min_ms, 10);
-        assert_eq!(agg.max_ms, 20);
+        assert_eq!(agg.min_tenths, 100);
+        assert_eq!(agg.max_tenths, 200);
         assert_eq!(agg.avg_ms(), Some(15.0));
         assert!(!agg.is_loss());
     }

@@ -1,4 +1,4 @@
-# MTRgraph history format (`.mtrg`), version 1
+# MTRgraph history format (`.mtrg`), version 2
 
 The history file is a small append-only binary log designed to be written by
 one process, read by the same process later, and recovered after a crash. It
@@ -21,7 +21,7 @@ unsigned integers; `NO_REPLY = 0xFFFF`.
 | Offset | Size | Field | Value / meaning |
 |---:|---:|---|---|
 | 0x00 | 8 | magic | `4D 54 52 47 76 31 00 00` (`MTRGv1\0\0`) |
-| 0x08 | 2 | version | `1` |
+| 0x08 | 2 | version | `2` (0.1 ms RTT tenths; readers also accept legacy `1` whole-ms files) |
 | 0x0A | 2 | header_len | `128` |
 | 0x0C | 1 | max_hops | 1..=64 |
 | 0x0D | 1 | flags | bit 0: demo session; all other bits 0 |
@@ -70,7 +70,7 @@ Sent once per sampling interval.
 |---:|---:|---|
 | 0 | 8 | `unix_ms` |
 | 8 | 8 | `active_mask` (bit *i* = hop *i+1* was probed) |
-| 16 | 2 × `hop_count` | `rtt_ms[0..hop_count]` |
+| 16 | 2 × `hop_count` | `rtt_tenths[0..hop_count]` (0.1 ms units in v2; whole ms in v1, scaled ×10 on read) |
 
 Rules:
 

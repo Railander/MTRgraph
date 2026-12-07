@@ -269,11 +269,26 @@ pub fn write_hops_range(
     };
 }
 
-/// Write an aggregated latency range with its average.
-pub fn write_latency_avg(out: &mut impl fmt::Write, lang: Lang, min: u64, max: u64, avg: u64) {
+/// Write an aggregated latency range with its average (values in tenths of a ms).
+pub fn write_latency_avg(
+    out: &mut impl fmt::Write,
+    lang: Lang,
+    min_tenths: u64,
+    max_tenths: u64,
+    avg_tenths: u64,
+) {
+    let (min_w, min_d) = (min_tenths / 10, min_tenths % 10);
+    let (max_w, max_d) = (max_tenths / 10, max_tenths % 10);
+    let (avg_w, avg_d) = (avg_tenths / 10, avg_tenths % 10);
     let _ = match lang {
-        Lang::En => write!(out, "{min}-{max} ms (avg {avg})"),
-        Lang::PtBr => write!(out, "{min}-{max} ms (méd {avg})"),
+        Lang::En => write!(
+            out,
+            "{min_w}.{min_d}-{max_w}.{max_d} ms (avg {avg_w}.{avg_d})"
+        ),
+        Lang::PtBr => write!(
+            out,
+            "{min_w}.{min_d}-{max_w}.{max_d} ms (méd {avg_w}.{avg_d})"
+        ),
     };
 }
 
