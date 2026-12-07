@@ -6,10 +6,10 @@
 
 use std::error::Error;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
-use crate::config;
+use crate::config::{self, IpVersion};
 use crate::i18n::Lang;
 use crate::ui::theme::ThemeChoice;
 
@@ -33,7 +33,7 @@ USAGE:
   mtrg --replay <FILE> [OPTIONS]
 
 TARGET:
-  <HOST>                    ASCII hostname or IPv4 address (max 253 bytes)
+  <HOST>                    ASCII hostname, IPv4, or IPv6 address (max 253 bytes)
   A positional path ending in .mtrg is treated as --replay.
   Without a target the GUI opens an empty launcher or restores the saved
   live tabs; --headless and --history still require a target.
@@ -42,6 +42,9 @@ OPTIONS:
   --interval-ms <100..10000>     sampling interval (default 1000)
   --timeout-ms <50..10000>       probe timeout (default min(1000, interval))
   --max-hops <1..64>             hops to probe (default 30)
+  --packet-size <16..1472>       ICMP payload size in bytes (default 16)
+  --dscp <0..63>                 6-bit DSCP code point (default 0)
+  --ip-version <auto|ipv4|ipv6>  IP protocol preference (default: saved, else auto)
   --retain-hours <1..168>        in-memory retention (default 168)
   --history <PATH>               explicit history file
   --no-save                      do not record history
@@ -61,8 +64,9 @@ OPTIONS:
 
 CONFLICTS:
   --replay with probe flags (--interval-ms, --timeout-ms, --max-hops,
-  --no-rdns), --history, or a positional target; --demo with --replay;
-  --screenshot with --headless; --no-save with --history.
+  --packet-size, --dscp, --ip-version, --no-rdns), --history, or a positional
+  target; --demo with --replay; --screenshot with --headless; --no-save with
+  --history.
 
 EXIT CODES:
   0 clean completion, 1 runtime error, 2 usage or validation error.
@@ -79,6 +83,14 @@ pub struct Args {
     pub timeout_ms: u64,
     /// Maximum TTL to probe.
     pub max_hops: u8,
+    /// ICMP echo payload size in bytes (`16..=1472`).
+    pub packet_size: u16,
+    /// 6-bit DSCP code point (`0..=63`).
+    pub dscp: u8,
+    /// Preferred IP protocol family.
+    pub ip_version: IpVersion,
+    /// Whether `--ip-version` was given explicitly, overriding saved settings.
+    pub ip_version_explicit: bool,
     /// In-memory retention in hours.
     pub retain_hours: u32,
     /// Explicit history output path.
@@ -124,6 +136,10 @@ impl Default for Args {
             interval_ms: config::DEFAULT_INTERVAL_MS,
             timeout_ms: config::DEFAULT_TIMEOUT_MS,
             max_hops: config::DEFAULT_MAX_HOPS,
+            packet_size: config::DEFAULT_PACKET_SIZE,
+            dscp: config::DEFAULT_DSCP,
+            ip_version: IpVersion::Auto,
+            ip_version_explicit: false,
             retain_hours: config::DEFAULT_RETAIN_HOURS,
             history: None,
             no_save: false,
@@ -315,6 +331,8 @@ where
     let mut interval_set = false;
     let mut timeout_set = false;
     let mut max_hops_set = false;
+    let mut packet_size_set = false;
+    let mut dscp_set = false;
     let mut no_rdns_set = false;
     let mut history_set = false;
 
@@ -352,6 +370,31 @@ where
                 )?;
                 out.max_hops = hops as u8;
                 max_hops_set = true;
+            }
+            "--packet-size" => {
+                let value = take_value(&mut it, "--packet-size")?;
+                let size = parse_bounded(
+                    &value,
+                    "--packet-size",
+                    u64::from(config::MIN_PACKET_SIZE),
+                    u64::from(config::MAX_PACKET_SIZE),
+                )?;
+                out.packet_size = size as u16;
+                packet_size_set = true;
+            }
+            "--dscp" => {
+                let value = take_value(&mut it, "--dscp")?;
+                let dscp = parse_bounded(&value, "--dscp", 0, u64::from(config::MAX_DSCP))?;
+                out.dscp = dscp as u8;
+                dscp_set = true;
+            }
+            "--ip-version" => {
+                let value = take_value(&mut it, "--ip-version")?;
+                out.ip_version = IpVersion::parse(&value).ok_or(CliError::InvalidValue {
+                    option: "--ip-version",
+                    expected: "auto, ipv4, or ipv6",
+                })?;
+                out.ip_version_explicit = true;
             }
             "--retain-hours" => {
                 let value = take_value(&mut it, "--retain-hours")?;
@@ -477,6 +520,15 @@ where
         if max_hops_set {
             return Err(conflict("--replay", "--max-hops"));
         }
+        if packet_size_set {
+            return Err(conflict("--replay", "--packet-size"));
+        }
+        if dscp_set {
+            return Err(conflict("--replay", "--dscp"));
+        }
+        if out.ip_version_explicit {
+            return Err(conflict("--replay", "--ip-version"));
+        }
         if no_rdns_set {
             return Err(conflict("--replay", "--no-rdns"));
         }
@@ -506,7 +558,7 @@ where
     Ok(Action::Run(out))
 }
 
-/// Validate a target hostname or IPv4 literal.
+/// Validate a target hostname, IPv4 literal, or IPv6 literal.
 ///
 /// Nothing is trimmed. Non-ASCII, control characters, whitespace, URL and path
 /// punctuation are rejected. A DNS name may end with a single root dot.
@@ -523,7 +575,7 @@ pub fn validate_target(target: &str) -> Result<(), CliError> {
     if target.starts_with('-') {
         return Err(CliError::InvalidTarget(TargetError::LeadingDash));
     }
-    if target.parse::<Ipv4Addr>().is_ok() {
+    if target.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
 
@@ -1105,6 +1157,9 @@ mod tests {
             "192.0.2.1",
             "255.255.255.255",
             "0.0.0.0",
+            "::1",
+            "2001:db8::1",
+            "2606:4700:4700::1111",
         ];
         for target in valid {
             assert!(validate_target(target).is_ok(), "rejected {target:?}");
@@ -1115,6 +1170,52 @@ mod tests {
         let max_length = format!("{label}.{label}.{label}.{last}");
         assert_eq!(max_length.len(), 253);
         assert!(validate_target(&max_length).is_ok());
+    }
+
+    #[test]
+    fn packet_size_dscp_and_ip_version_flags_are_validated() {
+        let parsed = args(&[
+            "--packet-size",
+            "1472",
+            "--dscp",
+            "46",
+            "--ip-version",
+            "ipv6",
+            "2001:db8::1",
+        ]);
+        assert_eq!(parsed.packet_size, 1472);
+        assert_eq!(parsed.dscp, 46);
+        assert_eq!(parsed.ip_version, crate::config::IpVersion::V6);
+        assert!(parsed.ip_version_explicit);
+
+        assert!(matches!(
+            error(&["--packet-size", "15", "example.com"]),
+            CliError::OutOfRange { .. }
+        ));
+        assert!(matches!(
+            error(&["--packet-size", "1473", "example.com"]),
+            CliError::OutOfRange { .. }
+        ));
+        assert!(matches!(
+            error(&["--dscp", "64", "example.com"]),
+            CliError::OutOfRange { .. }
+        ));
+        assert!(matches!(
+            error(&["--ip-version", "ipv5", "example.com"]),
+            CliError::InvalidValue { .. }
+        ));
+        assert!(matches!(
+            error(&["--replay", "a.mtrg", "--packet-size", "64"]),
+            CliError::Conflict { .. }
+        ));
+        assert!(matches!(
+            error(&["--replay", "a.mtrg", "--dscp", "46"]),
+            CliError::Conflict { .. }
+        ));
+        assert!(matches!(
+            error(&["--replay", "a.mtrg", "--ip-version", "ipv6"]),
+            CliError::Conflict { .. }
+        ));
     }
 
     #[test]

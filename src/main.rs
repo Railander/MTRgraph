@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mtrg::cli::{self, Action, Args};
-use mtrg::config::{MAX_INTERVAL_MS, MIN_INTERVAL_MS, MonitorConfig};
+use mtrg::config::{
+    IpVersion, MAX_DSCP, MAX_INTERVAL_MS, MAX_PACKET_SIZE, MIN_INTERVAL_MS, MIN_PACKET_SIZE,
+    MonitorConfig,
+};
 use mtrg::deferred::DeferredSource;
 use mtrg::engine::Monitor;
 use mtrg::i18n::Lang;
@@ -130,7 +133,7 @@ fn stderr_line(text: &str) {
 }
 
 /// Validate that the parsed arguments can become a monitor configuration.
-fn monitor_config(args: &Args) -> Result<MonitorConfig, String> {
+fn monitor_config(args: &Args, ip_version: IpVersion) -> Result<MonitorConfig, String> {
     let target = args.target.clone().ok_or_else(|| {
         "no target was supplied (the parser should have rejected this)".to_string()
     })?;
@@ -139,6 +142,9 @@ fn monitor_config(args: &Args) -> Result<MonitorConfig, String> {
         interval_ms: args.interval_ms,
         timeout_ms: args.timeout_ms,
         max_hops: args.max_hops,
+        packet_size: args.packet_size,
+        dscp: args.dscp,
+        ip_version,
         retain_hours: args.retain_hours,
         history_path: args.history.clone(),
         no_save: args.no_save,
@@ -149,12 +155,12 @@ fn monitor_config(args: &Args) -> Result<MonitorConfig, String> {
 }
 
 /// Build the monitor selected by the command line.
-fn start_monitor(args: &Args) -> Result<Arc<Monitor>, String> {
+fn start_monitor(args: &Args, ip_version: IpVersion) -> Result<Arc<Monitor>, String> {
     if let Some(path) = args.replay.as_deref() {
         return Monitor::replay(path, args.retain_hours)
             .map_err(|error| format!("cannot open {}: {error}", status_path(path)));
     }
-    let config = monitor_config(args)?;
+    let config = monitor_config(args, ip_version)?;
     Monitor::start(config).map_err(|error| format!("cannot start the monitor: {error}"))
 }
 
@@ -167,29 +173,38 @@ struct TabDefaults {
     interval_ms: u64,
     timeout_ms: u64,
     max_hops: u8,
+    packet_size: u16,
+    dscp: u8,
+    ip_version: IpVersion,
     retain_hours: u32,
     history_max_bytes: u64,
     no_rdns: bool,
 }
 
 impl TabDefaults {
-    fn from_args(args: &Args) -> Self {
+    fn from_args(args: &Args, ip_version: IpVersion) -> Self {
         Self {
             interval_ms: args.interval_ms,
             timeout_ms: args.timeout_ms,
             max_hops: args.max_hops,
+            packet_size: args.packet_size,
+            dscp: args.dscp,
+            ip_version,
             retain_hours: args.retain_hours,
             history_max_bytes: args.history_max_bytes(),
             no_rdns: args.no_rdns,
         }
     }
 
-    fn config(self, host: &str, interval_ms: u64) -> MonitorConfig {
+    fn config(self, host: &str, interval_ms: u64, packet_size: u16, dscp: u8) -> MonitorConfig {
         MonitorConfig {
             target: host.to_string(),
             interval_ms: interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS),
             timeout_ms: self.timeout_ms,
             max_hops: self.max_hops,
+            packet_size: packet_size.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE),
+            dscp: dscp.min(MAX_DSCP),
+            ip_version: self.ip_version,
             retain_hours: self.retain_hours,
             history_path: None,
             no_save: true,
@@ -216,11 +231,18 @@ fn restored_mtr_only(tab: &mtrg::state::SavedTab, fallback: bool) -> bool {
 ///
 /// Monitor creation is deferred to a background thread, so pressing Enter
 /// opens the tab immediately even when the OS probe setup is slow.
-fn host_factory(args: &Args, lang: Lang) -> HostFactory {
-    let defaults = TabDefaults::from_args(args);
+fn host_factory(args: &Args, lang: Lang, ip_version: IpVersion) -> HostFactory {
+    let defaults = TabDefaults::from_args(args, ip_version);
     Arc::new(move |host: &str| {
-        let source: Arc<dyn MonitorSource> =
-            DeferredSource::start_monitor(defaults.config(host, defaults.interval_ms), lang);
+        let source: Arc<dyn MonitorSource> = DeferredSource::start_monitor(
+            defaults.config(
+                host,
+                defaults.interval_ms,
+                defaults.packet_size,
+                defaults.dscp,
+            ),
+            lang,
+        );
         Ok(source)
     })
 }
@@ -242,20 +264,29 @@ fn run(args: Args) -> Result<(), RunFailure> {
             .map_or(Lang::default(), |saved| saved.lang)
     };
 
+    let effective_ip_version = if args.ip_version_explicit {
+        args.ip_version
+    } else {
+        persisted
+            .saved
+            .as_ref()
+            .map_or(IpVersion::Auto, |saved| saved.ip_version)
+    };
+
     // Headless, replay, and demo runs need a real monitor before the first
     // status line or frame: failures must be reported immediately and demo
     // screenshots must contain data. An ordinary interactive host tab starts
     // its monitor on a background thread after the window is already visible.
     let eager = args.headless || args.replay.is_some() || args.demo;
     let monitor = if has_initial_monitor && eager {
-        Some(start_monitor(&args)?)
+        Some(start_monitor(&args, effective_ip_version)?)
     } else {
         None
     };
     let gui_source: Option<Arc<dyn MonitorSource>> = if let Some(monitor) = monitor.as_ref() {
         Some(Arc::clone(monitor) as Arc<dyn MonitorSource>)
     } else if has_initial_monitor && !args.headless {
-        let config = monitor_config(&args)?;
+        let config = monitor_config(&args, effective_ip_version)?;
         Some(DeferredSource::start_monitor(config, effective_lang) as Arc<dyn MonitorSource>)
     } else {
         None
@@ -695,6 +726,11 @@ fn run_gui(
     } else {
         saved_settings.lang
     };
+    let ip_version = if args.ip_version_explicit {
+        args.ip_version
+    } else {
+        saved_settings.ip_version
+    };
     let (font_px, zoom_pct) = if args.ui_scale_explicit {
         if args.ui_scale == 2 {
             (28_u32, 200_u32)
@@ -705,22 +741,20 @@ fn run_gui(
         (saved_settings.font_px, saved_settings.zoom_pct)
     };
 
-    let factory = host_factory(args, lang);
-    let defaults = TabDefaults::from_args(args);
+    let factory = host_factory(args, lang, ip_version);
+    let defaults = TabDefaults::from_args(args, ip_version);
     let mut sources: Vec<Arc<dyn MonitorSource>> = Vec::new();
     let mut restored_selections = Vec::new();
     let mut restored_mtr = Vec::new();
     if let Some(source) = initial_source {
         sources.push(Arc::clone(source));
     } else if persisted.state_path.is_some() && args.target.is_none() {
-        // Only a no-argument GUI launch restores the previously monitored
-        // hosts. An explicit target opens exactly that tab. Each saved tab
-        // starts at its own cadence; an older file without `tab_interval`
-        // falls back to the launch default.
         for saved_tab in &saved_settings.tabs {
             let interval_ms = restored_interval(saved_tab, &defaults);
+            let packet_size = saved_tab.packet_size.unwrap_or(defaults.packet_size);
+            let dscp = saved_tab.dscp.unwrap_or(defaults.dscp);
             let source: Arc<dyn MonitorSource> = DeferredSource::start_monitor(
-                defaults.config(&saved_tab.target, interval_ms),
+                defaults.config(&saved_tab.target, interval_ms, packet_size, dscp),
                 lang,
             );
             sources.push(source);
@@ -731,6 +765,7 @@ fn run_gui(
 
     let options = UiOptions {
         theme,
+        ip_version,
         scale: args.ui_scale,
         screenshot: args.screenshot.clone(),
         exit_after,
@@ -791,11 +826,13 @@ mod tests {
             interval_ms: 1_000,
             ..Args::default()
         };
-        let defaults = TabDefaults::from_args(&args);
+        let defaults = TabDefaults::from_args(&args, IpVersion::Auto);
         let tab = |interval_ms, mtr_only| mtrg::state::SavedTab {
             target: "example.com".to_string(),
             selection: mtrg::state::SavedSelection::Unspecified,
             interval_ms,
+            packet_size: None,
+            dscp: None,
             mtr_only,
         };
         assert_eq!(restored_interval(&tab(Some(250), None), &defaults), 250);
@@ -806,11 +843,11 @@ mod tests {
         assert!(restored_mtr_only(&tab(None, None), true));
         // Programmatic values stay inside the supported range.
         assert_eq!(
-            defaults.config("example.com", 1).interval_ms,
+            defaults.config("example.com", 1, 16, 0).interval_ms,
             MIN_INTERVAL_MS
         );
         assert_eq!(
-            defaults.config("example.com", 999_999).interval_ms,
+            defaults.config("example.com", 999_999, 16, 0).interval_ms,
             MAX_INTERVAL_MS
         );
     }

@@ -9,13 +9,13 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::config::{DNS_RETRY_INTERVAL_MS, MAX_TARGET_LEN};
+use crate::config::{DNS_RETRY_INTERVAL_MS, IpVersion, MAX_TARGET_LEN};
 use crate::util::lock_recover;
 
 /// Stack size for PTR/ASN cache workers (small request/response work).
@@ -30,20 +30,30 @@ pub const PTR_QUEUE_CAPACITY: usize = 64;
 /// Capacity of the reverse-DNS cache.
 pub const PTR_CACHE_CAPACITY: usize = 1024;
 
-/// Resolve `target` to one IPv4 address within `timeout`.
+/// Resolve `target` to one IP address matching `ip_version` within `timeout`.
 ///
-/// IPv4 literals return immediately. Hostnames are resolved on a named helper
-/// thread so the caller never blocks past `timeout`; a timed-out lookup is
-/// abandoned (the process may exit with it still running).
-pub fn resolve_ipv4(target: &str, timeout: Duration) -> io::Result<Ipv4Addr> {
+/// IP literals return immediately when compatible with `ip_version`. Hostnames
+/// are resolved on a named helper thread so the caller never blocks past
+/// `timeout`.
+pub fn resolve_ip(target: &str, ip_version: IpVersion, timeout: Duration) -> io::Result<IpAddr> {
     if target.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "target must not be empty",
         ));
     }
-    if let Ok(address) = target.parse::<Ipv4Addr>() {
-        return Ok(address);
+    if let Ok(address) = target.parse::<IpAddr>() {
+        return match (ip_version, address) {
+            (IpVersion::V4, IpAddr::V6(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 address cannot be used in IPv4-only mode",
+            )),
+            (IpVersion::V6, IpAddr::V4(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv4 address cannot be used in IPv6-only mode",
+            )),
+            _ => Ok(address),
+        };
     }
 
     let (sender, receiver) = mpsc::channel();
@@ -52,7 +62,7 @@ pub fn resolve_ipv4(target: &str, timeout: Duration) -> io::Result<Ipv4Addr> {
         .name("mtrg-resolve".to_string())
         .stack_size(OS_RESOLVER_STACK_BYTES)
         .spawn(move || {
-            let result = resolve_blocking(&name);
+            let result = resolve_blocking(&name, ip_version);
             let _ = sender.send(result);
         })?;
 
@@ -60,37 +70,108 @@ pub fn resolve_ipv4(target: &str, timeout: Duration) -> io::Result<Ipv4Addr> {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "IPv4 resolution timed out",
+            "DNS resolution timed out",
         )),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-            "IPv4 resolution thread terminated without a result",
+            "DNS resolution thread terminated without a result",
         )),
     }
 }
 
-fn resolve_blocking(target: &str) -> io::Result<Ipv4Addr> {
-    let addresses = (target, 0_u16).to_socket_addrs()?;
-    for address in addresses {
-        if let IpAddr::V4(ipv4) = address.ip() {
-            return Ok(ipv4);
-        }
+/// Resolve `target` to one IPv4 address within `timeout`.
+pub fn resolve_ipv4(target: &str, timeout: Duration) -> io::Result<Ipv4Addr> {
+    match resolve_ip(target, IpVersion::V4, timeout)? {
+        IpAddr::V4(v4) => Ok(v4),
+        IpAddr::V6(_) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "target has no IPv4 address",
+        )),
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "target has no IPv4 address",
-    ))
 }
 
-/// Cooperative stop signal for one target-resolution thread.
-///
-/// The resolver spends most of its life in a 60-second retry sleep. A plain
-/// `AtomicBool` would leave a closed tab's thread alive for up to a minute;
-/// this condvar lets `Monitor::stop` wake it immediately. A lookup already
-/// blocked inside `getaddrinfo` still has to return before that thread can
-/// exit, but the loop will not start another lookup.
+/// Check whether the local OS routing table has a route to `ip` without sending
+/// any packets (UDP `connect` only performs route/source selection in the kernel).
+fn has_local_route(ip: IpAddr) -> bool {
+    let bind_addr: SocketAddr = match ip {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let Ok(socket) = UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    socket.connect(SocketAddr::new(ip, 80)).is_ok()
+}
+
+fn select_address(candidates: &[IpAddr], ip_version: IpVersion) -> io::Result<IpAddr> {
+    match ip_version {
+        IpVersion::V4 => candidates
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target has no IPv4 address")),
+        IpVersion::V6 => candidates
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv6)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target has no IPv6 address")),
+        IpVersion::Auto => {
+            if let Some(&addr) = candidates.iter().find(|&&ip| has_local_route(ip)) {
+                return Ok(addr);
+            }
+            if let Some(&v4) = candidates.iter().find(|ip| ip.is_ipv4()) {
+                return Ok(v4);
+            }
+            candidates
+                .first()
+                .copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target has no IP address"))
+        }
+    }
+}
+
+fn resolve_blocking(target: &str, ip_version: IpVersion) -> io::Result<IpAddr> {
+    if let Ok(address) = target.parse::<IpAddr>() {
+        return match (ip_version, address) {
+            (IpVersion::V4, IpAddr::V6(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 address cannot be used in IPv4-only mode",
+            )),
+            (IpVersion::V6, IpAddr::V4(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv4 address cannot be used in IPv6-only mode",
+            )),
+            _ => Ok(address),
+        };
+    }
+    let addresses: Vec<IpAddr> = (target, 0_u16)
+        .to_socket_addrs()?
+        .map(|addr| addr.ip())
+        .collect();
+    select_address(&addresses, ip_version)
+}
+
+/// Encode `IpVersion` into a compact `u8` for lock-free atomic sharing.
+pub const fn encode_ip_version(version: IpVersion) -> u8 {
+    match version {
+        IpVersion::Auto => 0,
+        IpVersion::V4 => 4,
+        IpVersion::V6 => 6,
+    }
+}
+
+/// Decode `IpVersion` from its atomic `u8` representation.
+pub const fn decode_ip_version(raw: u8) -> IpVersion {
+    match raw {
+        4 => IpVersion::V4,
+        6 => IpVersion::V6,
+        _ => IpVersion::Auto,
+    }
+}
+
+/// Cooperative stop + wake signal for one target-resolution thread.
 #[derive(Debug, Default)]
 pub struct ResolverStop {
-    stopped: Mutex<bool>,
+    state: Mutex<(bool, u64)>,
     condvar: Condvar,
 }
 
@@ -103,27 +184,39 @@ impl ResolverStop {
     /// Request shutdown and wake a sleeping resolver.
     pub fn stop(&self) {
         {
-            let mut stopped = lock_recover(&self.stopped);
-            *stopped = true;
+            let mut state = lock_recover(&self.state);
+            state.0 = true;
+            state.1 = state.1.wrapping_add(1);
+        }
+        self.condvar.notify_all();
+    }
+
+    /// Wake a sleeping resolver immediately without stopping it.
+    pub fn wake(&self) {
+        {
+            let mut state = lock_recover(&self.state);
+            state.1 = state.1.wrapping_add(1);
         }
         self.condvar.notify_all();
     }
 
     /// Whether shutdown has been requested.
     pub fn is_stopped(&self) -> bool {
-        *lock_recover(&self.stopped)
+        lock_recover(&self.state).0
     }
 
-    /// Sleep for `timeout`, returning early when shutdown is requested.
-    ///
-    /// The return value is the stopped flag, not "timed out".
+    fn wake_seq(&self) -> u64 {
+        lock_recover(&self.state).1
+    }
+
     fn wait(&self, timeout: Duration) -> bool {
-        let stopped = lock_recover(&self.stopped);
-        let (stopped, _) = self
+        let start_seq = self.wake_seq();
+        let state = lock_recover(&self.state);
+        let (state, _) = self
             .condvar
-            .wait_timeout_while(stopped, timeout, |stopped| !*stopped)
+            .wait_timeout_while(state, timeout, |state| !state.0 && state.1 == start_seq)
             .unwrap_or_else(PoisonError::into_inner);
-        *stopped
+        state.0
     }
 }
 
@@ -131,7 +224,7 @@ impl ResolverStop {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TargetResolution {
     /// Most recent successfully resolved address.
-    pub address: Option<Ipv4Addr>,
+    pub address: Option<IpAddr>,
     /// Most recent failure, kept even when a previous address is still usable.
     pub error: Option<String>,
     /// Number of resolution attempts completed.
@@ -139,15 +232,9 @@ pub struct TargetResolution {
 }
 
 /// Start the target-resolution thread.
-///
-/// IPv4 literals resolve on the first attempt. Hostnames retry with exponential
-/// backoff (capped at 60 s); a successful lookup is refreshed every 60 s so a
-/// DNS change can be observed. `generation` is the monitor's shared change
-/// counter: it is bumped after a visible [`TargetResolution`] change so an
-/// idle UI polls a fresh snapshot. `stop` requests cooperative shutdown; the
-/// thread is not joined because a resolver call may be blocked in the OS.
 pub fn start_target_resolver(
     target: String,
+    ip_version: Arc<AtomicU8>,
     state: Arc<Mutex<TargetResolution>>,
     generation: Arc<AtomicU64>,
     stop: Arc<ResolverStop>,
@@ -155,20 +242,15 @@ pub fn start_target_resolver(
     std::thread::Builder::new()
         .name("mtrg-target-dns".to_string())
         .stack_size(OS_RESOLVER_STACK_BYTES)
-        .spawn(move || target_resolver_loop(target, state, generation, stop))?;
+        .spawn(move || target_resolver_loop(target, ip_version, state, generation, stop))?;
     Ok(())
 }
 
-/// Apply one resolver result and publish it plus a change notification.
-///
-/// `attempts` counts every completed lookup, but the generation is bumped only
-/// when the visible address or error changes. A repeated identical failure or
-/// the periodic refresh of an unchanged address must not wake the UI.
 fn publish_resolution(
     state: &Mutex<TargetResolution>,
     generation: &AtomicU64,
     target: &str,
-    result: io::Result<Ipv4Addr>,
+    result: io::Result<IpAddr>,
 ) -> bool {
     let changed = {
         let mut shared = lock_recover(state);
@@ -194,13 +276,15 @@ fn publish_resolution(
 
 fn target_resolver_loop(
     target: String,
+    ip_version: Arc<AtomicU8>,
     state: Arc<Mutex<TargetResolution>>,
     generation: Arc<AtomicU64>,
     stop: Arc<ResolverStop>,
 ) {
     let mut delay_ms = 1000_u64;
     while !stop.is_stopped() {
-        let result = resolve_blocking(&target);
+        let version = decode_ip_version(ip_version.load(Ordering::Relaxed));
+        let result = resolve_blocking(&target, version);
         if stop.is_stopped() {
             break;
         }
@@ -242,8 +326,8 @@ enum PtrEntry {
 /// the whole session.
 pub struct PtrResolver {
     enabled: bool,
-    cache: Arc<Mutex<HashMap<Ipv4Addr, PtrEntry>>>,
-    sender: Mutex<Option<SyncSender<Ipv4Addr>>>,
+    cache: Arc<Mutex<HashMap<IpAddr, PtrEntry>>>,
+    sender: Mutex<Option<SyncSender<IpAddr>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -260,7 +344,7 @@ impl PtrResolver {
             };
         }
         let cache = Arc::new(Mutex::new(HashMap::new()));
-        let (sender, receiver) = mpsc::sync_channel::<Ipv4Addr>(PTR_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::sync_channel::<IpAddr>(PTR_QUEUE_CAPACITY);
         let worker_cache = Arc::clone(&cache);
         let worker_stop = Arc::clone(&stop);
         let spawned = std::thread::Builder::new()
@@ -299,7 +383,7 @@ impl PtrResolver {
     ///
     /// A full queue drops the request; it will be retried on a later route
     /// change or tick, and monitoring is never blocked.
-    pub fn request(&self, address: Ipv4Addr) {
+    pub fn request(&self, address: IpAddr) {
         if self.stop.load(Ordering::Relaxed) {
             return;
         }
@@ -334,7 +418,7 @@ impl PtrResolver {
     }
 
     /// Best-effort PTR result; `None` while pending, failed, or disabled.
-    pub fn lookup(&self, address: Ipv4Addr) -> Option<String> {
+    pub fn lookup(&self, address: IpAddr) -> Option<String> {
         let cache = lock_recover(&self.cache);
         match cache.get(&address) {
             Some(PtrEntry::Ready(name)) => Some(name.clone()),
@@ -366,8 +450,8 @@ impl std::fmt::Debug for PtrResolver {
 }
 
 fn ptr_worker(
-    receiver: mpsc::Receiver<Ipv4Addr>,
-    cache: Arc<Mutex<HashMap<Ipv4Addr, PtrEntry>>>,
+    receiver: mpsc::Receiver<IpAddr>,
+    cache: Arc<Mutex<HashMap<IpAddr, PtrEntry>>>,
     stop: Arc<AtomicBool>,
 ) {
     while let Ok(address) = receiver.recv() {
@@ -401,7 +485,7 @@ fn sanitize_name(name: &str) -> Option<String> {
         cleaned.push(ch);
     }
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TARGET_LEN || trimmed.parse::<Ipv4Addr>().is_ok() {
+    if trimmed.is_empty() || trimmed.len() > MAX_TARGET_LEN || trimmed.parse::<IpAddr>().is_ok() {
         None
     } else {
         Some(trimmed.to_string())
@@ -428,8 +512,8 @@ enum AsnEntry {
 /// link-local, CGNAT, and RFC 5737 documentation addresses are skipped.
 pub struct AsnResolver {
     enabled: bool,
-    cache: Arc<Mutex<HashMap<Ipv4Addr, AsnEntry>>>,
-    sender: Mutex<Option<SyncSender<Ipv4Addr>>>,
+    cache: Arc<Mutex<HashMap<IpAddr, AsnEntry>>>,
+    sender: Mutex<Option<SyncSender<IpAddr>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -446,7 +530,7 @@ impl AsnResolver {
             };
         }
         let cache = Arc::new(Mutex::new(HashMap::new()));
-        let (sender, receiver) = mpsc::sync_channel::<Ipv4Addr>(ASN_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::sync_channel::<IpAddr>(ASN_QUEUE_CAPACITY);
         let worker_cache = Arc::clone(&cache);
         let worker_stop = Arc::clone(&stop);
         let spawned = std::thread::Builder::new()
@@ -477,8 +561,8 @@ impl AsnResolver {
     }
 
     /// Queue an ASN lookup unless the address is non-public, cached, or queued.
-    pub fn request(&self, address: Ipv4Addr) {
-        if !is_public_ipv4(address) || self.stop.load(Ordering::Relaxed) {
+    pub fn request(&self, address: IpAddr) {
+        if !is_public_ip(address) || self.stop.load(Ordering::Relaxed) {
             return;
         }
         let sender = {
@@ -511,7 +595,7 @@ impl AsnResolver {
     }
 
     /// Best-effort cached ASN; `None` while pending, failed, non-public, or disabled.
-    pub fn lookup(&self, address: Ipv4Addr) -> Option<u32> {
+    pub fn lookup(&self, address: IpAddr) -> Option<u32> {
         let cache = lock_recover(&self.cache);
         match cache.get(&address) {
             Some(AsnEntry::Ready(asn)) => Some(*asn),
@@ -520,7 +604,7 @@ impl AsnResolver {
     }
 
     /// Pre-populate a static ASN entry (used by deterministic demo mode).
-    pub fn insert_static(&self, address: Ipv4Addr, asn: u32) {
+    pub fn insert_static(&self, address: IpAddr, asn: u32) {
         let mut cache = lock_recover(&self.cache);
         if cache.len() < ASN_CACHE_CAPACITY {
             cache.insert(address, AsnEntry::Ready(asn));
@@ -586,9 +670,35 @@ pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     true
 }
 
+/// Whether `ip` is a globally routable IPv6 address worth querying for an ASN.
+pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    let segs = ip.segments();
+    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return false;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    (segs[0] & 0xe000) == 0x2000
+}
+
+/// Whether `ip` is a globally routable IPv4 or IPv6 address.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
 fn asn_worker(
-    receiver: mpsc::Receiver<Ipv4Addr>,
-    cache: Arc<Mutex<HashMap<Ipv4Addr, AsnEntry>>>,
+    receiver: mpsc::Receiver<IpAddr>,
+    cache: Arc<Mutex<HashMap<IpAddr, AsnEntry>>>,
     stop: Arc<AtomicBool>,
 ) {
     let mut servers = dns_servers();
@@ -650,9 +760,37 @@ enum DnsTxtOutcome {
     Invalid,
 }
 
-fn query_cymru_asn(ip: Ipv4Addr, servers: &[SocketAddr], stop: &AtomicBool) -> Option<u32> {
-    let [a, b, c, d] = ip.octets();
-    let qname = format!("{d}.{c}.{b}.{a}.origin.asn.cymru.com");
+fn cymru_qname(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            format!("{d}.{c}.{b}.{a}.origin.asn.cymru.com")
+        }
+        IpAddr::V6(v6) => {
+            let mut out = String::with_capacity(88);
+            for &byte in v6.octets().iter().rev() {
+                let lo = byte & 0x0f;
+                let hi = byte >> 4;
+                let hex = |n: u8| -> char {
+                    if n < 10 {
+                        (b'0' + n) as char
+                    } else {
+                        (b'a' + (n - 10)) as char
+                    }
+                };
+                out.push(hex(lo));
+                out.push('.');
+                out.push(hex(hi));
+                out.push('.');
+            }
+            out.push_str("origin6.asn.cymru.com");
+            out
+        }
+    }
+}
+
+fn query_cymru_asn(ip: IpAddr, servers: &[SocketAddr], stop: &AtomicBool) -> Option<u32> {
+    let qname = cymru_qname(ip);
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     let _ = socket.set_write_timeout(Some(Duration::from_millis(1000)));
     let mut buf = [0_u8; 512];
@@ -845,9 +983,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipv4_literals_resolve_without_a_thread() {
-        let address = resolve_ipv4("192.0.2.7", Duration::from_secs(1)).expect("literal");
-        assert_eq!(address, Ipv4Addr::new(192, 0, 2, 7));
+    fn ipv4_and_ipv6_literals_resolve_without_a_thread() {
+        let v4 = resolve_ipv4("192.0.2.7", Duration::from_secs(1)).expect("literal");
+        assert_eq!(v4, Ipv4Addr::new(192, 0, 2, 7));
+
+        let v6 = resolve_ip("2001:db8::7", IpVersion::Auto, Duration::from_secs(1)).expect("v6");
+        assert_eq!(v6, IpAddr::V6("2001:db8::7".parse().expect("v6")));
+        assert!(resolve_ip("2001:db8::7", IpVersion::V4, Duration::from_secs(1)).is_err());
+        assert!(resolve_ip("192.0.2.7", IpVersion::V6, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn cymru_ipv6_qname_reverses_all_32_nibbles() {
+        let ip: IpAddr = "2001:4860:4860::8888".parse().expect("v6");
+        assert_eq!(
+            cymru_qname(ip),
+            "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.origin6.asn.cymru.com"
+        );
+        assert!(is_public_ipv6("2001:4860:4860::8888".parse().expect("v6")));
+        assert!(!is_public_ipv6("2001:db8::1".parse().expect("v6")));
+        assert!(!is_public_ipv6("fe80::1".parse().expect("v6")));
+        assert!(!is_public_ipv6("fd00::1".parse().expect("v6")));
+        assert!(!is_public_ipv6("::1".parse().expect("v6")));
     }
 
     #[test]
@@ -860,8 +1017,11 @@ mod tests {
     fn disabled_ptr_resolver_never_looks_up() {
         let resolver = PtrResolver::new(false);
         assert!(!resolver.enabled());
-        resolver.request(Ipv4Addr::new(192, 0, 2, 1));
-        assert_eq!(resolver.lookup(Ipv4Addr::new(192, 0, 2, 1)), None);
+        resolver.request(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(
+            resolver.lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            None
+        );
     }
 
     #[test]
@@ -875,13 +1035,13 @@ mod tests {
                 (value / 256 % 256) as u8,
                 (value % 256) as u8,
             );
-            resolver.request(address);
+            resolver.request(IpAddr::V4(address));
         }
         let cache_len = lock_recover(&resolver.cache).len();
         assert!(cache_len <= PTR_CACHE_CAPACITY);
         // The lookup path is safe whether the worker is still running or the
         // platform returned a name or not.
-        let _ = resolver.lookup(Ipv4Addr::LOCALHOST);
+        let _ = resolver.lookup(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 
     #[test]
@@ -902,7 +1062,7 @@ mod tests {
     fn resolution_updates_bump_generation_only_on_visible_changes() {
         let state = Mutex::new(TargetResolution::default());
         let generation = AtomicU64::new(7);
-        let address = Ipv4Addr::new(192, 0, 2, 9);
+        let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
         let failed = || io::Error::new(io::ErrorKind::NotFound, "no such host");
 
         assert!(publish_resolution(
@@ -985,8 +1145,10 @@ mod tests {
         let state = Arc::new(Mutex::new(TargetResolution::default()));
         let generation = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(ResolverStop::new());
+        let ip_version = Arc::new(AtomicU8::new(encode_ip_version(IpVersion::Auto)));
         start_target_resolver(
             "192.0.2.9".to_string(),
+            ip_version,
             Arc::clone(&state),
             Arc::clone(&generation),
             Arc::clone(&stop),
@@ -1006,7 +1168,10 @@ mod tests {
         }
         stop.stop();
         let shared = lock_recover(&state);
-        assert_eq!(shared.address, Some(Ipv4Addr::new(192, 0, 2, 9)));
+        assert_eq!(
+            shared.address,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)))
+        );
         assert_eq!(shared.error, None);
         drop(shared);
         assert_eq!(generation.load(Ordering::SeqCst), 1);
@@ -1076,7 +1241,7 @@ mod tests {
             Ipv4Addr::new(172, 20, 0, 1),
             Ipv4Addr::new(192, 168, 1, 1),
         ] {
-            resolver.request(private);
+            resolver.request(IpAddr::V4(private));
         }
         assert!(
             lock_recover(&resolver.cache).is_empty(),

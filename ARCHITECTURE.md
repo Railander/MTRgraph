@@ -87,15 +87,16 @@ src/config.rs          constants, limits, MonitorConfig, 96 MiB ring budget
 src/model.rs           Tick, Route, Snapshot, HopSnapshot, ViewData, RunState
 src/cli.rs             manual, strict argument parser; usage text; host validation
 src/probe/mod.rs       Probe trait, ProbeOutcome, ProbeStatus, open()
-src/probe/linux.rs     unprivileged ICMP ping sockets (unsafe, allowlisted)
-src/probe/windows.rs   IcmpSendEcho (unsafe, allowlisted)
+src/probe/linux.rs     unprivileged ICMP/ICMPv6 ping sockets (unsafe, allowlisted)
+src/probe/windows.rs   IcmpSendEcho + Icmp6SendEcho2 (unsafe, allowlisted)
 src/probe/demo.rs      synthetic per-hop probe for tests (not used by engine demo)
 src/engine.rs          Monitor (one per tab), scheduler, workers, collector,
                        demo engine, replay, optional history setup
 src/stats.rs           per-hop accumulators, loss/stddev/jitter, scale helper
-src/timeline.rs        packed bounded ring + per-pixel aggregation
-src/history.rs         .mtrg writer/reader
-src/resolve.rs         target DNS thread, PTR + ASN caches and bounded workers
+src/timeline.rs        packed bounded ring + per-pixel aggregation + focus window stats
+src/history.rs         .mtrg v3 writer/reader (v1/v2 backward-compatible)
+src/resolve.rs         dual-stack target DNS thread, PTR + ASN caches and bounded workers
+src/whois.rs           zero-dep bounded TCP:43 WHOIS lookup client (1 referral max)
 src/state.rs           persisted UI settings and live tab targets (no measurements)
 src/timefmt.rs         civil date math, UTC/local formatting
 src/util.rs            poison-recovering locks, wall clock, RTT conversion, CRC-32
@@ -126,10 +127,12 @@ through safe `std::fs`/`std::io`). The remaining categories are:
 
 - Linux ICMP: `socket`/`setsockopt`/`sendto`/`recvmsg`/`poll` and
   `OwnedFd::from_raw_fd`, which `std` does not expose for ping sockets.
-- Windows ICMP: `IcmpCreateFile`/`IcmpSendEcho`/`IcmpCloseHandle` and the
-  single-owner `Send` declaration for the raw handle.
+- Windows ICMP: `IcmpCreateFile`/`IcmpSendEcho`/`Icmp6CreateFile`/
+  `Icmp6SendEcho2`/`IcmpCloseHandle` and the single-owner `Send` declaration
+  for the raw handles.
 - Win32/X11: window creation, message/event dispatch, GDI/XImage blits, input,
-  and dynamic `libX11` loading.
+  clipboard writes (`CF_UNICODETEXT` / X11 `CLIPBOARD`), and dynamic `libX11`
+  loading.
 - `sys.rs`: local-time conversion, signal/console handling, parent-console
   attachment, `BCryptGenRandom` on Windows, and `getnameinfo`.
 
@@ -148,7 +151,7 @@ pub struct Tick {
     pub rtt_tenths: [u16; MAX_HOPS], // 0.1 ms units; NO_REPLY = timeout/unreachable
 }
 
-pub struct Route { pub addr: [Option<Ipv4Addr>; MAX_HOPS] }
+pub struct Route { pub addr: [Option<IpAddr>; MAX_HOPS] }
 
 pub struct HopStats { // engine-private accumulators
     sent: u64, recv: u64,

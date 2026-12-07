@@ -29,7 +29,7 @@ use std::fs::File;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::Read;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Once;
@@ -615,7 +615,7 @@ fn store_stop() {
 /// queue and cache stay bounded. The UI and engine never call this directly.
 /// Results are UTF-8-lossy, control characters are stripped, and the name is
 /// capped at 255 characters.
-pub fn reverse_dns(ip: Ipv4Addr) -> Option<String> {
+pub fn reverse_dns(ip: IpAddr) -> Option<String> {
     lookup_ptr(ip)
 }
 
@@ -628,14 +628,24 @@ struct SockAddrIn {
     zero: [u8; 8],
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[repr(C)]
+struct SockAddrIn6 {
+    family: u16,
+    port: u16,
+    flowinfo: u32,
+    address: [u8; 16],
+    scope_id: u32,
+}
+
 #[cfg(target_os = "linux")]
 // SAFETY: `getnameinfo` is a libc resolver entry point with the POSIX
-// signature. Callers pass a properly sized `sockaddr_in`, a writable host
-// buffer with its exact capacity, and a null service buffer.
+// signature. Callers pass a properly sized `sockaddr_in` or `sockaddr_in6`,
+// a writable host buffer with its exact capacity, and a null service buffer.
 #[link(name = "c")]
 unsafe extern "C" {
     fn getnameinfo(
-        address: *const SockAddrIn,
+        address: *const std::ffi::c_void,
         address_len: u32,
         host: *mut std::ffi::c_char,
         host_len: u32,
@@ -659,7 +669,7 @@ struct WsaData {
 unsafe extern "system" {
     fn WSAStartup(version: u16, data: *mut WsaData) -> std::ffi::c_int;
     fn getnameinfo(
-        address: *const SockAddrIn,
+        address: *const std::ffi::c_void,
         address_len: std::ffi::c_int,
         host: *mut std::ffi::c_char,
         host_len: u32,
@@ -683,28 +693,53 @@ fn ensure_wsa() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn lookup_ptr(ip: Ipv4Addr) -> Option<String> {
+fn lookup_ptr(ip: IpAddr) -> Option<String> {
     const NI_NAMEREQD: std::ffi::c_int = 8;
-    let address = SockAddrIn {
-        family: 2, // AF_INET
-        port: 0,
-        address: u32::from_ne_bytes(ip.octets()),
-        zero: [0; 8],
-    };
     let mut host = [0_u8; 256];
-    // SAFETY: `address` is a live, initialized `sockaddr_in`; `host` is owned
-    // writable storage of exactly `host.len()` bytes; the service buffer is
-    // null with length zero. `NI_NAMEREQD` makes a missing PTR an error.
-    let result = unsafe {
-        getnameinfo(
-            &address,
-            std::mem::size_of::<SockAddrIn>() as u32,
-            host.as_mut_ptr().cast(),
-            host.len() as u32,
-            ptr::null_mut(),
-            0,
-            NI_NAMEREQD,
-        )
+    let result = match ip {
+        IpAddr::V4(v4) => {
+            let address = SockAddrIn {
+                family: 2, // AF_INET
+                port: 0,
+                address: u32::from_ne_bytes(v4.octets()),
+                zero: [0; 8],
+            };
+            // SAFETY: `address` is a live, initialized `sockaddr_in`; `host` is
+            // owned writable storage of `host.len()` bytes; service is null.
+            unsafe {
+                getnameinfo(
+                    (&address as *const SockAddrIn).cast(),
+                    std::mem::size_of::<SockAddrIn>() as u32,
+                    host.as_mut_ptr().cast(),
+                    host.len() as u32,
+                    ptr::null_mut(),
+                    0,
+                    NI_NAMEREQD,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let address = SockAddrIn6 {
+                family: 10, // AF_INET6 on Linux
+                port: 0,
+                flowinfo: 0,
+                address: v6.octets(),
+                scope_id: 0,
+            };
+            // SAFETY: `address` is a live, initialized `sockaddr_in6`; `host`
+            // is owned writable storage of `host.len()` bytes; service is null.
+            unsafe {
+                getnameinfo(
+                    (&address as *const SockAddrIn6).cast(),
+                    std::mem::size_of::<SockAddrIn6>() as u32,
+                    host.as_mut_ptr().cast(),
+                    host.len() as u32,
+                    ptr::null_mut(),
+                    0,
+                    NI_NAMEREQD,
+                )
+            }
+        }
     };
     if result != 0 {
         return None;
@@ -713,32 +748,56 @@ fn lookup_ptr(ip: Ipv4Addr) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn lookup_ptr(ip: Ipv4Addr) -> Option<String> {
+fn lookup_ptr(ip: IpAddr) -> Option<String> {
     // Winsock `NI_NAMEREQD` is 0x04 (unlike Linux's 8, which is `NI_NUMERICSERV`
     // on Windows and would cause `getnameinfo` to return the numeric IP).
     const NI_NAMEREQD: std::ffi::c_int = 0x04;
     if !ensure_wsa() {
         return None;
     }
-    let address = SockAddrIn {
-        family: 2,
-        port: 0,
-        address: u32::from_ne_bytes(ip.octets()),
-        zero: [0; 8],
-    };
     let mut host = [0_u8; 256];
-    // SAFETY: `address` and `host` point to owned storage; the length arguments
-    // describe their exact sizes; the service buffer is null with zero length.
-    let result = unsafe {
-        getnameinfo(
-            &address,
-            std::mem::size_of::<SockAddrIn>() as std::ffi::c_int,
-            host.as_mut_ptr().cast(),
-            host.len() as u32,
-            ptr::null_mut(),
-            0,
-            NI_NAMEREQD,
-        )
+    let result = match ip {
+        IpAddr::V4(v4) => {
+            let address = SockAddrIn {
+                family: 2, // AF_INET
+                port: 0,
+                address: u32::from_ne_bytes(v4.octets()),
+                zero: [0; 8],
+            };
+            // SAFETY: `address` and `host` point to owned storage of declared sizes.
+            unsafe {
+                getnameinfo(
+                    (&address as *const SockAddrIn).cast(),
+                    std::mem::size_of::<SockAddrIn>() as std::ffi::c_int,
+                    host.as_mut_ptr().cast(),
+                    host.len() as u32,
+                    ptr::null_mut(),
+                    0,
+                    NI_NAMEREQD,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let address = SockAddrIn6 {
+                family: 23, // AF_INET6 on Windows
+                port: 0,
+                flowinfo: 0,
+                address: v6.octets(),
+                scope_id: 0,
+            };
+            // SAFETY: `address` and `host` point to owned storage of declared sizes.
+            unsafe {
+                getnameinfo(
+                    (&address as *const SockAddrIn6).cast(),
+                    std::mem::size_of::<SockAddrIn6>() as std::ffi::c_int,
+                    host.as_mut_ptr().cast(),
+                    host.len() as u32,
+                    ptr::null_mut(),
+                    0,
+                    NI_NAMEREQD,
+                )
+            }
+        }
     };
     if result != 0 {
         return None;
@@ -747,7 +806,7 @@ fn lookup_ptr(ip: Ipv4Addr) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn lookup_ptr(_ip: Ipv4Addr) -> Option<String> {
+fn lookup_ptr(_ip: IpAddr) -> Option<String> {
     None
 }
 
@@ -973,8 +1032,14 @@ mod tests {
     fn reverse_dns_results_are_display_safe() {
         // No timing assertion: the lookup deliberately runs in the caller so
         // hostile DNS can only occupy the dedicated PTR worker.
-        let result = reverse_dns(Ipv4Addr::LOCALHOST);
+        let result = reverse_dns(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         if let Some(name) = result {
+            assert!(!name.is_empty());
+            assert!(name.chars().count() <= 255);
+            assert!(!name.chars().any(char::is_control));
+        }
+        let v6_result = reverse_dns(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        if let Some(name) = v6_result {
             assert!(!name.is_empty());
             assert!(name.chars().count() <= 255);
             assert!(!name.chars().any(char::is_control));

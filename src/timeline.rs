@@ -18,8 +18,8 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 
 use crate::config::{MAX_HOPS, RING_BUDGET_BYTES};
-use crate::model::{NO_REPLY, SampleAgg, Tick, ViewData, hop_mask};
-use crate::stats::nice_ceiling_tenths;
+use crate::model::{NO_REPLY, SampleAgg, Tick, ViewData, WindowHopStats, hop_mask};
+use crate::stats::{HopStats, nice_ceiling_tenths};
 use crate::timefmt::MS_PER_HOUR;
 
 /// Largest accepted view width, bounding per-view allocation.
@@ -435,6 +435,56 @@ impl Timeline {
             y_max_ms: nice_ceiling_tenths(max_rtt),
             lanes,
         }
+    }
+
+    /// Compute exact per-hop statistics strictly over ticks in `[t0_ms, t1_ms]`.
+    pub fn window_stats(&self, t0_ms: u64, t1_ms: u64) -> Vec<WindowHopStats> {
+        if t1_ms < t0_ms || self.times.is_empty() {
+            return Vec::new();
+        }
+        let start = self.first_at_or_after(t0_ms);
+        let (front, back) = self.rtts.as_slices();
+        let front_len = front.len();
+        let slot_count = front_len + back.len();
+        let mut base = start.saturating_mul(self.max_hops);
+        let mut accumulators: Vec<HopStats> = Vec::new();
+
+        for (&unix_ms, &active_mask) in self.times.range(start..).zip(self.masks.range(start..)) {
+            if unix_ms > t1_ms {
+                break;
+            }
+            let needed = ((u64::BITS - active_mask.leading_zeros()) as usize).min(self.max_hops);
+            if accumulators.len() < needed {
+                accumulators.resize_with(needed, HopStats::new);
+            }
+            let end = base.saturating_add(needed).min(slot_count);
+            let row_base = base.min(end);
+            let (first, second): (&[u16], &[u16]) = if row_base >= front_len {
+                let s = (row_base - front_len).min(back.len());
+                let e = (end - front_len).min(back.len());
+                (&back[s..e], &[])
+            } else if end <= front_len {
+                (&front[row_base..end], &[])
+            } else {
+                (
+                    &front[row_base..front_len],
+                    &back[..(end - front_len).min(back.len())],
+                )
+            };
+            for (slot, &rtt) in first.iter().chain(second.iter()).enumerate() {
+                if (active_mask & (1_u64 << slot)) != 0 {
+                    let value = (rtt != NO_REPLY).then_some(rtt);
+                    accumulators[slot].record(value);
+                }
+            }
+            base = base.saturating_add(self.max_hops);
+        }
+
+        accumulators
+            .iter()
+            .enumerate()
+            .map(|(idx, acc)| acc.window_snapshot((idx + 1) as u8))
+            .collect()
     }
 
     /// Aggregate a view that moved by whole output columns, reusing `previous`.
@@ -1409,5 +1459,36 @@ mod tests {
         let second = timeline.view_reusing(&first, 0, 60_000, 60);
         assert_eq!(second.lanes[0][20].replies, 1);
         assert_eq!(second.lanes[0][20].max_tenths, 25);
+    }
+
+    #[test]
+    fn window_stats_aggregates_only_ticks_inside_the_focus_range() {
+        let mut timeline = Timeline::new(1, 1000, 4);
+        // Outside left: low latency 1.0 ms (10 tenths)
+        timeline.push(tick(1_000, &[1, 2], &[Some(10), Some(20)]));
+        // Inside focus [2_000, 4_000]: 1 loss + 50.0 ms + 70.0 ms on hop 1; 3 replies on hop 2
+        timeline.push(tick(2_000, &[1, 2], &[None, Some(100)]));
+        timeline.push(tick(3_000, &[1, 2], &[Some(500), Some(120)]));
+        timeline.push(tick(4_000, &[1, 2], &[Some(700), Some(140)]));
+        // Outside right: low latency 2.0 ms
+        timeline.push(tick(5_000, &[1, 2], &[Some(20), Some(30)]));
+
+        let stats = timeline.window_stats(2_000, 4_000);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].ttl, 1);
+        assert_eq!(stats[0].sent, 3);
+        assert_eq!(stats[0].recv, 2);
+        assert!((stats[0].loss_pct - 33.333_33).abs() < 0.1);
+        assert_eq!(stats[0].min_ms, Some(50.0));
+        assert_eq!(stats[0].max_ms, Some(70.0));
+        assert_eq!(stats[0].avg_ms, Some(60.0));
+
+        assert_eq!(stats[1].ttl, 2);
+        assert_eq!(stats[1].sent, 3);
+        assert_eq!(stats[1].recv, 3);
+        assert_eq!(stats[1].loss_pct, 0.0);
+        assert_eq!(stats[1].min_ms, Some(10.0));
+        assert_eq!(stats[1].max_ms, Some(14.0));
+        assert_eq!(stats[1].avg_ms, Some(12.0));
     }
 }

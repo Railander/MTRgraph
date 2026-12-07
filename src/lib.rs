@@ -34,3 +34,4 @@ pub mod timefmt;
 pub mod timeline;
 pub mod ui;
 pub mod util;
+pub mod whois;

@@ -9,18 +9,19 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write as _};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    HISTORY_QUEUE_CAPACITY, MAX_HOPS, MAX_INTERVAL_MS, MAX_TARGET_LEN, MAX_TIMEOUT_MS,
-    MIN_INTERVAL_MS, MIN_TIMEOUT_MS, MonitorConfig, ROUTE_EXPAND_EXTRA, ROUTE_EXPAND_TICKS,
+    DEFAULT_DSCP, DEFAULT_PACKET_SIZE, HISTORY_QUEUE_CAPACITY, IpVersion, MAX_DSCP, MAX_HOPS,
+    MAX_INTERVAL_MS, MAX_PACKET_SIZE, MAX_TARGET_LEN, MAX_TIMEOUT_MS, MIN_INTERVAL_MS,
+    MIN_PACKET_SIZE, MIN_TIMEOUT_MS, MonitorConfig, ROUTE_EXPAND_EXTRA, ROUTE_EXPAND_TICKS,
     ROUTE_REACQUIRE_TICKS, clamp_retain_hours, effective_timeout_ms,
 };
 use crate::history::{
@@ -29,11 +30,12 @@ use crate::history::{
 };
 use crate::model::{
     HopSnapshot, MonitorSource, NO_REPLY, Route, RouteEvent, RunState, Snapshot, Tick, ViewData,
-    hop_mask,
+    WindowHopStats, hop_mask,
 };
-use crate::probe::{self, Probe, ProbeOutcome, ProbeStatus};
+use crate::probe::{self, Probe, ProbeOutcome, ProbeRequest, ProbeStatus};
 use crate::resolve::{
-    AsnResolver, PtrResolver, ResolverStop, TargetResolution, start_target_resolver,
+    AsnResolver, PtrResolver, ResolverStop, TargetResolution, decode_ip_version, encode_ip_version,
+    start_target_resolver,
 };
 use crate::stats::HopStats;
 use crate::timeline::Timeline;
@@ -55,7 +57,7 @@ const DEMO_PREFILL_MS: u64 = 10 * 60 * 1000;
 const DEMO_HOPS: u8 = 12;
 
 /// Documentation-range address used as the demo target.
-const DEMO_TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 12);
+const DEMO_TARGET: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12));
 
 /// Extra slack past the probe timeout before the collector declares missing
 /// results to be timeouts.
@@ -116,7 +118,7 @@ const ROUTE_ALTERNATE_FRESH_MS: u64 = 60_000;
 /// One challenger address for a hop whose responder changed or alternated.
 #[derive(Clone, Copy, Debug)]
 struct RouteCandidate {
-    addr: Ipv4Addr,
+    addr: IpAddr,
     last_seen_ms: u64,
 }
 
@@ -131,7 +133,7 @@ struct RouteCandidate {
 #[derive(Clone, Copy, Debug, Default)]
 struct HopPathState {
     /// The challenger being timed, and when its unbroken run began.
-    challenger: Option<(Ipv4Addr, u64)>,
+    challenger: Option<(IpAddr, u64)>,
     candidates: [Option<RouteCandidate>; ROUTE_ALTERNATE_CAPACITY],
 }
 
@@ -139,12 +141,7 @@ impl HopPathState {
     /// Fold one active probe (`responder`, or `None` on timeout).
     ///
     /// Returns `true` when `current` should be replaced as the primary.
-    fn observe(
-        &mut self,
-        current: Option<Ipv4Addr>,
-        responder: Option<Ipv4Addr>,
-        now_ms: u64,
-    ) -> bool {
+    fn observe(&mut self, current: Option<IpAddr>, responder: Option<IpAddr>, now_ms: u64) -> bool {
         let Some(addr) = responder else {
             // A timeout does not break a genuine path change; the hold is
             // measured in wall time, so an intermittently replying new path
@@ -189,7 +186,7 @@ impl HopPathState {
     }
 
     /// Record one sighting of an alternate address.
-    fn note_candidate(&mut self, addr: Ipv4Addr, now_ms: u64) {
+    fn note_candidate(&mut self, addr: IpAddr, now_ms: u64) {
         if let Some(candidate) = self
             .candidates
             .iter_mut()
@@ -221,8 +218,8 @@ impl HopPathState {
     }
 
     /// Fresh alternates other than `primary`, sorted for deterministic output.
-    fn alternates(&self, primary: Option<Ipv4Addr>, now_ms: u64) -> Vec<Ipv4Addr> {
-        let mut alternates: Vec<Ipv4Addr> = self
+    fn alternates(&self, primary: Option<IpAddr>, now_ms: u64) -> Vec<IpAddr> {
+        let mut alternates: Vec<IpAddr> = self
             .candidates
             .iter()
             .flatten()
@@ -232,7 +229,7 @@ impl HopPathState {
             })
             .map(|candidate| candidate.addr)
             .collect();
-        alternates.sort_unstable_by_key(|address| address.octets());
+        alternates.sort_unstable();
         alternates
     }
 }
@@ -272,6 +269,18 @@ fn validate_config(config: &MonitorConfig) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "max_hops must be within 1..=64",
+        ));
+    }
+    if !(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&config.packet_size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "packet_size must be within 16..=1472 bytes",
+        ));
+    }
+    if config.dscp > MAX_DSCP {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dscp must be within 0..=63",
         ));
     }
     Ok(())
@@ -339,10 +348,12 @@ struct TickPlan {
     tick_id: u64,
     unix_ms: u64,
     active_mask: u64,
-    target: Ipv4Addr,
+    target: IpAddr,
     target_changed: bool,
     timeout: Duration,
     interval_ms: u64,
+    payload_len: u16,
+    dscp: u8,
     /// When the plan became visible to workers and the collector.
     ///
     /// Stamped by [`Inner::publish_plan`] after any queue-capacity wait, never
@@ -431,7 +442,7 @@ impl ResultBoard {
 
 #[derive(Debug)]
 struct EngineState {
-    resolved: Option<Ipv4Addr>,
+    resolved: Option<IpAddr>,
     interval_ms: u64,
     route: Route,
     route_len: u8,
@@ -525,7 +536,7 @@ struct SnapshotLanes {
 
 fn snapshot_lanes(
     mode: Mode,
-    resolved: Option<Ipv4Addr>,
+    resolved: Option<IpAddr>,
     active_hops: u8,
     route_len: u8,
 ) -> SnapshotLanes {
@@ -550,7 +561,7 @@ fn snapshot_lanes(
 fn snapshot_hop_rows(
     state: &EngineState,
     mode: Mode,
-    resolved: Option<Ipv4Addr>,
+    resolved: Option<IpAddr>,
     max_hops: u8,
 ) -> (u8, u8, Vec<HopSnapshot>) {
     let lanes = snapshot_lanes(
@@ -583,8 +594,8 @@ fn snapshot_hop_rows(
 /// pre-split behaviour of `HopStats::snapshot`.
 fn fill_hop_metadata(
     hops: &mut [HopSnapshot],
-    mut name_for: impl FnMut(Ipv4Addr) -> Option<String>,
-    mut asn_for: impl FnMut(Ipv4Addr) -> Option<u32>,
+    mut name_for: impl FnMut(IpAddr) -> Option<String>,
+    mut asn_for: impl FnMut(IpAddr) -> Option<u32>,
 ) {
     for hop in hops {
         let Some(address) = hop.addr else {
@@ -683,6 +694,9 @@ struct Inner {
     paused: AtomicBool,
     interval_ms: AtomicU64,
     pending_interval_ms: AtomicU64,
+    packet_size: AtomicU16,
+    dscp: AtomicU8,
+    ip_version: Arc<AtomicU8>,
     plan: Mutex<VecDeque<TickPlan>>,
     plan_condvar: Condvar,
     latest_plan: Mutex<Option<TickPlan>>,
@@ -1140,13 +1154,31 @@ impl Monitor {
 
         let target = Arc::new(Mutex::new(TargetResolution::default()));
         let generation = Arc::new(AtomicU64::new(0));
+        let ip_version = Arc::new(AtomicU8::new(encode_ip_version(config.ip_version)));
         let mut resolver_stop = None;
-        if let Ok(address) = config.target.parse::<Ipv4Addr>() {
-            lock_recover(&target).address = Some(address);
+        if let Ok(address) = config.target.parse::<IpAddr>() {
+            match (config.ip_version, address) {
+                (IpVersion::V4, IpAddr::V6(_)) => {
+                    lock_recover(&target).error = Some(format!(
+                        "cannot resolve {}: IPv6 address rejected in IPv4-only mode",
+                        config.target
+                    ));
+                }
+                (IpVersion::V6, IpAddr::V4(_)) => {
+                    lock_recover(&target).error = Some(format!(
+                        "cannot resolve {}: IPv4 address rejected in IPv6-only mode",
+                        config.target
+                    ));
+                }
+                _ => {
+                    lock_recover(&target).address = Some(address);
+                }
+            }
         } else {
             let stop = Arc::new(ResolverStop::new());
             start_target_resolver(
                 config.target.clone(),
+                Arc::clone(&ip_version),
                 Arc::clone(&target),
                 Arc::clone(&generation),
                 Arc::clone(&stop),
@@ -1192,6 +1224,9 @@ impl Monitor {
             paused: AtomicBool::new(false),
             interval_ms: AtomicU64::new(config.interval_ms),
             pending_interval_ms: AtomicU64::new(0),
+            packet_size: AtomicU16::new(config.packet_size),
+            dscp: AtomicU8::new(config.dscp),
+            ip_version,
             plan: Mutex::new(VecDeque::new()),
             plan_condvar: Condvar::new(),
             latest_plan: Mutex::new(None),
@@ -1303,7 +1338,7 @@ impl Monitor {
         // recover the correct lane by finding that address in the final route.
         // Hostname targets cannot be recovered without a format change; newer
         // files record the target route length directly.
-        if let Ok(target) = meta.target.parse::<Ipv4Addr>() {
+        if let Ok(target) = meta.target.parse::<IpAddr>() {
             if let Some(ttl) = (1..=meta.max_hops).find(|ttl| state.route.get(*ttl) == Some(target))
             {
                 state.route_len = ttl;
@@ -1313,7 +1348,7 @@ impl Monitor {
         let highest = (u64::BITS - last_mask.leading_zeros()) as u8;
         let resolved = meta
             .target
-            .parse::<Ipv4Addr>()
+            .parse::<IpAddr>()
             .ok()
             .or_else(|| state.route.get(state.route_len));
         let target_ttl = (state.route_len > 0).then(|| state.route_len.min(meta.max_hops));
@@ -1365,6 +1400,9 @@ impl Monitor {
             paused: AtomicBool::new(false),
             interval_ms: AtomicU64::new(interval_ms),
             pending_interval_ms: AtomicU64::new(0),
+            packet_size: AtomicU16::new(DEFAULT_PACKET_SIZE),
+            dscp: AtomicU8::new(DEFAULT_DSCP),
+            ip_version: Arc::new(AtomicU8::new(encode_ip_version(IpVersion::Auto))),
             plan: Mutex::new(VecDeque::new()),
             plan_condvar: Condvar::new(),
             latest_plan: Mutex::new(None),
@@ -1428,6 +1466,9 @@ impl Monitor {
             paused: AtomicBool::new(false),
             interval_ms: AtomicU64::new(interval_ms),
             pending_interval_ms: AtomicU64::new(0),
+            packet_size: AtomicU16::new(DEFAULT_PACKET_SIZE),
+            dscp: AtomicU8::new(DEFAULT_DSCP),
+            ip_version: Arc::new(AtomicU8::new(encode_ip_version(IpVersion::Auto))),
             plan: Mutex::new(VecDeque::new()),
             plan_condvar: Condvar::new(),
             latest_plan: Mutex::new(None),
@@ -1716,6 +1757,8 @@ fn scheduler_loop(inner: Arc<Inner>, config_timeout_ms: u64) {
             target_changed,
             timeout: Duration::from_millis(timeout),
             interval_ms: interval,
+            payload_len: inner.packet_size.load(Ordering::Relaxed),
+            dscp: inner.dscp.load(Ordering::Relaxed),
             // Re-stamped by `publish_plan` after any queue-capacity wait.
             published_at: Instant::now(),
         };
@@ -1748,7 +1791,13 @@ fn worker_loop(inner: Arc<Inner>, mut endpoint: Box<dyn Probe>, slot: usize) {
         }
         let ttl = (slot + 1) as u8;
         let outcome = match catch_unwind(AssertUnwindSafe(|| {
-            endpoint.probe(plan.target, ttl, plan.timeout)
+            endpoint.probe(ProbeRequest {
+                target: plan.target,
+                ttl,
+                timeout: plan.timeout,
+                payload_len: plan.payload_len,
+                dscp: plan.dscp,
+            })
         })) {
             Ok(outcome) => outcome,
             Err(_) => {
@@ -1939,11 +1988,11 @@ fn splitmix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-fn demo_address(ttl: u8, index: u64, hops: u8) -> Ipv4Addr {
+fn demo_address(ttl: u8, index: u64, hops: u8) -> IpAddr {
     if ttl == hops {
         return DEMO_TARGET;
     }
-    match ttl {
+    let v4 = match ttl {
         1 => Ipv4Addr::new(192, 168, 1, 1),
         2 => Ipv4Addr::new(10, 0, 0, 1),
         7 => {
@@ -1954,7 +2003,8 @@ fn demo_address(ttl: u8, index: u64, hops: u8) -> Ipv4Addr {
             }
         }
         _ => Ipv4Addr::new(10, 0, 0, ttl),
-    }
+    };
+    IpAddr::V4(v4)
 }
 
 fn demo_loss(index: u64, ttl: u8, hops: u8) -> bool {
@@ -2122,6 +2172,9 @@ impl MonitorSource for Monitor {
             transport: inner.transport.clone(),
             state,
             interval_ms,
+            packet_size: inner.packet_size.load(Ordering::Relaxed),
+            dscp: inner.dscp.load(Ordering::Relaxed),
+            ip_version: decode_ip_version(inner.ip_version.load(Ordering::Relaxed)),
             max_hops: inner.max_hops,
             started_unix_ms: inner.started_unix_ms,
             now_unix_ms: last_tick_ms.unwrap_or(inner.started_unix_ms),
@@ -2187,6 +2240,58 @@ impl MonitorSource for Monitor {
         Ok(())
     }
 
+    fn window_stats(&self, t0_ms: u64, t1_ms: u64) -> Option<Vec<WindowHopStats>> {
+        Some(read_recover(&self.inner.timeline).window_stats(t0_ms, t1_ms))
+    }
+
+    fn set_packet_size(&self, packet_size: u16) -> Result<(), String> {
+        if !(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&packet_size) {
+            return Err(format!(
+                "packet size must be within {MIN_PACKET_SIZE}..={MAX_PACKET_SIZE} B"
+            ));
+        }
+        if self.inner.mode == Mode::Replay {
+            return Err("cannot change packet size while replaying".to_string());
+        }
+        if self.inner.stop.load(Ordering::SeqCst) {
+            return Err("monitor is stopped".to_string());
+        }
+        if self.inner.packet_size.swap(packet_size, Ordering::SeqCst) != packet_size {
+            self.inner.bump();
+        }
+        Ok(())
+    }
+
+    fn set_dscp(&self, dscp: u8) -> Result<(), String> {
+        if dscp > MAX_DSCP {
+            return Err(format!("DSCP must be within 0..={MAX_DSCP}"));
+        }
+        if self.inner.mode == Mode::Replay {
+            return Err("cannot change DSCP while replaying".to_string());
+        }
+        if self.inner.stop.load(Ordering::SeqCst) {
+            return Err("monitor is stopped".to_string());
+        }
+        if self.inner.dscp.swap(dscp, Ordering::SeqCst) != dscp {
+            self.inner.bump();
+        }
+        Ok(())
+    }
+
+    fn set_ip_version(&self, ip_version: IpVersion) {
+        if self.inner.mode != Mode::Live || self.inner.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let encoded = encode_ip_version(ip_version);
+        if self.inner.ip_version.swap(encoded, Ordering::SeqCst) == encoded {
+            return;
+        }
+        if let Some(stop) = &self.inner.resolver_stop {
+            stop.wake();
+        }
+        self.inner.bump();
+    }
+
     fn history_path(&self) -> Option<PathBuf> {
         lock_recover(&self.inner.history_path).clone()
     }
@@ -2236,7 +2341,7 @@ mod tests {
 
     #[test]
     fn resolving_state_does_not_fabricate_lanes() {
-        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
         let mut state = EngineState::new(30, 1000);
         state.active_hops = 30;
 
@@ -2266,9 +2371,9 @@ mod tests {
 
     #[test]
     fn state_copy_keeps_hop_stats_and_alternates_without_resolver_data() {
-        let first = Ipv4Addr::new(10, 0, 0, 1);
-        let alternate = Ipv4Addr::new(10, 0, 0, 2);
-        let target = Ipv4Addr::new(192, 0, 2, 9);
+        let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let alternate = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let target = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
         let mut state = EngineState::new(3, 1000);
         state.active_hops = 2;
         state.route.set(1, Some(first));
@@ -2297,8 +2402,8 @@ mod tests {
 
     #[test]
     fn resolver_metadata_is_filled_from_the_hop_address() {
-        let first = Ipv4Addr::new(10, 0, 0, 1);
-        let second = Ipv4Addr::new(10, 0, 0, 2);
+        let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let mut hops = vec![
             HopStats::new().snapshot(1, Some(first), None, None),
             HopStats::new().snapshot(2, Some(second), None, None),
@@ -2324,6 +2429,9 @@ mod tests {
             interval_ms: 1000,
             timeout_ms: 1000,
             max_hops: 30,
+            packet_size: crate::config::DEFAULT_PACKET_SIZE,
+            dscp: crate::config::DEFAULT_DSCP,
+            ip_version: crate::config::IpVersion::Auto,
             retain_hours: u32::MAX,
             history_path: None,
             no_save: true,
@@ -2360,6 +2468,9 @@ mod tests {
                 interval_ms: 1000,
                 timeout_ms: 1000,
                 max_hops: 30,
+                packet_size: crate::config::DEFAULT_PACKET_SIZE,
+                dscp: crate::config::DEFAULT_DSCP,
+                ip_version: crate::config::IpVersion::Auto,
                 retain_hours: 1,
                 history_path: None,
                 no_save: true,
@@ -2378,6 +2489,9 @@ mod tests {
             interval_ms: 1000,
             timeout_ms: 1000,
             max_hops: 30,
+            packet_size: crate::config::DEFAULT_PACKET_SIZE,
+            dscp: crate::config::DEFAULT_DSCP,
+            ip_version: crate::config::IpVersion::Auto,
             retain_hours: 1,
             history_path: None,
             no_save: true,
@@ -2417,10 +2531,12 @@ mod tests {
                 tick_id: 7,
                 unix_ms: 1_000,
                 active_mask: 1,
-                target: Ipv4Addr::LOCALHOST,
+                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 target_changed: false,
                 timeout: Duration::from_millis(1),
                 interval_ms: 1_000,
+                payload_len: DEFAULT_PACKET_SIZE,
+                dscp: DEFAULT_DSCP,
                 published_at: Instant::now(),
             };
             let began = Instant::now();
@@ -2505,7 +2621,7 @@ mod tests {
         let board = ResultBoard::new();
         let outcome = ProbeOutcome {
             status: ProbeStatus::Reply,
-            responder: Some(Ipv4Addr::LOCALHOST),
+            responder: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             rtt_tenths: Some(74),
         };
         board.store(
@@ -2571,8 +2687,8 @@ mod tests {
 
     #[test]
     fn ecmp_alternation_keeps_a_stable_primary_and_lists_alternates() {
-        let a = Ipv4Addr::new(198, 51, 100, 10);
-        let b = Ipv4Addr::new(198, 51, 100, 11);
+        let a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
         let mut path = HopPathState::default();
         assert!(path.observe(None, Some(a), 1_000), "first address wins");
         for tick in 0..20_u64 {
@@ -2592,8 +2708,8 @@ mod tests {
 
     #[test]
     fn sustained_new_path_promotes_once() {
-        let a = Ipv4Addr::new(198, 51, 100, 10);
-        let b = Ipv4Addr::new(198, 51, 100, 11);
+        let a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
         let mut path = HopPathState::default();
         assert!(path.observe(None, Some(a), 1_000));
         assert!(!path.observe(Some(a), Some(b), 1_100));
@@ -2612,8 +2728,8 @@ mod tests {
 
     #[test]
     fn timeouts_do_not_promote_a_single_stale_candidate() {
-        let a = Ipv4Addr::new(198, 51, 100, 10);
-        let b = Ipv4Addr::new(198, 51, 100, 11);
+        let a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
         let mut path = HopPathState::default();
         assert!(path.observe(None, Some(a), 1_000));
         // B appears once, then the path is silent: a lone sighting must not be
@@ -2631,9 +2747,9 @@ mod tests {
 
     #[test]
     fn changing_challengers_do_not_promote() {
-        let a = Ipv4Addr::new(198, 51, 100, 10);
-        let b = Ipv4Addr::new(198, 51, 100, 11);
-        let c = Ipv4Addr::new(198, 51, 100, 12);
+        let a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
+        let c = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12));
         let mut path = HopPathState::default();
         assert!(path.observe(None, Some(a), 1_000));
         for (tick, address) in [(1_100, b), (2_100, c), (3_100, b), (4_100, c), (5_100, b)] {

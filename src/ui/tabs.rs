@@ -11,6 +11,7 @@
 //! text input are intentionally out of scope for v1; the field filters the
 //! input alphabet before `cli::validate_target` sees it.
 
+use crate::config::IpVersion;
 use crate::i18n::{self, Lang};
 use crate::ui::MAX_TABS;
 use crate::ui::canvas::{Canvas, Rect};
@@ -19,6 +20,10 @@ use crate::ui::theme::{Metrics, Theme, blend};
 
 /// Supported zoom percentage presets in the settings popover.
 pub(crate) const ZOOM_PRESETS: [u32; 5] = [75, 100, 125, 150, 200];
+
+/// IP protocol choices offered by the settings dropdown, in display order.
+pub(crate) const IP_VERSION_OPTIONS: [IpVersion; 3] =
+    [IpVersion::Auto, IpVersion::V4, IpVersion::V6];
 
 /// Languages offered by the settings dropdown, in display order.
 pub(crate) const LANGUAGE_OPTIONS: [Lang; 2] = [Lang::En, Lang::PtBr];
@@ -210,6 +215,8 @@ pub(crate) enum SettingsHit {
     ZoomPct(u32),
     /// Toggle between light and dark themes.
     ThemeToggle,
+    /// Open or close the IP protocol dropdown.
+    IpVersionToggle,
     /// Open or close the language dropdown.
     LanguageToggle,
     /// Restore every UI setting to its compiled default.
@@ -231,12 +238,16 @@ pub(crate) struct SettingsPopoverLayout {
     pub(crate) zoom_buttons: [Rect; 5],
     /// Sun/moon theme toggle hit rectangle.
     pub(crate) theme_toggle: Rect,
+    /// IP protocol dropdown field (above Language).
+    pub(crate) ip_version_button: Rect,
     /// Current-language dropdown field.
     pub(crate) language_button: Rect,
     /// Restore-defaults action button.
     pub(crate) restore_defaults: Rect,
     /// Top-right `×` close button.
     pub(crate) close: Rect,
+    /// The three IP protocol dropdown options, shown only while open.
+    pub(crate) ip_version_options: [Rect; 3],
     /// The two dropdown options, shown only while the menu is open.
     pub(crate) language_options: [Rect; 2],
 }
@@ -295,8 +306,8 @@ impl SettingsPopoverLayout {
             + section_gap
             + theme_row_h
             + section_gap
-            + line_h
-            + 6 * s
+            + btn_h
+            + section_gap
             + btn_h
             + pad)
             .min((canvas_h - bar.bottom() - 8 * s).max(1));
@@ -329,8 +340,15 @@ impl SettingsPopoverLayout {
         let toggle_w = (96 * s).min(inner_w);
         let theme_toggle = Rect::new(inner_x + inner_w - toggle_w, theme_y, toggle_w, theme_row_h);
 
-        let language_y = theme_y + theme_row_h + section_gap + line_h + 6 * s;
         let dropdown_w = (170 * s).min(inner_w);
+        let ip_version_y = theme_y + theme_row_h + section_gap;
+        let ip_version_button = Rect::new(
+            inner_x + inner_w - dropdown_w,
+            ip_version_y,
+            dropdown_w,
+            btn_h,
+        );
+        let language_y = ip_version_y + btn_h + section_gap;
         let language_button = Rect::new(
             inner_x + inner_w - dropdown_w,
             language_y,
@@ -352,6 +370,24 @@ impl SettingsPopoverLayout {
         let option_h = btn_h;
         let menu_pad = 3 * s;
         let menu_w = dropdown_w;
+
+        let ip_menu_h = 3 * option_h + 2 * menu_pad;
+        let ip_below = ip_version_button.bottom() + 3 * s;
+        let ip_menu_y = if ip_below + ip_menu_h <= canvas_h - 8 * s {
+            ip_below
+        } else {
+            (ip_version_button.y - ip_menu_h - 3 * s).max(8 * s)
+        };
+        let mut ip_version_options = [Rect::EMPTY; 3];
+        for (index, rect) in ip_version_options.iter_mut().enumerate() {
+            *rect = Rect::new(
+                ip_version_button.x + menu_pad,
+                ip_menu_y + menu_pad + index as i32 * option_h,
+                (menu_w - 2 * menu_pad).max(1),
+                option_h,
+            );
+        }
+
         let menu_h = 2 * option_h + 2 * menu_pad;
         let below = (language_button.bottom() + 3 * s).max(panel.bottom() + 4 * s);
         let menu_y = if below + menu_h <= canvas_h - 8 * s {
@@ -374,9 +410,11 @@ impl SettingsPopoverLayout {
             font_input,
             zoom_buttons,
             theme_toggle,
+            ip_version_button,
             language_button,
             restore_defaults,
             close,
+            ip_version_options,
             language_options,
         }
     }
@@ -394,6 +432,9 @@ impl SettingsPopoverLayout {
         if self.theme_toggle.contains(x, y) {
             return Some(SettingsHit::ThemeToggle);
         }
+        if self.ip_version_button.contains(x, y) {
+            return Some(SettingsHit::IpVersionToggle);
+        }
         if self.language_button.contains(x, y) {
             return Some(SettingsHit::LanguageToggle);
         }
@@ -404,6 +445,26 @@ impl SettingsPopoverLayout {
             return Some(SettingsHit::Close);
         }
         self.panel.contains(x, y).then_some(SettingsHit::Inside)
+    }
+
+    /// Which open IP protocol dropdown row is under the pointer, if any.
+    pub(crate) fn ip_version_option_at(&self, x: i32, y: i32) -> Option<IpVersion> {
+        self.ip_version_options
+            .iter()
+            .position(|rect| rect.contains(x, y))
+            .and_then(|index| IP_VERSION_OPTIONS.get(index).copied())
+    }
+
+    /// Bounding rectangle of the open IP protocol dropdown rows.
+    pub(crate) fn ip_version_menu_rect(&self) -> Rect {
+        let first = self.ip_version_options[0];
+        let last = self.ip_version_options[2];
+        Rect::new(
+            first.x,
+            first.y,
+            first.width,
+            last.bottom().saturating_sub(first.y),
+        )
     }
 
     /// Which open dropdown row is under the pointer, if any.
@@ -690,6 +751,9 @@ pub(crate) fn draw_settings_popover(
     zoom_pct: u32,
     dark_theme: bool,
     hover: Option<(i32, i32)>,
+    ip_version: IpVersion,
+    ip_menu_open: bool,
+    ip_highlight: usize,
     lang: Lang,
     language_menu_open: bool,
     language_highlight: usize,
@@ -885,8 +949,31 @@ pub(crate) fn draw_settings_popover(
         draw_moon_icon(canvas, moon_cx, cy_f, s as f32, moon_color);
     }
 
-    // Section 4: Language dropdown. The menu is drawn last so it can overlap
-    // the lower part of the card and the graph without being clipped.
+    // Section 4: IP protocol dropdown (above Language).
+    let ip_btn = popover.ip_version_button;
+    if !ip_btn.is_empty() {
+        let label_y = ip_btn.y + (ip_btn.height - line_h) / 2;
+        canvas.text_fit(
+            inner_x,
+            label_y,
+            i18n::IP_PROTOCOL.get(lang),
+            theme.muted,
+            scale,
+            (ip_btn.x - inner_x).max(0) as u32,
+        );
+        let ip_hovered = ip_menu_open || hover.is_some_and(|(x, y)| ip_btn.contains(x, y));
+        draw_dropdown(
+            canvas,
+            theme,
+            scale,
+            ip_btn,
+            i18n::ip_version_label(ip_version, lang),
+            ip_hovered,
+            ip_menu_open,
+        );
+    }
+
+    // Section 5: Language dropdown.
     let lbutton = popover.language_button;
     if !lbutton.is_empty() {
         let label_y = lbutton.y + (lbutton.height - line_h) / 2;
@@ -908,16 +995,93 @@ pub(crate) fn draw_settings_popover(
             lhovered,
             language_menu_open,
         );
-        if language_menu_open {
-            draw_language_menu(
-                canvas,
-                theme,
-                scale,
-                popover,
-                lang,
-                hover,
-                language_highlight,
-            );
+    }
+
+    // Draw open dropdown menus last so they float cleanly above lower rows.
+    if ip_menu_open {
+        draw_ip_version_menu(
+            canvas,
+            theme,
+            scale,
+            popover,
+            ip_version,
+            lang,
+            hover,
+            ip_highlight,
+        );
+    } else if language_menu_open {
+        draw_language_menu(
+            canvas,
+            theme,
+            scale,
+            popover,
+            lang,
+            hover,
+            language_highlight,
+        );
+    }
+}
+
+/// Draw the open IP protocol menu below (or above) its dropdown field.
+#[allow(clippy::too_many_arguments)]
+fn draw_ip_version_menu(
+    canvas: &mut Canvas,
+    theme: &Theme,
+    scale: u32,
+    popover: SettingsPopoverLayout,
+    current: IpVersion,
+    lang: Lang,
+    hover: Option<(i32, i32)>,
+    highlight: usize,
+) {
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let menu = popover.ip_version_menu_rect();
+    if menu.is_empty() {
+        return;
+    }
+    let radius = 4 * s;
+    canvas.fill_rounded_rect_alpha(
+        Rect::new(menu.x + 2 * s, menu.y + 3 * s, menu.width, menu.height),
+        radius,
+        0x0000_0000,
+        72,
+    );
+    canvas.fill_rounded_rect(menu, radius, theme.panel);
+    canvas.outline_rounded_rect(menu, radius, theme.grid);
+
+    for (index, rect) in popover.ip_version_options.iter().enumerate() {
+        let Some(version) = IP_VERSION_OPTIONS.get(index).copied() else {
+            break;
+        };
+        let hovered = hover.is_some_and(|(x, y)| rect.contains(x, y));
+        let active = version == current;
+        if hovered {
+            canvas.fill_rounded_rect(*rect, 3 * s, theme.row_hover);
+        } else if index == highlight {
+            canvas.outline_rounded_rect(*rect, 3 * s, blend(theme.accent, theme.grid, 4));
+        }
+        let text_color = if active {
+            theme.accent
+        } else if hovered {
+            theme.text
+        } else {
+            theme.muted
+        };
+        let pad = 8 * s;
+        canvas.text_fit(
+            rect.x + pad,
+            rect.y + (rect.height - line_h) / 2,
+            i18n::ip_version_label(version, lang),
+            text_color,
+            scale,
+            (rect.width - 2 * pad - 8 * s).max(0) as u32,
+        );
+        if active {
+            let cx = rect.right() - 12 * s;
+            let cy = rect.y + rect.height / 2;
+            canvas.aa_line(cx - 3 * s, cy, cx, cy + 3 * s, theme.accent);
+            canvas.aa_line(cx, cy + 3 * s, cx + 4 * s, cy - 3 * s, theme.accent);
         }
     }
 }
@@ -1226,6 +1390,67 @@ pub(crate) fn draw_mtr_toggle(
         color,
         scale,
     );
+}
+
+/// Draw an inline editable header pill for packet size or DSCP.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_probe_param_box(
+    canvas: &mut Canvas,
+    theme: &Theme,
+    rect: Rect,
+    scale: u32,
+    display_label: &str,
+    edit_text: &str,
+    active: bool,
+    non_default: bool,
+    hovered: bool,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let s = font::ui_scale(scale);
+    let radius = 3 * s;
+    let line_h = font::line_height(scale) as i32;
+    let fill = if active {
+        theme.panel_alt
+    } else if non_default {
+        theme.button_active
+    } else if hovered {
+        theme.row_hover
+    } else {
+        theme.panel_alt
+    };
+    let outline = if active || hovered {
+        theme.accent
+    } else if non_default {
+        blend(theme.accent, theme.grid, 4)
+    } else {
+        theme.grid
+    };
+    canvas.fill_rounded_rect(rect, radius, fill);
+    canvas.outline_rounded_rect(rect, radius, outline);
+
+    let pad = 6 * s;
+    let room = (rect.width - 2 * pad).max(1);
+    let ty = rect.y + (rect.height - line_h) / 2;
+    if active {
+        let drawn = if edit_text.is_empty() {
+            0
+        } else {
+            canvas.text_fit(rect.x + pad, ty, edit_text, theme.text, scale, room as u32) as i32
+        };
+        let caret_x = (rect.x + pad + drawn + s).min(rect.right() - pad);
+        canvas.fill_rect(caret_x, ty, 2 * s, line_h, theme.accent);
+    } else {
+        let text_w = font::text_width(display_label, scale) as i32;
+        let tx = centered_x(rect.x + pad, room, text_w);
+        let color = if non_default || hovered {
+            theme.text
+        } else {
+            theme.muted
+        };
+        canvas.text_fit(tx, ty, display_label, color, scale, room as u32);
+    }
 }
 
 /// Draw the sampling-interval readout and its stacked step buttons.

@@ -5,7 +5,7 @@
 //! reusable software canvas and inspected pixel by pixel.
 
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,8 +25,8 @@ use mtrg::ui::{HostFactory, Key, MouseButton, UiApp, UiEvent, UiOptions};
 const BASE_MS: u64 = 1_796_040_000_000;
 const SPAN_MS: u64 = 600_000;
 
-fn addr(value: &str) -> Ipv4Addr {
-    value.parse().expect("test IPv4 literal")
+fn addr(value: &str) -> IpAddr {
+    value.parse().expect("test IP literal")
 }
 
 struct TempDir(PathBuf);
@@ -170,6 +170,9 @@ fn fixture_snapshot(history: Option<PathBuf>) -> Snapshot {
         state: RunState::Live,
         interval_ms: 1000,
         max_hops: 30,
+        packet_size: mtrg::config::DEFAULT_PACKET_SIZE,
+        dscp: mtrg::config::DEFAULT_DSCP,
+        ip_version: mtrg::config::IpVersion::Auto,
         started_unix_ms: BASE_MS,
         now_unix_ms: BASE_MS + SPAN_MS,
         ticks: 600,
@@ -480,8 +483,8 @@ fn renders_both_reference_sizes_with_expected_colors() {
         assert!(count_color(&canvas, DARK.hop_color(7)) > 5, "route marker");
         assert_eq!(
             fixture.view_calls(),
-            2,
-            "one main view and one zoomed view aggregation per frame"
+            1,
+            "one main view aggregation per frame while focus panel is collapsed"
         );
         assert!(fixture.last_range().is_some());
         let darker = canvas.pixels().iter().filter(|pixel| **pixel == 0).count();
@@ -518,9 +521,22 @@ fn all_hops_view_labels_every_lane_with_its_responder() {
         );
     }
 
+    // Brush a focus range on the main graph so the zoomed graph appears and labels its lanes.
+    assert!(app.handle(UiEvent::MouseDown {
+        x: 120,
+        y: 140,
+        button: MouseButton::Left,
+    }));
+    assert!(app.handle(UiEvent::MouseMove { x: 260, y: 140 }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: 260,
+        y: 140,
+        button: MouseButton::Left,
+    }));
+    let zoomed = draw(&mut app, 1280, 820);
     // The zoomed graph labels its 26 px bands from y = 476.
     assert_eq!(
-        pixel_at(&canvas, 710, 480),
+        pixel_at(&zoomed, 710, 480),
         mtrg::ui::theme::blend(DARK.hop_color(1), DARK.grid, 4),
         "zoomed lane 0 label border"
     );
@@ -922,16 +938,16 @@ fn view_cache_reuses_aggregation_until_data_changes() {
     });
     app.update();
     app.draw(&mut canvas);
-    assert_eq!(fixture.view_calls(), 2);
+    assert_eq!(fixture.view_calls(), 1);
     app.draw(&mut canvas);
-    assert_eq!(fixture.view_calls(), 2, "cache hit on unchanged frame");
+    assert_eq!(fixture.view_calls(), 1, "cache hit on unchanged frame");
 
     fixture.bump();
     assert!(app.update());
     app.draw(&mut canvas);
-    assert_eq!(fixture.view_calls(), 4, "generation invalidates both views");
+    assert_eq!(fixture.view_calls(), 2, "generation invalidates main view");
     app.draw(&mut canvas);
-    assert_eq!(fixture.view_calls(), 4);
+    assert_eq!(fixture.view_calls(), 2);
 }
 
 #[test]
@@ -1485,7 +1501,10 @@ fn empty_launcher_renders_and_starts_a_host_tab() {
 
     let canvas = draw(&mut app, 900, 600);
     assert!(count_color(&canvas, DARK.button_active) > 20, "active tab");
-    assert!(count_color(&canvas, DARK.accent) > 20, "tab accent");
+    assert!(
+        count_color(&canvas, mtrg::ui::theme::blend(DARK.accent, DARK.grid, 4)) > 20,
+        "tab accent outline"
+    );
 }
 
 #[test]

@@ -17,6 +17,54 @@ pub const MIN_INTERVAL_MS: u64 = 100;
 /// Largest accepted sampling interval.
 pub const MAX_INTERVAL_MS: u64 = 10_000;
 
+/// Default ICMP payload size in bytes (carries the 16-byte probe token).
+pub const DEFAULT_PACKET_SIZE: u16 = 16;
+
+/// Smallest accepted ICMP payload size in bytes (minimum for the 16-byte token).
+pub const MIN_PACKET_SIZE: u16 = 16;
+
+/// Largest accepted ICMP payload size in bytes (1500 MTU minus IPv4 + ICMP headers).
+pub const MAX_PACKET_SIZE: u16 = 1472;
+
+/// Default Differentiated Services Code Point (DSCP, 6-bit value `0..=63`).
+pub const DEFAULT_DSCP: u8 = 0;
+
+/// Largest accepted DSCP value (`0..=63`, shifted left 2 bits into IPv4 ToS / IPv6 TCLASS).
+pub const MAX_DSCP: u8 = 63;
+
+/// Preferred IP protocol family for resolving hostnames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IpVersion {
+    /// Automatic selection (uses the OS order, preferring a routable address).
+    #[default]
+    Auto,
+    /// Force IPv4 (`A` records / IPv4 literals).
+    V4,
+    /// Force IPv6 (`AAAA` records / IPv6 literals).
+    V6,
+}
+
+impl IpVersion {
+    /// Canonical lowercase representation used by CLI and `ui-state.conf`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::V4 => "ipv4",
+            Self::V6 => "ipv6",
+        }
+    }
+
+    /// Parse a CLI or config value (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "ipv4" | "v4" | "4" => Some(Self::V4),
+            "ipv6" | "v6" | "6" => Some(Self::V6),
+            _ => None,
+        }
+    }
+}
+
 /// Default per-probe timeout before the interval-derived cap is applied.
 ///
 /// Keep this above `999.9 ms`: a timeout of exactly 999 ms would make the
@@ -116,7 +164,7 @@ pub const MAX_TARGET_LEN: usize = 253;
 /// still derives the probe timeout defensively.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorConfig {
-    /// User-supplied target hostname or IPv4 literal.
+    /// User-supplied target hostname or IP literal.
     pub target: String,
     /// Sampling period in milliseconds.
     pub interval_ms: u64,
@@ -124,6 +172,12 @@ pub struct MonitorConfig {
     pub timeout_ms: u64,
     /// Number of TTLs to probe at most.
     pub max_hops: u8,
+    /// ICMP echo payload size in bytes (`16..=1472`).
+    pub packet_size: u16,
+    /// 6-bit DSCP code point (`0..=63`, placed in top 6 bits of ToS / Traffic Class).
+    pub dscp: u8,
+    /// Preferred IP protocol family when resolving hostnames.
+    pub ip_version: IpVersion,
     /// In-memory retention in hours.
     pub retain_hours: u32,
     /// Explicit history path; `None` keeps the session memory-only.
@@ -183,6 +237,9 @@ mod tests {
             interval_ms,
             timeout_ms,
             max_hops: DEFAULT_MAX_HOPS,
+            packet_size: DEFAULT_PACKET_SIZE,
+            dscp: DEFAULT_DSCP,
+            ip_version: IpVersion::Auto,
             retain_hours: DEFAULT_RETAIN_HOURS,
             history_path: None,
             no_save: false,

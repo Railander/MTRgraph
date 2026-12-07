@@ -371,13 +371,23 @@ mod imp {
         fn SetCapture(window: Hwnd) -> Hwnd;
         fn ReleaseCapture() -> i32;
         fn SetProcessDPIAware() -> i32;
+        fn OpenClipboard(window: Hwnd) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
     }
 
-    // SAFETY: `GetModuleHandleW` is a documented kernel32 C-ABI entry point; a
-    // null name requests the current process module and the handle is opaque.
+    // SAFETY: `GetModuleHandleW` and the `Global*` allocator functions are
+    // documented kernel32 C-ABI entry points used for `CF_UNICODETEXT` clipboard
+    // transfers; every allocation is unlocked and either handed to
+    // `SetClipboardData` or freed on error.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(handle: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(handle: *mut c_void) -> i32;
+        fn GlobalFree(handle: *mut c_void) -> *mut c_void;
     }
 
     // SAFETY: `StretchDIBits` is a documented gdi32 C-ABI entry point; it
@@ -670,16 +680,60 @@ mod imp {
         }
     }
 
+    fn copy_to_clipboard(hwnd: Hwnd, text: &str) {
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let Some(byte_len) = utf16.len().checked_mul(std::mem::size_of::<u16>()) else {
+            return;
+        };
+        // SAFETY: `hwnd` is the live window handle owned by this thread; if
+        // OpenClipboard succeeds we close it on every exit path, and the
+        // GlobalAlloc buffer is filled within `byte_len` bytes before handing
+        // ownership to SetClipboardData (or freed if SetClipboardData fails).
+        unsafe {
+            if OpenClipboard(hwnd) == 0 {
+                return;
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                CloseClipboard();
+                return;
+            }
+            let ptr = GlobalLock(hmem).cast::<u16>();
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return;
+            }
+            ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+            }
+            CloseClipboard();
+        }
+    }
+
     fn apply_window_command(hwnd: Hwnd, slot: &WindowSlot) {
-        let (cmd, min_size) = {
+        let (cmd, clipboard, min_size) = {
             let Ok(mut state) = slot.state.try_borrow_mut() else {
                 return;
             };
-            let Some(cmd) = state.app.take_window_command() else {
-                return;
-            };
+            let cmd = state.app.take_window_command();
+            let clipboard = state.app.take_clipboard_text();
             let min_size = state.app.minimum_window_size();
-            (cmd, min_size)
+            (cmd, clipboard, min_size)
+        };
+        if let Some(text) = clipboard {
+            copy_to_clipboard(hwnd, &text);
+        }
+        let Some(cmd) = cmd else {
+            return;
         };
         match cmd {
             WindowCommand::Minimize => {

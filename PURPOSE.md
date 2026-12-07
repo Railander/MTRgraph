@@ -18,11 +18,13 @@ requirement here needs an explicit decision recorded here first.
 ## 1. What it does
 
 - A native window opens with an empty host launcher when no target is given.
-  Typing an ASCII hostname or IPv4 address and pressing Enter starts a live
-  tab; up to eight independent host tabs can stay open.
-- Each tab resolves its target to IPv4 and runs a continuous ICMP traceroute:
-  one echo per active hop per interval, with per-hop RTT, loss, responder,
-  timeout, and route-change history.
+  Typing an ASCII hostname, IPv4, or IPv6 address and pressing Enter starts a
+  live tab; up to eight independent host tabs can stay open.
+- Each tab resolves its target (IPv4 or IPv6 according to the IP protocol
+  preference) and runs a continuous ICMP/ICMPv6 traceroute: one echo per active
+  hop per interval, with configurable payload size (`16..=1472 B`), DSCP
+  (`0..=63`), and per-hop RTT, loss, responder, timeout, and route-change
+  history.
 - The window shows a scrolling per-hop latency graph and a live statistics
   table, with scrollback from one minute to seven days. An explicit history
   file can be reopened later without sending a packet.
@@ -76,18 +78,21 @@ enough to hand someone as a single executable.
 
 ### Monitoring
 
-- One IPv4 address or DNS hostname per tab, up to eight independent GUI tabs.
-  Headless and replay run one target or session per invocation. Hostnames
-  resolve to IPv4; IPv6 is out of scope for v1.
-- Continuous ICMP traceroute: one echo per active hop per interval. Hops are
-  independent, so one timeout never delays another. Discover the route length,
-  stop probing well beyond the target, re-expand when the target stops
+- One IPv4/IPv6 address or DNS hostname per tab, up to eight independent GUI
+  tabs. Headless and replay run one target or session per invocation. Preferred
+  IP protocol (`auto`, `ipv4`, `ipv6`) is configurable via `--ip-version` and
+  Settings (default `auto`, with zero-packet local-route probing so IPv4-only
+  hosts never stall on unroutable AAAA records).
+- Continuous ICMP/ICMPv6 traceroute: one echo per active hop per interval. Hops
+  are independent, so one timeout never delays another. Discover the route
+  length, stop probing well beyond the target, re-expand when the target stops
   answering, and never show duplicate bands.
 - Defaults: interval 1000 ms, max hops 30, timeout `min(1000 ms, interval)`,
-  retention 168 h (7 days). Bounds: interval 100..10000 ms, max hops 1..=64,
-  timeout 50..10000 ms, retention 1..=168 h.
-- Record per hop per tick: timestamp, RTT in tenths of a millisecond (0.1 ms), responder IPv4,
-  timeout, unreachable, active state, and route changes.
+  packet size 16 B, DSCP 0, retention 168 h (7 days). Bounds: interval
+  100..10000 ms, max hops 1..=64, timeout 50..10000 ms, packet size 16..=1472 B,
+  DSCP 0..=63, retention 1..=168 h.
+- Record per hop per tick: timestamp, RTT in tenths of a millisecond (0.1 ms),
+  responder IPv4/IPv6, timeout, unreachable, active state, and route changes.
 - Reverse DNS and origin-ASN lookups for public responders are display-only,
   cached, and never block monitoring or the UI; `--no-rdns` disables them. DNS
   failure keeps the last known address, marks it stale, and retries; an address
@@ -107,41 +112,51 @@ enough to hand someone as a single executable.
 - Scrollback with wheel zoom (live stays pinned to the newest data, a panned
   view zooms around the cursor), drag to pan, presets 1 m / 5 m / 1 h / 6 h /
   24 h / 7 d, and Reset to the last integer timeframe at the live edge. The
-  zoomed graph has its own always-visible Reset. Wheel zoom must never freeze a
-  live view; panning back stops auto-follow and returning to the right edge
-  resumes it.
+  focus/zoom pane is collapsed by default so the mini-MTR table takes full
+  height; left-dragging on the main graph opens the zoom pane and recalculates
+  the table strictly over the brushed range (`FOCUS`). Clicking the zoom pane's
+  Reset button, plain-clicking the main graph, or pressing `R` clears focus and
+  collapses the zoom pane back out. Wheel zoom must never freeze a live view;
+  panning back stops auto-follow and returning to the right edge resumes it.
 - Hover shows a crosshair and a tooltip with timestamp, RTT, and loss per visible
   hop. If the exact column has no sample, use the nearest sampled column within
   a small bounded scan and mark the timestamp approximate.
 - Statistics table per hop: address/name, sent, received, loss %, last, min,
   max, average, standard deviation, jitter. Stable hop order is required;
-  sorting is not.
-- Tab strip with each host and elapsed timer; header with pause/resume, sampling
-  interval, and MTR toggle. Tabs can be reordered by dragging them left or
-  right; the new order is restored next launch. No separate run-state badge or
-  persistent loss readout; headless status still reports ticks, active hops,
-  target loss, last and average RTT, and history state.
-- Pause/resume without losing history; interval changes take effect on the next
-  tick and are recorded as metadata.
+  sorting is not. Clicking an IP, PTR, or ASN value in either mini-MTR or
+  full-MTR copies it to the clipboard with a brief visual highlight halo without
+  toggling hop selection; right-clicking any hop row opens a context menu with
+  copy actions, full-table export, inline TCP:43 WHOIS lookup, and hop focus.
+- Tab strip with each host and elapsed timer; header with pause/resume, inline
+  packet-size and DSCP pills to the left of the sampling interval controls, and
+  MTR toggle. Tabs can be reordered by dragging them left or right; the new
+  order is restored next launch. Empty titlebar space stays draggable on the
+  first click even when the fresh launcher auto-focuses the host input field.
+  No separate run-state badge or persistent loss readout; headless status still
+  reports ticks, active hops, target loss, last and average RTT, and history
+  state.
+- Pause/resume without losing history; interval, packet-size, and DSCP changes
+  take effect on the next tick (intervals are recorded as metadata).
 - Complete keyboard control: pause, close tab, reset, presets, theme, interval,
   help, host-field focus and submit. Every control has a visible label or help
   entry; color is never the only carrier of meaning.
-- Settings offer font size, UI scale, dark/light theme, and English/Brazilian
-  Portuguese, with a dimmed backdrop, header `×`, and Restore defaults beside
-  the title. The default build starts in English with the dark theme; builds
-  compiled with `--features default-ptbr` start in Brazilian Portuguese, and
-  `--features default-light` starts in the light theme.
-  `--lang`/`--theme` select either default. All user-visible strings share one
-  bilingual table; headless output remains English.
+- Settings offer font size, UI scale, dark/light theme, IP protocol (`Auto`,
+  `IPv4`, `IPv6`), and English/Brazilian Portuguese, with a dimmed backdrop,
+  header `×`, and Restore defaults beside the title. The default build starts
+  in English with the dark theme; builds compiled with `--features default-ptbr`
+  start in Brazilian Portuguese, and `--features default-light` starts in the
+  light theme. `--lang`/`--theme` select either default. All user-visible
+  strings share one bilingual table; headless output remains English.
 - The MTR toggle replaces the split with a full-body classic MTR table: compact
   rows with separate `#`, `IP`, `PTR`, and `ASN` columns plus numeric
   statistics. A multipath hop keeps its number/statistics on the first responder
   row and stacks alternates beneath it. Each tab keeps its own choice; toggling
   off restores its previous graph split and view state.
-- Host entry accepts ASCII hostnames/IPv4 up to 253 bytes, uses CLI validation,
-  and Enter starts a live memory-only tab; clicking outside blurs it. Closing
-  the last tab returns to the launcher. A no-argument GUI launch opens the
-  launcher or restores the previous normal run's saved live tabs.
+- Host entry accepts ASCII hostnames, IPv4, and IPv6 literals up to 253 bytes,
+  uses CLI validation, and Enter starts a live memory-only tab; clicking outside
+  blurs it. Closing the last tab returns to the launcher. A no-argument GUI
+  launch opens the launcher or restores the previous normal run's saved live
+  tabs.
 - On Windows, Explorer launch opens only the window with no console flash;
   text modes still print to the parent console.
 - Integer UI scale 1 or 2 (`--ui-scale`). Default window 1280×820 at scale 1;

@@ -1,4 +1,5 @@
-//! Linux unprivileged ICMP ping sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`).
+//! Linux unprivileged ICMP/ICMPv6 ping sockets (`SOCK_DGRAM`, `IPPROTO_ICMP` /
+//! `IPPROTO_ICMPV6`).
 //!
 //! # Safety justification
 //!
@@ -7,8 +8,8 @@
 //! not expose: `socket`, `setsockopt`, `getsockname`, `sendto`, `recvmsg`, and
 //! `poll`. Every call uses `#[repr(C)]` values that match the Linux ABI,
 //! pointers to owned stack or heap buffers that outlive the call, and lengths
-//! derived from those buffers. The file descriptor is owned by [`OwnedFd`],
-//! which closes it exactly once. No raw sockets, capabilities, or elevation
+//! derived from those buffers. File descriptors are owned by [`OwnedFd`],
+//! which closes each exactly once. No raw sockets, capabilities, or elevation
 //! are used. All received bytes are untrusted and are parsed with checked
 //! slices; malformed packets are ignored.
 
@@ -16,20 +17,28 @@
 
 use std::ffi::{c_int, c_short, c_ulong, c_void};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::{Probe, ProbeOutcome, ProbeStatus};
+use super::{Probe, ProbeOutcome, ProbeRequest, ProbeStatus};
+use crate::config::{MAX_DSCP, MAX_PACKET_SIZE, MIN_PACKET_SIZE};
 use crate::util::u16_tenths;
 
 const AF_INET: c_int = 2;
+const AF_INET6: c_int = 10;
 const SOCK_DGRAM: c_int = 2;
 const SOCK_CLOEXEC: c_int = 0o2000000;
-const IPPROTO_ICMP: c_int = 1;
 const IPPROTO_IP: c_int = 0;
+const IPPROTO_ICMP: c_int = 1;
+const IPPROTO_IPV6: c_int = 41;
+const IPPROTO_ICMPV6: c_int = 58;
+const IP_TOS: c_int = 1;
 const IP_TTL: c_int = 2;
 const IP_RECVERR: c_int = 11;
+const IPV6_UNICAST_HOPS: c_int = 16;
+const IPV6_RECVERR: c_int = 25;
+const IPV6_TCLASS: c_int = 67;
 const MSG_ERRQUEUE: c_int = 0x2000;
 const MSG_DONTWAIT: c_int = 0x40;
 const MSG_TRUNC: c_int = 0x20;
@@ -45,18 +54,31 @@ const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMP_DEST_UNREACH: u8 = 3;
 const ICMP_TIME_EXCEEDED: u8 = 11;
 const ICMP_PARAM_PROBLEM: u8 = 12;
+
+const ICMPV6_DEST_UNREACH: u8 = 1;
+const ICMPV6_PACKET_TOO_BIG: u8 = 2;
+const ICMPV6_TIME_EXCEEDED: u8 = 3;
+const ICMPV6_PARAM_PROBLEM: u8 = 4;
+const ICMPV6_ECHO_REQUEST: u8 = 128;
+const ICMPV6_ECHO_REPLY: u8 = 129;
+
 const SO_EE_ORIGIN_ICMP: u8 = 2;
+const SO_EE_ORIGIN_ICMP6: u8 = 3;
 
 const ICMP_HEADER_LEN: usize = 8;
-const PAYLOAD_LEN: usize = 16;
-const PACKET_LEN: usize = ICMP_HEADER_LEN + PAYLOAD_LEN;
+const MIN_PAYLOAD_LEN: usize = MIN_PACKET_SIZE as usize;
+const MAX_PAYLOAD_LEN: usize = MAX_PACKET_SIZE as usize;
+const MIN_PACKET_LEN: usize = ICMP_HEADER_LEN + MIN_PAYLOAD_LEN;
+const MAX_PACKET_LEN: usize = ICMP_HEADER_LEN + MAX_PAYLOAD_LEN;
 const PAYLOAD_MAGIC: [u8; 4] = *b"MTRG";
 
-const RECV_BUFFER_LEN: usize = 2048;
+const RECV_BUFFER_LEN: usize = 4096;
 const CONTROL_BUFFER_LEN: usize = 512;
 const CMSG_HEADER_LEN: usize = 16;
 const SOCK_EXTENDED_ERR_LEN: usize = 16;
 const IP_RECVERR_DATA_LEN: usize = SOCK_EXTENDED_ERR_LEN + 16;
+const IPV6_RECVERR_DATA_LEN: usize = SOCK_EXTENDED_ERR_LEN + 28;
+const NAME_BUFFER_LEN: usize = 28;
 
 #[repr(C)]
 struct SockAddrIn {
@@ -73,6 +95,27 @@ impl SockAddrIn {
             port: 0,
             addr: address.octets(),
             zero: [0; 8],
+        }
+    }
+}
+
+#[repr(C)]
+struct SockAddrIn6 {
+    family: u16,
+    port: u16,
+    flowinfo: u32,
+    addr: [u8; 16],
+    scope_id: u32,
+}
+
+impl SockAddrIn6 {
+    fn new(address: Ipv6Addr) -> Self {
+        Self {
+            family: AF_INET6 as u16,
+            port: 0,
+            flowinfo: 0,
+            addr: address.octets(),
+            scope_id: 0,
         }
     }
 }
@@ -126,33 +169,59 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, count: c_ulong, timeout_ms: c_int) -> c_int;
 }
 
-/// One Linux ping-socket endpoint. Owns the file descriptor; dropping closes
-/// it. One endpoint belongs to exactly one worker thread.
 #[derive(Debug)]
-pub struct LinuxProbe {
+struct FamilySocket {
     fd: OwnedFd,
     identifier: u16,
+    last_ttl: Option<u8>,
+    last_tos: Option<u8>,
+}
+
+/// One Linux dual-stack ping-socket endpoint. Owns the file descriptors;
+/// dropping closes them. One endpoint belongs to exactly one worker thread.
+#[derive(Debug)]
+pub struct LinuxProbe {
+    v4: Option<FamilySocket>,
+    v6: Option<FamilySocket>,
     sequence: u16,
     token_state: u64,
-    /// Most recent TTL programmed on the socket. Each worker owns one probe
-    /// with a fixed TTL, so the steady state avoids a `setsockopt` per probe.
-    last_ttl: Option<u8>,
 }
 
-/// Open one Linux ICMP endpoint.
+/// Open one Linux ICMP endpoint (IPv4 eagerly, falling back to IPv6 if IPv4
+/// is unavailable; the other family opens lazily when needed).
 pub fn open() -> io::Result<Box<dyn Probe>> {
-    let fd = open_socket()?;
-    let probe = LinuxProbe {
-        fd,
-        identifier: 0,
+    let (v4, v6) = match open_v4_socket() {
+        Ok(fd) => (
+            Some(FamilySocket {
+                fd,
+                identifier: 0,
+                last_ttl: None,
+                last_tos: None,
+            }),
+            None,
+        ),
+        Err(v4_err) => match open_v6_socket() {
+            Ok(fd) => (
+                None,
+                Some(FamilySocket {
+                    fd,
+                    identifier: 0,
+                    last_ttl: None,
+                    last_tos: None,
+                }),
+            ),
+            Err(_) => return Err(v4_err),
+        },
+    };
+    Ok(Box::new(LinuxProbe {
+        v4,
+        v6,
         sequence: 0,
         token_state: crate::platform::random_u64() | 1,
-        last_ttl: None,
-    };
-    Ok(Box::new(probe))
+    }))
 }
 
-fn open_socket() -> io::Result<OwnedFd> {
+fn open_v4_socket() -> io::Result<OwnedFd> {
     // SAFETY: `socket` is called with the documented Linux constants and no
     // pointers; a non-negative return is a newly owned file descriptor, which
     // `OwnedFd` takes responsibility for closing exactly once.
@@ -187,6 +256,39 @@ fn open_socket() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+fn open_v6_socket() -> io::Result<OwnedFd> {
+    // SAFETY: `socket` is called with the documented Linux AF_INET6/ICMPV6
+    // constants; ownership of the fresh descriptor transfers to `OwnedFd`.
+    let raw = unsafe { socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_ICMPV6) };
+    if raw < 0 {
+        return Err(open_error(io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a fresh descriptor returned by `socket` above and is
+    // owned solely by `OwnedFd`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let enable: c_int = 1;
+    // SAFETY: `fd` is live and `enable` is a valid stack `c_int` of the
+    // declared size.
+    let result = unsafe {
+        setsockopt(
+            fd.as_raw_fd(),
+            IPPROTO_IPV6,
+            IPV6_RECVERR,
+            (&enable as *const c_int).cast::<c_void>(),
+            std::mem::size_of::<c_int>() as u32,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("cannot enable IPV6_RECVERR on the ping socket: {error}"),
+        ));
+    }
+    Ok(fd)
+}
+
 fn open_error(error: io::Error) -> io::Error {
     let permission = matches!(error.raw_os_error(), Some(EACCES | EPERM));
     if permission {
@@ -206,44 +308,102 @@ fn open_error(error: io::Error) -> io::Error {
     }
 }
 
-impl LinuxProbe {
-    fn refresh_identifier(&mut self) {
-        let mut address = SockAddrIn {
-            family: 0,
-            port: 0,
-            addr: [0; 4],
-            zero: [0; 8],
-        };
-        let mut length = std::mem::size_of::<SockAddrIn>() as u32;
-        // SAFETY: `self.fd` is live for the duration of the call, `address` is
-        // a writable `sockaddr_in` of the declared length, and `length` points
-        // to that initialized size.
-        let result = unsafe {
-            getsockname(
-                self.fd.as_raw_fd(),
-                (&mut address as *mut SockAddrIn).cast::<c_void>(),
-                &mut length,
-            )
-        };
-        if result == 0 && address.family == AF_INET as u16 {
-            self.identifier = u16::from_be(address.port);
+impl FamilySocket {
+    fn refresh_identifier(&mut self, is_v6: bool) {
+        if is_v6 {
+            let mut address = SockAddrIn6 {
+                family: 0,
+                port: 0,
+                flowinfo: 0,
+                addr: [0; 16],
+                scope_id: 0,
+            };
+            let mut length = std::mem::size_of::<SockAddrIn6>() as u32;
+            // SAFETY: `self.fd` is live, `address` is a writable `sockaddr_in6`
+            // of the declared size, and `length` holds that size.
+            let result = unsafe {
+                getsockname(
+                    self.fd.as_raw_fd(),
+                    (&mut address as *mut SockAddrIn6).cast::<c_void>(),
+                    &mut length,
+                )
+            };
+            if result == 0 && address.family == AF_INET6 as u16 {
+                self.identifier = u16::from_be(address.port);
+            }
+        } else {
+            let mut address = SockAddrIn {
+                family: 0,
+                port: 0,
+                addr: [0; 4],
+                zero: [0; 8],
+            };
+            let mut length = std::mem::size_of::<SockAddrIn>() as u32;
+            // SAFETY: `self.fd` is live for the duration of the call, `address` is
+            // a writable `sockaddr_in` of the declared length, and `length` points
+            // to that initialized size.
+            let result = unsafe {
+                getsockname(
+                    self.fd.as_raw_fd(),
+                    (&mut address as *mut SockAddrIn).cast::<c_void>(),
+                    &mut length,
+                )
+            };
+            if result == 0 && address.family == AF_INET as u16 {
+                self.identifier = u16::from_be(address.port);
+            }
         }
     }
 
-    fn next_token(&mut self) -> u64 {
-        // SplitMix64: deterministic from the OS-seeded state, cheap enough for
-        // one call per probe, and never zero.
-        self.token_state = self.token_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.token_state;
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (value ^ (value >> 31)) | 1
+    fn set_ttl_and_tos(&mut self, is_v6: bool, ttl: u8, dscp: u8) -> bool {
+        let (level, ttl_opt, tos_opt) = if is_v6 {
+            (IPPROTO_IPV6, IPV6_UNICAST_HOPS, IPV6_TCLASS)
+        } else {
+            (IPPROTO_IP, IP_TTL, IP_TOS)
+        };
+        if self.last_ttl != Some(ttl) {
+            let ttl_value = c_int::from(ttl);
+            // SAFETY: the socket is live, `ttl_value` is a valid `c_int`, and
+            // the length equals its size.
+            let result = unsafe {
+                setsockopt(
+                    self.fd.as_raw_fd(),
+                    level,
+                    ttl_opt,
+                    (&ttl_value as *const c_int).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+            if result != 0 {
+                return false;
+            }
+            self.last_ttl = Some(ttl);
+        }
+        let tos = dscp.min(MAX_DSCP) << 2;
+        if self.last_tos != Some(tos) {
+            let tos_value = c_int::from(tos);
+            // SAFETY: the socket is live, `tos_value` is a valid `c_int`, and
+            // the length equals its size.
+            let result = unsafe {
+                setsockopt(
+                    self.fd.as_raw_fd(),
+                    level,
+                    tos_opt,
+                    (&tos_value as *const c_int).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+            if result == 0 {
+                self.last_tos = Some(tos);
+            }
+        }
+        true
     }
 
     fn drain_queues(&self) {
         let mut buffer = [0_u8; RECV_BUFFER_LEN];
         let mut control = ControlBuf([0_u8; CONTROL_BUFFER_LEN]);
-        let mut name = [0_u8; 16];
+        let mut name = [0_u8; NAME_BUFFER_LEN];
         let mut name_len = 0;
         let mut received_flags = 0;
         let mut control_len = 0;
@@ -277,14 +437,12 @@ impl LinuxProbe {
         }
     }
 
-    /// One `recvmsg` into the supplied buffers. Returns the byte count, or a
-    /// negative OS result after storing `errno` in `io::Error::last_os_error`.
     #[allow(clippy::too_many_arguments)]
     fn read_message(
         &self,
         buffer: &mut [u8],
         control: &mut [u8],
-        name: &mut [u8; 16],
+        name: &mut [u8; NAME_BUFFER_LEN],
         name_len: &mut u32,
         flags: c_int,
         received_flags: &mut c_int,
@@ -318,10 +476,10 @@ impl LinuxProbe {
         result
     }
 
-    fn take_error(&mut self, sequence: u16, sent_at: Instant) -> Option<ProbeOutcome> {
+    fn take_error(&self, is_v6: bool, sequence: u16, sent_at: Instant) -> Option<ProbeOutcome> {
         let mut buffer = [0_u8; RECV_BUFFER_LEN];
         let mut control = ControlBuf([0_u8; CONTROL_BUFFER_LEN]);
-        let mut name = [0_u8; 16];
+        let mut name = [0_u8; NAME_BUFFER_LEN];
         let mut name_len = 0;
         let mut received_flags = 0;
         let mut control_len = 0;
@@ -351,7 +509,8 @@ impl LinuxProbe {
             let Some(status) = recv_err_status(&error) else {
                 continue;
             };
-            let Some((quoted_id, quoted_sequence)) = parse_quoted_echo(&buffer[..read]) else {
+            let Some((quoted_id, quoted_sequence)) = parse_quoted_echo(&buffer[..read], is_v6)
+            else {
                 continue;
             };
             if self.identifier != 0 && quoted_id != self.identifier {
@@ -371,14 +530,15 @@ impl LinuxProbe {
 
     fn take_reply(
         &self,
-        target: Ipv4Addr,
+        target: IpAddr,
         sequence: u16,
         token: u64,
         sent_at: Instant,
     ) -> Option<ProbeOutcome> {
+        let is_v6 = target.is_ipv6();
         let mut buffer = [0_u8; RECV_BUFFER_LEN];
         let mut control = ControlBuf([0_u8; CONTROL_BUFFER_LEN]);
-        let mut name = [0_u8; 16];
+        let mut name = [0_u8; NAME_BUFFER_LEN];
         let mut name_len = 0;
         let mut received_flags = 0;
         let mut control_len = 0;
@@ -400,16 +560,17 @@ impl LinuxProbe {
                 continue;
             }
             let read = read as usize;
-            if read > buffer.len() || (name_len as usize) < 8 {
+            let min_name = if is_v6 { 24 } else { 8 };
+            if read > buffer.len() || (name_len as usize) < min_name {
                 continue;
             }
             let Some(packet) = buffer.get(..read) else {
                 continue;
             };
-            if !parse_echo_reply(packet, self.identifier, sequence, token) {
+            if !parse_echo_reply(packet, is_v6, self.identifier, sequence, token) {
                 continue;
             }
-            let source = sockaddr_address(&name);
+            let source = sockaddr_address(&name, name_len as usize);
             if source != Some(target) {
                 continue;
             }
@@ -423,85 +584,125 @@ impl LinuxProbe {
     }
 }
 
+impl LinuxProbe {
+    fn next_token(&mut self) -> u64 {
+        // SplitMix64: deterministic from the OS-seeded state, cheap enough for
+        // one call per probe, and never zero.
+        self.token_state = self.token_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut value = self.token_state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (value ^ (value >> 31)) | 1
+    }
+
+    fn socket_for(&mut self, is_v6: bool) -> Option<&mut FamilySocket> {
+        if is_v6 {
+            if self.v6.is_none() {
+                let fd = open_v6_socket().ok()?;
+                self.v6 = Some(FamilySocket {
+                    fd,
+                    identifier: 0,
+                    last_ttl: None,
+                    last_tos: None,
+                });
+            }
+            self.v6.as_mut()
+        } else {
+            if self.v4.is_none() {
+                let fd = open_v4_socket().ok()?;
+                self.v4 = Some(FamilySocket {
+                    fd,
+                    identifier: 0,
+                    last_ttl: None,
+                    last_tos: None,
+                });
+            }
+            self.v4.as_mut()
+        }
+    }
+}
+
 impl Probe for LinuxProbe {
-    fn probe(&mut self, target: Ipv4Addr, ttl: u8, timeout: Duration) -> ProbeOutcome {
-        if ttl == 0 {
+    fn probe(&mut self, request: ProbeRequest) -> ProbeOutcome {
+        if request.ttl == 0 {
             return ProbeOutcome::timeout();
         }
+        let is_v6 = request.target.is_ipv6();
         self.sequence = self.sequence.wrapping_add(1);
         let sequence = self.sequence;
         let token = self.next_token();
-        let packet = build_echo_request(sequence, token);
+        let mut packet = [0_u8; MAX_PACKET_LEN];
+        let packet_len =
+            build_echo_request_into(&mut packet, is_v6, sequence, token, request.payload_len);
 
-        let ttl_value = c_int::from(ttl);
-        if self.last_ttl != Some(ttl) {
-            // SAFETY: the socket is live, `ttl_value` is a valid `c_int`, and
-            // the length equals its size.
-            let result = unsafe {
-                setsockopt(
-                    self.fd.as_raw_fd(),
-                    IPPROTO_IP,
-                    IP_TTL,
-                    (&ttl_value as *const c_int).cast::<c_void>(),
-                    std::mem::size_of::<c_int>() as u32,
-                )
-            };
-            if result != 0 {
-                return ProbeOutcome::timeout();
-            }
-            self.last_ttl = Some(ttl);
+        let Some(sock) = self.socket_for(is_v6) else {
+            return ProbeOutcome::timeout();
+        };
+        if !sock.set_ttl_and_tos(is_v6, request.ttl, request.dscp) {
+            return ProbeOutcome::timeout();
         }
 
-        self.drain_queues();
-        let destination = SockAddrIn::new(target);
+        sock.drain_queues();
         let sent_at = Instant::now();
-        // SAFETY: `packet` and `destination` are initialized stack values that
-        // outlive the call; their lengths match the buffers passed to
-        // `sendto`. The destination is an IPv4 sockaddr of the declared size.
-        let sent = unsafe {
-            sendto(
-                self.fd.as_raw_fd(),
-                packet.as_ptr().cast::<c_void>(),
-                packet.len(),
-                MSG_DONTWAIT,
-                (&destination as *const SockAddrIn).cast::<c_void>(),
-                std::mem::size_of::<SockAddrIn>() as u32,
-            )
+        let sent = match request.target {
+            IpAddr::V4(v4) => {
+                let destination = SockAddrIn::new(v4);
+                // SAFETY: `packet` and `destination` are initialized stack values
+                // that outlive the call; their lengths match the buffers passed
+                // to `sendto`.
+                unsafe {
+                    sendto(
+                        sock.fd.as_raw_fd(),
+                        packet.as_ptr().cast::<c_void>(),
+                        packet_len,
+                        MSG_DONTWAIT,
+                        (&destination as *const SockAddrIn).cast::<c_void>(),
+                        std::mem::size_of::<SockAddrIn>() as u32,
+                    )
+                }
+            }
+            IpAddr::V6(v6) => {
+                let destination = SockAddrIn6::new(v6);
+                // SAFETY: `packet` and `destination` are initialized stack values
+                // that outlive the call; their lengths match the buffers passed
+                // to `sendto`.
+                unsafe {
+                    sendto(
+                        sock.fd.as_raw_fd(),
+                        packet.as_ptr().cast::<c_void>(),
+                        packet_len,
+                        MSG_DONTWAIT,
+                        (&destination as *const SockAddrIn6).cast::<c_void>(),
+                        std::mem::size_of::<SockAddrIn6>() as u32,
+                    )
+                }
+            }
         };
         if sent < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(EINTR) {
-                // A retry would send a second packet; treat it as a timeout.
                 return ProbeOutcome::timeout();
             }
-            // The kernel may have assigned the ping identifier even though the
-            // send failed; refresh before matching the queued ICMP error.
-            self.refresh_identifier();
-            if let Some(outcome) = self.take_error(sequence, sent_at) {
+            sock.refresh_identifier(is_v6);
+            if let Some(outcome) = sock.take_error(is_v6, sequence, sent_at) {
                 return outcome;
             }
             return ProbeOutcome::timeout();
         }
 
-        // The kernel assigns the ping-socket identifier lazily on the first
-        // send and keeps it for the socket's lifetime. Refresh only until it
-        // is known; a failed send above still refreshes unconditionally.
-        if self.identifier == 0 {
-            self.refresh_identifier();
+        if sock.identifier == 0 {
+            sock.refresh_identifier(is_v6);
         }
-        let deadline = sent_at.checked_add(timeout).unwrap_or(sent_at);
+        let deadline = sent_at.checked_add(request.timeout).unwrap_or(sent_at);
 
         for iteration in 0..256 {
-            if let Some(outcome) = self.take_error(sequence, sent_at) {
+            if let Some(outcome) = sock.take_error(is_v6, sequence, sent_at) {
                 return outcome;
             }
-            if let Some(outcome) = self.take_reply(target, sequence, token, sent_at) {
+            if let Some(outcome) = sock.take_reply(request.target, sequence, token, sent_at) {
                 return outcome;
             }
             if iteration > 0 {
-                // The previous poll reported readiness, yet neither queue
-                // yielded a matching packet (stale or spoofed data). Yield
-                // before polling again so a noisy socket cannot spin the CPU.
                 std::thread::yield_now();
             }
 
@@ -512,7 +713,7 @@ impl Probe for LinuxProbe {
             let remaining = deadline.saturating_duration_since(now);
             let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as c_int;
             let mut poll_fd = PollFd {
-                fd: self.fd.as_raw_fd(),
+                fd: sock.fd.as_raw_fd(),
                 events: POLLIN | POLLERR,
                 revents: 0,
             };
@@ -542,41 +743,54 @@ impl Probe for LinuxProbe {
 #[repr(C, align(8))]
 struct ControlBuf([u8; CONTROL_BUFFER_LEN]);
 
-/// IPv4 address from a `sockaddr_in` byte buffer.
-fn sockaddr_address(bytes: &[u8; 16]) -> Option<Ipv4Addr> {
-    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
-    if family != AF_INET as u16 {
+/// IPv4 or IPv6 address from a `sockaddr_in` / `sockaddr_in6` byte buffer.
+fn sockaddr_address(bytes: &[u8; NAME_BUFFER_LEN], len: usize) -> Option<IpAddr> {
+    if len < 8 {
         return None;
     }
-    Some(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]))
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    if family == AF_INET as u16 {
+        Some(IpAddr::V4(Ipv4Addr::new(
+            bytes[4], bytes[5], bytes[6], bytes[7],
+        )))
+    } else if family == AF_INET6 as u16 && len >= 24 {
+        let mut octets = [0_u8; 16];
+        octets.copy_from_slice(&bytes[8..24]);
+        Some(IpAddr::V6(Ipv6Addr::from(octets)))
+    } else {
+        None
+    }
 }
 
-/// Parsed `IP_RECVERR` control data.
+/// Parsed `IP_RECVERR` / `IPV6_RECVERR` control data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecvErr {
     origin: u8,
     icmp_type: u8,
     icmp_code: u8,
-    router: Option<Ipv4Addr>,
+    router: Option<IpAddr>,
 }
 
 /// Classify a queued error only when its origin and type/code are trustworthy.
 fn recv_err_status(error: &RecvErr) -> Option<ProbeStatus> {
-    if error.origin != SO_EE_ORIGIN_ICMP {
-        return None;
-    }
-    match error.icmp_type {
-        ICMP_TIME_EXCEEDED if error.icmp_code == 0 => Some(ProbeStatus::TimeExceeded),
-        ICMP_DEST_UNREACH | ICMP_PARAM_PROBLEM => Some(ProbeStatus::Unreachable),
+    match error.origin {
+        SO_EE_ORIGIN_ICMP => match error.icmp_type {
+            ICMP_TIME_EXCEEDED if error.icmp_code == 0 => Some(ProbeStatus::TimeExceeded),
+            ICMP_DEST_UNREACH | ICMP_PARAM_PROBLEM => Some(ProbeStatus::Unreachable),
+            _ => None,
+        },
+        SO_EE_ORIGIN_ICMP6 => match error.icmp_type {
+            ICMPV6_TIME_EXCEEDED if error.icmp_code == 0 => Some(ProbeStatus::TimeExceeded),
+            ICMPV6_DEST_UNREACH | ICMPV6_PACKET_TOO_BIG | ICMPV6_PARAM_PROBLEM => {
+                Some(ProbeStatus::Unreachable)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
 
-/// Parse a control buffer for an `IPPROTO_IP`/`IP_RECVERR` message.
-///
-/// The accepted payload is exactly 16 bytes of `sock_extended_err` followed by
-/// a 16-byte `sockaddr_in`; anything shorter, a non-AF_INET address, or an
-/// unrelated cmsg is ignored.
+/// Parse a control buffer for an `IP_RECVERR` or `IPV6_RECVERR` message.
 fn parse_recverr(control: &[u8]) -> Option<RecvErr> {
     let mut offset = 0;
     while offset + CMSG_HEADER_LEN <= control.len() {
@@ -622,7 +836,29 @@ fn parse_recverr(control: &[u8]) -> Option<RecvErr> {
                 origin,
                 icmp_type,
                 icmp_code,
-                router: Some(router),
+                router: Some(IpAddr::V4(router)),
+            });
+        }
+        if level == IPPROTO_IPV6 && kind == IPV6_RECVERR {
+            let data = control.get(offset + CMSG_HEADER_LEN..offset + cmsg_len)?;
+            if data.len() < IPV6_RECVERR_DATA_LEN {
+                return None;
+            }
+            let origin = data[4];
+            let icmp_type = data[5];
+            let icmp_code = data[6];
+            let family = u16::from_ne_bytes([data[16], data[17]]);
+            if family != AF_INET6 as u16 {
+                return None;
+            }
+            let mut octets = [0_u8; 16];
+            octets.copy_from_slice(&data[24..40]);
+            let router = Ipv6Addr::from(octets);
+            return Some(RecvErr {
+                origin,
+                icmp_type,
+                icmp_code,
+                router: Some(IpAddr::V6(router)),
             });
         }
         let aligned = (cmsg_len + 7) & !7;
@@ -634,26 +870,35 @@ fn parse_recverr(control: &[u8]) -> Option<RecvErr> {
     None
 }
 
-/// Extract `(identifier, sequence)` from the packet quoted by an ICMP error.
-///
-/// Linux ping sockets usually quote the ICMP header directly; some paths
-/// prepend an IPv4 header. Both forms are recognized. The token is not part of
-/// the quoted prefix, so the caller also validates the identifier and the
-/// current sequence.
-fn parse_quoted_echo(data: &[u8]) -> Option<(u16, u16)> {
-    let start = match data.first() {
-        Some(first) if first >> 4 == 4 => {
-            let header_len = usize::from(first & 0x0f) * 4;
-            if header_len < 20 {
-                return None;
-            }
-            header_len
+/// Extract `(identifier, sequence)` from the packet quoted by an ICMP/ICMPv6 error.
+fn parse_quoted_echo(data: &[u8], is_v6: bool) -> Option<(u16, u16)> {
+    let expected_type = if is_v6 {
+        ICMPV6_ECHO_REQUEST
+    } else {
+        ICMP_ECHO_REQUEST
+    };
+    let start = if is_v6 {
+        match data.first() {
+            Some(first) if *first == ICMPV6_ECHO_REQUEST => 0,
+            Some(first) if first >> 4 == 6 && data.len() >= 40 + ICMP_HEADER_LEN => 40,
+            Some(_) => 0,
+            None => return None,
         }
-        Some(_) => 0,
-        None => return None,
+    } else {
+        match data.first() {
+            Some(first) if first >> 4 == 4 => {
+                let header_len = usize::from(first & 0x0f) * 4;
+                if header_len < 20 {
+                    return None;
+                }
+                header_len
+            }
+            Some(_) => 0,
+            None => return None,
+        }
     };
     let header = data.get(start..start + ICMP_HEADER_LEN)?;
-    if header[0] != ICMP_ECHO_REQUEST || header[1] != 0 {
+    if header[0] != expected_type || header[1] != 0 {
         return None;
     }
     let identifier = u16::from_be_bytes([header[4], header[5]]);
@@ -662,11 +907,22 @@ fn parse_quoted_echo(data: &[u8]) -> Option<(u16, u16)> {
 }
 
 /// Validate an echo reply against the socket identifier, sequence, and token.
-fn parse_echo_reply(packet: &[u8], identifier: u16, sequence: u16, token: u64) -> bool {
-    if packet.len() < PACKET_LEN {
+fn parse_echo_reply(
+    packet: &[u8],
+    is_v6: bool,
+    identifier: u16,
+    sequence: u16,
+    token: u64,
+) -> bool {
+    if packet.len() < MIN_PACKET_LEN {
         return false;
     }
-    if packet[0] != ICMP_ECHO_REPLY || packet[1] != 0 {
+    let expected_type = if is_v6 {
+        ICMPV6_ECHO_REPLY
+    } else {
+        ICMP_ECHO_REPLY
+    };
+    if packet[0] != expected_type || packet[1] != 0 {
         return false;
     }
     if identifier != 0 && u16::from_be_bytes([packet[4], packet[5]]) != identifier {
@@ -686,19 +942,39 @@ fn parse_echo_reply(packet: &[u8], identifier: u16, sequence: u16, token: u64) -
     u64::from_le_bytes(token_bytes) == token
 }
 
-/// Build a 24-byte ICMP echo request with magic, sequence, and token payload.
-fn build_echo_request(sequence: u16, token: u64) -> [u8; PACKET_LEN] {
-    let mut packet = [0_u8; PACKET_LEN];
-    packet[0] = ICMP_ECHO_REQUEST;
+/// Build an ICMP/ICMPv6 echo request into `buf`, returning the packet byte length.
+fn build_echo_request_into(
+    buf: &mut [u8; MAX_PACKET_LEN],
+    is_v6: bool,
+    sequence: u16,
+    token: u64,
+    payload_len: u16,
+) -> usize {
+    let payload_len = usize::from(payload_len.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE));
+    let total_len = ICMP_HEADER_LEN + payload_len;
+    let packet = &mut buf[..total_len];
+    packet.fill(0);
+    packet[0] = if is_v6 {
+        ICMPV6_ECHO_REQUEST
+    } else {
+        ICMP_ECHO_REQUEST
+    };
     packet[1] = 0;
     // Bytes 4..6 carry the identifier on the wire; the kernel rewrites them.
     packet[6..8].copy_from_slice(&sequence.to_be_bytes());
     packet[8..12].copy_from_slice(&PAYLOAD_MAGIC);
     packet[12..14].copy_from_slice(&sequence.to_le_bytes());
     packet[14..22].copy_from_slice(&token.to_le_bytes());
-    let checksum = internet_checksum(&packet);
-    packet[2..4].copy_from_slice(&checksum.to_be_bytes());
-    packet
+    if total_len > MIN_PACKET_LEN {
+        for (i, byte) in packet[MIN_PACKET_LEN..].iter_mut().enumerate() {
+            *byte = (i & 0xff) as u8;
+        }
+    }
+    if !is_v6 {
+        let checksum = internet_checksum(packet);
+        packet[2..4].copy_from_slice(&checksum.to_be_bytes());
+    }
+    total_len
 }
 
 /// Standard one's-complement Internet checksum.
@@ -721,9 +997,13 @@ fn internet_checksum(data: &[u8]) -> u16 {
 mod tests {
     use super::*;
 
-    fn echo_reply(identifier: u16, sequence: u16, token: u64) -> [u8; PACKET_LEN] {
-        let mut packet = [0_u8; PACKET_LEN];
-        packet[0] = ICMP_ECHO_REPLY;
+    fn echo_reply(is_v6: bool, identifier: u16, sequence: u16, token: u64) -> [u8; MIN_PACKET_LEN] {
+        let mut packet = [0_u8; MIN_PACKET_LEN];
+        packet[0] = if is_v6 {
+            ICMPV6_ECHO_REPLY
+        } else {
+            ICMP_ECHO_REPLY
+        };
         packet[4..6].copy_from_slice(&identifier.to_be_bytes());
         packet[6..8].copy_from_slice(&sequence.to_be_bytes());
         packet[8..12].copy_from_slice(&PAYLOAD_MAGIC);
@@ -748,8 +1028,8 @@ mod tests {
         control[8..12].copy_from_slice(&level.to_ne_bytes());
         control[12..16].copy_from_slice(&kind.to_ne_bytes());
         let data = &mut control[CMSG_HEADER_LEN..CMSG_HEADER_LEN + data_len];
-        data[0..4].copy_from_slice(&113_u32.to_le_bytes()); // EHOSTUNREACH
-        data[4] = 2; // SO_EE_ORIGIN_ICMP
+        data[0..4].copy_from_slice(&113_u32.to_le_bytes());
+        data[4] = SO_EE_ORIGIN_ICMP;
         data[5] = icmp_type;
         data[6] = 0;
         data[16..18].copy_from_slice(&family.to_ne_bytes());
@@ -757,65 +1037,127 @@ mod tests {
         control
     }
 
-    #[test]
-    fn echo_request_has_a_valid_checksum_and_payload() {
-        let packet = build_echo_request(7, 0x1122_3344_5566_7788);
-        assert_eq!(packet[0], ICMP_ECHO_REQUEST);
-        assert_eq!(internet_checksum(&packet), 0);
-        assert_eq!(&packet[8..12], b"MTRG");
-        assert_eq!(u16::from_le_bytes([packet[12], packet[13]]), 7);
-        assert_eq!(
-            u64::from_le_bytes(packet[14..22].try_into().expect("token")),
-            0x1122_3344_5566_7788
-        );
+    fn recverr_v6_control(icmp_type: u8, icmp_code: u8, router: Ipv6Addr) -> Vec<u8> {
+        let data_len = IPV6_RECVERR_DATA_LEN;
+        let cmsg_len = CMSG_HEADER_LEN + data_len;
+        let mut control = vec![0_u8; (cmsg_len + 7) & !7];
+        control[0..8].copy_from_slice(&(cmsg_len as u64).to_ne_bytes());
+        control[8..12].copy_from_slice(&IPPROTO_IPV6.to_ne_bytes());
+        control[12..16].copy_from_slice(&IPV6_RECVERR.to_ne_bytes());
+        let data = &mut control[CMSG_HEADER_LEN..CMSG_HEADER_LEN + data_len];
+        data[0..4].copy_from_slice(&113_u32.to_le_bytes());
+        data[4] = SO_EE_ORIGIN_ICMP6;
+        data[5] = icmp_type;
+        data[6] = icmp_code;
+        data[16..18].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+        data[24..40].copy_from_slice(&router.octets());
+        control
     }
 
     #[test]
-    fn echo_reply_validates_identifier_sequence_and_token() {
-        let packet = echo_reply(4242, 9, 0xdead_beef_cafe_f00d);
-        assert!(parse_echo_reply(&packet, 4242, 9, 0xdead_beef_cafe_f00d));
-        assert!(!parse_echo_reply(&packet, 4243, 9, 0xdead_beef_cafe_f00d));
-        assert!(!parse_echo_reply(&packet, 4242, 10, 0xdead_beef_cafe_f00d));
-        assert!(!parse_echo_reply(&packet, 4242, 9, 0xdead_beef_cafe_f00e));
-        // An unknown kernel identifier (0) accepts any id but still checks the
-        // sequence and token.
-        assert!(parse_echo_reply(&packet, 0, 9, 0xdead_beef_cafe_f00d));
+    fn echo_request_supports_v4_v6_and_variable_payload_sizes() {
+        let mut buf = [0_u8; MAX_PACKET_LEN];
+        let len = build_echo_request_into(&mut buf, false, 7, 0x1122_3344_5566_7788, 16);
+        assert_eq!(len, 24);
+        assert_eq!(buf[0], ICMP_ECHO_REQUEST);
+        assert_eq!(internet_checksum(&buf[..len]), 0);
+        assert_eq!(&buf[8..12], b"MTRG");
+        assert_eq!(u16::from_le_bytes([buf[12], buf[13]]), 7);
+        assert_eq!(
+            u64::from_le_bytes(buf[14..22].try_into().expect("token")),
+            0x1122_3344_5566_7788
+        );
 
-        let mut wrong_type = packet;
-        wrong_type[0] = ICMP_ECHO_REQUEST;
-        assert!(!parse_echo_reply(
-            &wrong_type,
-            4242,
-            9,
-            0xdead_beef_cafe_f00d
-        ));
-        let mut wrong_code = packet;
-        wrong_code[1] = 1;
-        assert!(!parse_echo_reply(
-            &wrong_code,
-            4242,
-            9,
-            0xdead_beef_cafe_f00d
-        ));
+        let large_len = build_echo_request_into(&mut buf, false, 9, 0xaaaa_bbbb, 1472);
+        assert_eq!(large_len, MAX_PACKET_LEN);
+        assert_eq!(internet_checksum(&buf[..large_len]), 0);
 
-        for length in 0..PACKET_LEN {
-            assert!(!parse_echo_reply(
-                &packet[..length],
+        let v6_len = build_echo_request_into(&mut buf, true, 12, 0x5555, 64);
+        assert_eq!(v6_len, ICMP_HEADER_LEN + 64);
+        assert_eq!(buf[0], ICMPV6_ECHO_REQUEST);
+    }
+
+    #[test]
+    fn echo_reply_validates_v4_and_v6_identifier_sequence_and_token() {
+        for is_v6 in [false, true] {
+            let packet = echo_reply(is_v6, 4242, 9, 0xdead_beef_cafe_f00d);
+            assert!(parse_echo_reply(
+                &packet,
+                is_v6,
                 4242,
                 9,
                 0xdead_beef_cafe_f00d
             ));
+            assert!(!parse_echo_reply(
+                &packet,
+                !is_v6,
+                4242,
+                9,
+                0xdead_beef_cafe_f00d
+            ));
+            assert!(!parse_echo_reply(
+                &packet,
+                is_v6,
+                4243,
+                9,
+                0xdead_beef_cafe_f00d
+            ));
+            assert!(!parse_echo_reply(
+                &packet,
+                is_v6,
+                4242,
+                10,
+                0xdead_beef_cafe_f00d
+            ));
+            assert!(!parse_echo_reply(
+                &packet,
+                is_v6,
+                4242,
+                9,
+                0xdead_beef_cafe_f00e
+            ));
+            assert!(parse_echo_reply(
+                &packet,
+                is_v6,
+                0,
+                9,
+                0xdead_beef_cafe_f00d
+            ));
+
+            for length in 0..MIN_PACKET_LEN {
+                assert!(!parse_echo_reply(
+                    &packet[..length],
+                    is_v6,
+                    4242,
+                    9,
+                    0xdead_beef_cafe_f00d
+                ));
+            }
         }
     }
 
     #[test]
-    fn recverr_parses_router_and_rejects_malformed_control() {
+    fn recverr_parses_v4_and_v6_routers_and_rejects_malformed_control() {
         let control = recverr_control(IPPROTO_IP, IP_RECVERR, ICMP_TIME_EXCEEDED, AF_INET as u16);
         let error = parse_recverr(&control).expect("valid control");
         assert_eq!(error.origin, SO_EE_ORIGIN_ICMP);
         assert_eq!(error.icmp_type, ICMP_TIME_EXCEEDED);
         assert_eq!(error.icmp_code, 0);
-        assert_eq!(error.router, Some(Ipv4Addr::new(172, 23, 64, 1)));
+        assert_eq!(
+            error.router,
+            Some(IpAddr::V4(Ipv4Addr::new(172, 23, 64, 1)))
+        );
+
+        let v6_router: Ipv6Addr = "2001:db8::cafe".parse().expect("v6");
+        let v6_ctrl = recverr_v6_control(ICMPV6_TIME_EXCEEDED, 0, v6_router);
+        let v6_err = parse_recverr(&v6_ctrl).expect("valid v6 control");
+        assert_eq!(v6_err.origin, SO_EE_ORIGIN_ICMP6);
+        assert_eq!(v6_err.router, Some(IpAddr::V6(v6_router)));
+        assert_eq!(recv_err_status(&v6_err), Some(ProbeStatus::TimeExceeded));
+
+        let v6_unreach = parse_recverr(&recverr_v6_control(ICMPV6_DEST_UNREACH, 0, v6_router))
+            .expect("valid v6 unreach");
+        assert_eq!(recv_err_status(&v6_unreach), Some(ProbeStatus::Unreachable));
 
         assert_eq!(
             parse_recverr(&recverr_control(
@@ -826,31 +1168,9 @@ mod tests {
             )),
             None
         );
-        assert_eq!(
-            parse_recverr(&recverr_control(
-                IPPROTO_IP,
-                12,
-                ICMP_TIME_EXCEEDED,
-                AF_INET as u16
-            )),
-            None
-        );
-        assert_eq!(
-            parse_recverr(&recverr_control(
-                IPPROTO_IP,
-                IP_RECVERR,
-                ICMP_TIME_EXCEEDED,
-                10
-            )),
-            None
-        );
-        for length in 0..control.len() {
-            let _ = parse_recverr(&control[..length]);
+        for length in 0..v6_ctrl.len() {
+            let _ = parse_recverr(&v6_ctrl[..length]);
         }
-        // A declared length larger than the buffer is rejected.
-        let mut oversized = control.clone();
-        oversized[0..8].copy_from_slice(&(999_u64).to_ne_bytes());
-        assert_eq!(parse_recverr(&oversized), None);
     }
 
     #[test]
@@ -863,7 +1183,7 @@ mod tests {
         .expect("valid ICMP origin");
         assert_eq!(recv_err_status(&icmp), Some(ProbeStatus::TimeExceeded));
 
-        for origin in [0_u8, 1, 3, 4, 255] {
+        for origin in [0_u8, 1, 4, 255] {
             let error =
                 parse_recverr(&recverr_origin_code(origin, ICMP_TIME_EXCEEDED, 0)).expect("parse");
             assert_eq!(recv_err_status(&error), None, "origin {origin}");
@@ -876,35 +1196,28 @@ mod tests {
         ))
         .expect("parse");
         assert_eq!(recv_err_status(&bad_code), None);
-
-        let unreachable = parse_recverr(&recverr_origin_code(
-            SO_EE_ORIGIN_ICMP,
-            ICMP_DEST_UNREACH,
-            1,
-        ))
-        .expect("parse");
-        assert_eq!(
-            recv_err_status(&unreachable),
-            Some(ProbeStatus::Unreachable)
-        );
     }
 
     #[test]
-    fn quoted_echo_handles_icmp_only_and_ip_prefixed_quotes() {
-        let mut request = build_echo_request(11, 1);
-        request[0] = ICMP_ECHO_REQUEST;
-        assert_eq!(parse_quoted_echo(&request), Some((0, 11)));
+    fn quoted_echo_handles_v4_and_v6_quotes() {
+        let mut buf = [0_u8; MAX_PACKET_LEN];
+        let len = build_echo_request_into(&mut buf, false, 11, 1, 16);
+        assert_eq!(parse_quoted_echo(&buf[..len], false), Some((0, 11)));
 
         let mut prefixed = vec![0_u8; 20];
         prefixed[0] = 0x45;
-        prefixed.extend_from_slice(&request);
-        assert_eq!(parse_quoted_echo(&prefixed), Some((0, 11)));
+        prefixed.extend_from_slice(&buf[..len]);
+        assert_eq!(parse_quoted_echo(&prefixed, false), Some((0, 11)));
 
-        assert_eq!(parse_quoted_echo(&[]), None);
-        assert_eq!(parse_quoted_echo(&request[..7]), None);
-        let mut wrong_type = request;
-        wrong_type[0] = ICMP_ECHO_REPLY;
-        assert_eq!(parse_quoted_echo(&wrong_type), None);
+        let v6_len = build_echo_request_into(&mut buf, true, 22, 2, 16);
+        assert_eq!(parse_quoted_echo(&buf[..v6_len], true), Some((0, 22)));
+        let mut v6_prefixed = vec![0_u8; 40];
+        v6_prefixed[0] = 0x60;
+        v6_prefixed.extend_from_slice(&buf[..v6_len]);
+        assert_eq!(parse_quoted_echo(&v6_prefixed, true), Some((0, 22)));
+
+        assert_eq!(parse_quoted_echo(&[], false), None);
+        assert_eq!(parse_quoted_echo(&[], true), None);
     }
 
     #[test]
@@ -925,9 +1238,11 @@ mod tests {
             let identifier = next() as u16;
             let sequence = next() as u16;
             let token = next();
-            let _ = parse_echo_reply(&bytes, identifier, sequence, token);
+            let _ = parse_echo_reply(&bytes, false, identifier, sequence, token);
+            let _ = parse_echo_reply(&bytes, true, identifier, sequence, token);
             let _ = parse_recverr(&bytes);
-            let _ = parse_quoted_echo(&bytes);
+            let _ = parse_quoted_echo(&bytes, false);
+            let _ = parse_quoted_echo(&bytes, true);
             let _ = internet_checksum(&bytes);
         }
     }

@@ -1,4 +1,4 @@
-# MTRgraph history format (`.mtrg`), version 2
+# MTRgraph history format (`.mtrg`), version 3
 
 The history file is a small append-only binary log designed to be written by
 one process, read by the same process later, and recovered after a crash. It
@@ -21,7 +21,7 @@ unsigned integers; `NO_REPLY = 0xFFFF`.
 | Offset | Size | Field | Value / meaning |
 |---:|---:|---|---|
 | 0x00 | 8 | magic | `4D 54 52 47 76 31 00 00` (`MTRGv1\0\0`) |
-| 0x08 | 2 | version | `2` (0.1 ms RTT tenths; readers also accept legacy `1` whole-ms files) |
+| 0x08 | 2 | version | `3` (0.1 ms RTT tenths + dual-stack IPv4/IPv6 routes; readers also accept legacy `1` whole-ms and `2` IPv4-only files) |
 | 0x0A | 2 | header_len | `128` |
 | 0x0C | 1 | max_hops | 1..=64 |
 | 0x0D | 1 | flags | bit 0: demo session; all other bits 0 |
@@ -45,7 +45,7 @@ but MTRgraph itself only writes validated hostnames.
 | 0x00 | 4 | magic | `4D 42 30 31` (`MB01`) |
 | 0x04 | 1 | kind | 1 tick, 2 route, 3 interval, 4 end |
 | 0x05 | 1 | hop_count | depends on kind |
-| 0x06 | 2 | payload_len | 0..=1024 for v1 |
+| 0x06 | 2 | payload_len | 0..=2048 (covers 64 IPv6 hops in a v3 ROUTE block) |
 | 0x08 | 4 | seq | starts at 1, +1 per block (wrapping accepted) |
 | 0x0C | 4 | crc32 | see below |
 
@@ -97,15 +97,20 @@ part of the v1 file format.
 |---:|---:|---|
 | 0 | 8 | `unix_ms` |
 | 8 | 1 | `active_hops` (1..=max_hops) |
-| 9 | 1 | flags (reserved, 0) |
-| 10 | 4 × `hop_count` | responder IPv4 addresses, network byte order |
+| 9 | 1 | `flags` (`0` = compact 4-byte IPv4 records; `1` = tagged 17-byte IPv4/IPv6 records) |
+| 10 | `4 × hop_count` or `17 × hop_count` | responder addresses (network byte order) |
 
 Rules:
 
 - `hop_count` must equal `active_hops`.
-- `payload_len` must equal `10 + 4 * hop_count`.
-- An unknown responder is `0.0.0.0`; `0.0.0.0` is never a valid ICMP
-  responder in a tick.
+- When `flags = 0` (v1, v2, and IPv4-only v3 routes): `payload_len` must equal
+  `10 + 4 * hop_count`. Each entry is a 4-byte IPv4 address (`0.0.0.0` = no
+  responder).
+- When `flags = 1` (v3 routes containing any IPv6 responder): `payload_len` must
+  equal `10 + 17 * hop_count`. Each 17-byte entry is `(tag: u8, addr: [u8; 16])`
+  where `tag = 0` means no responder (all 16 bytes zero), `tag = 4` means IPv4
+  in bytes `0..4` (bytes `4..16` zero), and `tag = 6` means IPv6 in bytes
+  `0..16`. Unknown tags or non-zero padding bytes are rejected.
 - `active_hops` is the route length in use at that moment (the highest TTL
   worth probing). It can grow after a route change or shrink when the target
   is reached sooner.

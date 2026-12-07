@@ -340,7 +340,9 @@ fn snapshot_with_hops(count: usize) -> Snapshot {
     snapshot.route_len = count as u8;
     for ttl in 1..=count {
         let mut hop = crate::model::HopSnapshot::empty(ttl as u8);
-        hop.addr = Some(std::net::Ipv4Addr::new(192, 0, 2, ttl as u8));
+        hop.addr = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 0, 2, ttl as u8,
+        )));
         snapshot.hops.push(hop);
     }
     snapshot
@@ -470,8 +472,9 @@ fn hop_selection_changes_are_persisted_after_clicks_and_arrows() {
     let saved = state::load(&path).expect("state file written");
     assert_eq!(saved.tabs[0].selection, SavedSelection::Unspecified);
 
-    // Click the second table row to focus hop 1.
-    let x = app.layout.stats.x + 30;
+    // Click the numeric side of the second table row to focus hop 1
+    // (clicking directly on the IP text copies it instead of toggling focus).
+    let x = app.layout.stats.right() - 40;
     let y = app.layout.stats.y
         + app.layout.metrics.table_header_h
         + table::data_row_height(&app.layout)
@@ -500,7 +503,7 @@ fn hop_selection_changes_are_persisted_after_clicks_and_arrows() {
 
     // Clicking the focused row again clears the selection explicitly.
     assert!(app.handle(UiEvent::MouseDown {
-        x: app.layout.stats.x + 30,
+        x: app.layout.stats.right() - 40,
         y: app.layout.stats.y
             + app.layout.metrics.table_header_h
             + 2 * table::data_row_height(&app.layout)
@@ -601,6 +604,8 @@ fn shutdown_writes_settings_and_hosts_but_no_monitoring_data() {
             selection: SavedSelection::Unspecified,
             interval_ms: Some(crate::config::DEFAULT_INTERVAL_MS),
             mtr_only: Some(true),
+            packet_size: Some(crate::config::DEFAULT_PACKET_SIZE),
+            dscp: Some(crate::config::DEFAULT_DSCP),
         }]
     );
     assert_eq!(saved.active_tab, 0);
@@ -880,7 +885,9 @@ fn mtr_toggle_preserves_graph_and_table_scroll() {
     snapshot.route_len = 64;
     for ttl in 1..=64 {
         let mut hop = crate::model::HopSnapshot::empty(ttl);
-        hop.addr = Some(std::net::Ipv4Addr::new(192, 0, 2, ttl));
+        hop.addr = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 0, 2, ttl,
+        )));
         snapshot.hops.push(hop);
     }
     let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
@@ -979,7 +986,9 @@ fn update_and_refresh_converge_after_a_generation_bump() {
     snapshot.route_len = 4;
     for ttl in 1..=4 {
         let mut hop = crate::model::HopSnapshot::empty(ttl);
-        hop.addr = Some(std::net::Ipv4Addr::new(192, 0, 2, ttl));
+        hop.addr = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 0, 2, ttl,
+        )));
         snapshot.hops.push(hop);
     }
     let source = Arc::new(MutableViewSource::new(snapshot));
@@ -1117,7 +1126,9 @@ fn mtr_table_uses_compact_rows_and_full_body_width() {
 
     let mut snapshot = Snapshot::empty();
     snapshot.target = "target.example".to_string();
-    snapshot.resolved = Some(std::net::Ipv4Addr::new(203, 0, 113, 12));
+    snapshot.resolved = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+        203, 0, 113, 12,
+    )));
     snapshot.state = RunState::Live;
     snapshot.route_len = 2;
     snapshot.hops.push(crate::model::HopSnapshot::empty(1));
@@ -1129,6 +1140,8 @@ fn mtr_table_uses_compact_rows_and_full_body_width() {
         &layout,
         1,
         &snapshot,
+        None,
+        None,
         0,
         None,
         None,
@@ -1931,6 +1944,8 @@ fn settings_restore_defaults_resets_window_and_views_but_keeps_tabs() {
             selection: SavedSelection::Unspecified,
             interval_ms: Some(crate::config::DEFAULT_INTERVAL_MS),
             mtr_only: Some(false),
+            packet_size: Some(crate::config::DEFAULT_PACKET_SIZE),
+            dscp: Some(crate::config::DEFAULT_DSCP),
         }]
     );
     let _ = std::fs::remove_dir_all(path.parent().expect("state parent"));
@@ -1954,6 +1969,9 @@ fn draggable_dividers_brush_zoom_and_mtr_hop_selection() {
         interval_ms: crate::config::DEFAULT_INTERVAL_MS,
         timeout_ms: crate::config::DEFAULT_TIMEOUT_MS,
         max_hops: crate::config::DEFAULT_MAX_HOPS,
+        packet_size: crate::config::DEFAULT_PACKET_SIZE,
+        dscp: crate::config::DEFAULT_DSCP,
+        ip_version: crate::config::IpVersion::Auto,
         retain_hours: crate::config::DEFAULT_RETAIN_HOURS,
         history_path: None,
         no_save: true,
@@ -1969,6 +1987,11 @@ fn draggable_dividers_brush_zoom_and_mtr_hop_selection() {
     let last_hop = app.active_tab().unwrap().snapshot.hops.len() - 1;
     assert_eq!(app.active_tab().unwrap().selected_hop, Some(last_hop));
 
+    // By default the focus/zoom panel is collapsed so mini-MTR takes full right height.
+    assert!(app.layout.zoom_graph.is_empty());
+    assert_eq!(app.layout.stats.height, app.layout.body.height);
+    assert_eq!(app.layout.h_divider_y, 0);
+
     // Drag vertical divider right to x = 800.
     assert!(app.handle(UiEvent::MouseDown {
         x: vx0,
@@ -1982,6 +2005,24 @@ fn draggable_dividers_brush_zoom_and_mtr_hop_selection() {
         button: MouseButton::Left,
     }));
     assert!(app.layout.v_divider_x > 750);
+
+    // Brush-zoom on the main graph sets zoom_range and reveals the focus panel + horizontal divider.
+    let gx = app.layout.data.x + 40;
+    let gy = app.layout.data.y + 80;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: gx,
+        y: gy,
+        button: MouseButton::Left,
+    }));
+    assert!(app.handle(UiEvent::MouseMove { x: gx + 120, y: gy }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: gx + 120,
+        y: gy,
+        button: MouseButton::Left,
+    }));
+    assert!(app.active_tab().unwrap().zoom_range.is_some());
+    assert!(!app.layout.zoom_graph.is_empty());
+    assert!(app.layout.h_divider_y > app.layout.stats.y);
 
     // Drag horizontal divider down to y = 520.
     let hy = app.layout.h_divider_y;
@@ -2001,23 +2042,7 @@ fn draggable_dividers_brush_zoom_and_mtr_hop_selection() {
     }));
     assert!(app.layout.h_divider_y > 490);
 
-    // Brush-zoom on the main graph sets zoom_range.
-    let gx = app.layout.data.x + 40;
-    let gy = app.layout.data.y + 80;
-    assert!(app.handle(UiEvent::MouseDown {
-        x: gx,
-        y: gy,
-        button: MouseButton::Left,
-    }));
-    assert!(app.handle(UiEvent::MouseMove { x: gx + 120, y: gy }));
-    assert!(app.handle(UiEvent::MouseUp {
-        x: gx + 120,
-        y: gy,
-        button: MouseButton::Left,
-    }));
-    assert!(app.active_tab().unwrap().zoom_range.is_some());
-
-    // Plain click in the main graph unselects the custom zoom.
+    // Plain click in the main graph clears focus and collapses the zoom panel back out.
     assert!(app.handle(UiEvent::MouseDown {
         x: gx + 20,
         y: gy,
@@ -2029,9 +2054,11 @@ fn draggable_dividers_brush_zoom_and_mtr_hop_selection() {
         button: MouseButton::Left,
     }));
     assert!(app.active_tab().unwrap().zoom_range.is_none());
+    assert!(app.layout.zoom_graph.is_empty());
+    assert_eq!(app.layout.stats.height, app.layout.body.height);
 
-    // Clicking row 0 in the MTR table selects hop 0; clicking again restores all hops.
-    let row0_x = app.layout.stats.x + 30;
+    // Clicking the numeric area of row 0 in the MTR table selects hop 0; clicking again restores all hops.
+    let row0_x = app.layout.stats.right() - 40;
     let row0_y =
         app.layout.stats.y + app.layout.metrics.margin + app.layout.metrics.table_header_h + 6;
     assert!(app.handle(UiEvent::MouseDown {
@@ -2118,12 +2145,13 @@ fn reset_button_restores_the_last_integer_span() {
     let mut canvas = Canvas::new(1, 1);
     app.draw(&mut canvas);
     assert!(app.tabs[0].view_cache.is_some());
-    assert!(app.tabs[0].zoom_view_cache.is_some());
+    assert!(app.tabs[0].zoom_view_cache.is_none());
     assert!(app.activate(Control::Span6h));
     app.tabs[0].view_span_ms = MAX_SPAN_MS;
     app.tabs[0].follow = false;
     app.tabs[0].view_end_ms = 2_000;
     app.tabs[0].zoom_range = Some((5_000, 7_000));
+    app.recompute_layout();
     app.draw(&mut canvas);
     assert!(app.tabs[0].view_cache.is_some());
     assert!(app.tabs[0].zoom_view_cache.is_some());
@@ -2156,19 +2184,24 @@ fn reset_button_restores_the_last_integer_span() {
 }
 
 #[test]
-fn zoomed_graph_reset_is_always_available_and_restores_the_live_tail() {
+fn zoomed_graph_reset_collapses_the_focus_panel_when_clicked() {
     let mut app = app_with_target("example.com");
     app.handle(UiEvent::Resize {
         width: 1280,
         height: 820,
     });
     assert!(
-        !app.layout.zoom_reset.is_empty(),
-        "the zoom header always lays out a Reset button"
+        app.layout.zoom_reset.is_empty(),
+        "zoom header is hidden before brushing a focus window"
     );
 
     app.tabs[0].zoom_span_ms = Some(10_000);
     app.tabs[0].zoom_range = Some((5_000, 7_000));
+    app.recompute_layout();
+    assert!(
+        !app.layout.zoom_reset.is_empty(),
+        "zoom header exposes Reset once a focus window is active"
+    );
     app.tabs[0].zoom_view_cache = Some(ViewCache {
         key: ViewKey {
             generation: 0,
@@ -2189,15 +2222,11 @@ fn zoomed_graph_reset_is_always_available_and_restores_the_live_tail() {
     assert_eq!(app.tabs[0].zoom_range, None);
     assert_eq!(app.tabs[0].zoom_span_ms, None);
     assert!(app.tabs[0].zoom_view_cache.is_none());
-
-    // Clicking it with no custom state is still a valid, harmless action.
-    assert!(app.handle(UiEvent::MouseDown {
-        x: reset.x + reset.width / 2,
-        y: reset.y + reset.height / 2,
-        button: MouseButton::Left,
-    }));
-    assert_eq!(app.tabs[0].zoom_range, None);
-    assert_eq!(app.tabs[0].zoom_span_ms, None);
+    assert!(
+        app.layout.zoom_graph.is_empty(),
+        "Reset collapses the zoom panel back out"
+    );
+    assert_eq!(app.layout.stats.height, app.layout.body.height);
 }
 
 #[test]
@@ -2229,33 +2258,25 @@ fn wheel_zoom_keeps_live_views_advancing() {
         "the live main graph keeps advancing after the wheel"
     );
 
+    // Brush a focus range to reveal the zoom pane, then wheel-zoom inside it.
+    app.apply_zoom_brush(data.x + 20, data.x + 200);
     let zoom = app.layout.zoom_data;
     assert!(zoom.width > 0 && zoom.height > 0);
+    let before = app.active_tab().unwrap().zoom_range.unwrap();
+    let before_span = before.1 - before.0;
     assert!(app.handle(UiEvent::Wheel {
         x: zoom.x + zoom.width / 2,
         y: zoom.y + zoom.height / 2,
-        delta: -1,
+        delta: 1,
     }));
-    {
-        let tab = app.active_tab().unwrap();
-        assert!(
-            tab.zoom_range.is_none(),
-            "wheel resizing the live tail must not create a fixed range"
-        );
-        assert!(tab.zoom_span_ms.is_some());
-        assert_eq!(tab.effective_zoom_range().1, 130_000);
-    }
+    let after = app.active_tab().unwrap().zoom_range.unwrap();
+    assert!(after.1 - after.0 < before_span);
 
     source.set_now(170_000);
     assert!(app.update());
     let tab = app.active_tab().unwrap();
     assert!(tab.follow);
     assert_eq!(tab.view_end_ms, 170_000);
-    assert_eq!(
-        tab.effective_zoom_range().1,
-        170_000,
-        "the live-tail graph keeps advancing after the wheel"
-    );
 }
 
 #[test]
@@ -2294,7 +2315,9 @@ fn arrow_keys_move_hop_focus_and_scroll_the_table_from_any_focus() {
     snapshot.now_unix_ms = 10_000;
     for ttl in 1..=40 {
         let mut hop = crate::model::HopSnapshot::empty(ttl);
-        hop.addr = Some(std::net::Ipv4Addr::new(192, 0, 2, ttl));
+        hop.addr = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 0, 2, ttl,
+        )));
         snapshot.hops.push(hop);
     }
     let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
@@ -2392,7 +2415,7 @@ fn perf_source(width: u32) -> PerfSource {
     let span = SpanPreset::Day7.span_ms();
     let mut snapshot = Snapshot::empty();
     snapshot.target = "perf.example".to_string();
-    snapshot.resolved = Some(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    snapshot.resolved = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)));
     snapshot.transport = "ICMP".to_string();
     snapshot.state = RunState::Live;
     snapshot.interval_ms = 1_000;
@@ -2406,7 +2429,9 @@ fn perf_source(width: u32) -> PerfSource {
     snapshot.hops = (1..=30)
         .map(|ttl| {
             let mut hop = HopSnapshot::empty(ttl);
-            hop.addr = Some(std::net::Ipv4Addr::new(192, 0, 2, ttl));
+            hop.addr = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                192, 0, 2, ttl,
+            )));
             hop.name = Some(format!("hop{ttl}.perf.example"));
             hop.sent = 604_800;
             hop.recv = 600_000;
@@ -2632,4 +2657,260 @@ fn clamp_zoom_to_view_preserves_span_at_left_edge() {
     let (t0, t1) = clamp_zoom_to_view(&tab, 30_000, 900_000);
     assert_eq!(t0, 1_000_000);
     assert_eq!(t1, 1_030_000);
+}
+
+#[test]
+fn fresh_launcher_allows_first_click_titlebar_drag_while_input_is_focused() {
+    let (factory, _stops) = counting_factory(false);
+    let mut app = UiApp::empty(UiOptions::default(), Some(factory));
+    app.handle(UiEvent::Resize {
+        width: 1280,
+        height: 820,
+    });
+    assert!(
+        app.input_active,
+        "fresh launcher must start with host input focused"
+    );
+    let empty_x = app.layout.tab_bar.x + 80;
+    let empty_y = app.layout.tab_bar.y + app.layout.tab_bar.height / 2;
+    assert!(
+        app.is_draggable_caption(empty_x, empty_y),
+        "empty titlebar space must be draggable on 1st click even while host input is focused"
+    );
+
+    // Overlays still block caption hits so clicking the top bar dismisses them.
+    app.settings_open = true;
+    assert!(!app.is_draggable_caption(empty_x, empty_y));
+    app.settings_open = false;
+    app.help_open = true;
+    assert!(!app.is_draggable_caption(empty_x, empty_y));
+}
+
+#[test]
+fn header_packet_size_and_dscp_pills_sit_left_of_interval_and_edit_cleanly() {
+    let mut snapshot = snapshot_with_hops(2);
+    snapshot.interval_ms = 1_000;
+    let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
+    app.handle(UiEvent::Resize {
+        width: 1280,
+        height: 820,
+    });
+    let mut canvas = Canvas::new(1, 1);
+    app.draw(&mut canvas);
+
+    let size_rect = app.layout.header_packet_size_rect(app.font_px);
+    let dscp_rect = app.layout.header_dscp_rect(app.font_px);
+    let up_rect = app.layout.header_interval_up_rect(app.font_px);
+    assert!(!size_rect.is_empty());
+    assert!(!dscp_rect.is_empty());
+    assert!(size_rect.right() <= dscp_rect.x);
+    assert!(dscp_rect.right() <= up_rect.x);
+    assert!(!app.is_draggable_caption(size_rect.x + 4, size_rect.y + 4));
+    assert!(!app.is_draggable_caption(dscp_rect.x + 4, dscp_rect.y + 4));
+
+    // Wheel stepping walks the preset ladders.
+    assert!(app.handle(UiEvent::Wheel {
+        x: size_rect.x + 4,
+        y: size_rect.y + 4,
+        delta: 1,
+    }));
+    assert_eq!(app.tabs[0].effective_packet_size(), 32);
+    assert!(app.handle(UiEvent::Wheel {
+        x: dscp_rect.x + 4,
+        y: dscp_rect.y + 4,
+        delta: 1,
+    }));
+    assert_eq!(app.tabs[0].effective_dscp(), 8);
+
+    // Inline typing commits clamped values on Enter.
+    assert!(app.handle(UiEvent::MouseDown {
+        x: size_rect.x + 4,
+        y: size_rect.y + 4,
+        button: MouseButton::Left,
+    }));
+    assert!(app.size_input_active);
+    app.size_input.clear();
+    for ch in ['5', '1', '2'] {
+        assert!(app.handle(UiEvent::Key { key: Key::Char(ch) }));
+    }
+    assert!(app.handle(UiEvent::Key { key: Key::Enter }));
+    assert!(!app.size_input_active);
+    assert_eq!(app.tabs[0].effective_packet_size(), 512);
+
+    assert!(app.handle(UiEvent::MouseDown {
+        x: dscp_rect.x + 4,
+        y: dscp_rect.y + 4,
+        button: MouseButton::Left,
+    }));
+    assert!(app.dscp_input_active);
+    app.dscp_input.clear();
+    for ch in ['4', '6'] {
+        assert!(app.handle(UiEvent::Key { key: Key::Char(ch) }));
+    }
+    assert!(app.handle(UiEvent::Key { key: Key::Enter }));
+    assert!(!app.dscp_input_active);
+    assert_eq!(app.tabs[0].effective_dscp(), 46);
+}
+
+#[test]
+fn settings_ip_protocol_dropdown_sits_above_language_and_switches_protocol() {
+    let mut app = app_with_target("example.com");
+    app.handle(UiEvent::Resize {
+        width: 1280,
+        height: 820,
+    });
+    assert_eq!(app.ip_version, crate::config::IpVersion::Auto);
+
+    let geometry = app.tab_bar_geometry();
+    assert!(app.handle(UiEvent::MouseDown {
+        x: geometry.settings.x + 4,
+        y: geometry.settings.y + 4,
+        button: MouseButton::Left,
+    }));
+    assert!(app.settings_open);
+
+    let popover = app.settings_popover();
+    assert!(
+        popover.ip_version_button.bottom() <= popover.language_button.y,
+        "IP protocol dropdown must sit directly above Language"
+    );
+
+    // Open IP protocol menu and select IPv6 (index 2).
+    assert!(app.handle(UiEvent::MouseDown {
+        x: popover.ip_version_button.x + 6,
+        y: popover.ip_version_button.y + 6,
+        button: MouseButton::Left,
+    }));
+    assert!(app.ip_menu_open);
+    let mut canvas = Canvas::new(1280, 820);
+    app.draw(&mut canvas);
+
+    let v6_rect = popover.ip_version_options[2];
+    assert!(app.handle(UiEvent::MouseDown {
+        x: v6_rect.x + 6,
+        y: v6_rect.y + 6,
+        button: MouseButton::Left,
+    }));
+    assert!(!app.ip_menu_open);
+    assert_eq!(app.ip_version, crate::config::IpVersion::V6);
+
+    // Host input accepts ':' for IPv6 literals.
+    let (factory, _stops) = counting_factory(false);
+    let mut launcher = UiApp::empty(UiOptions::default(), Some(factory));
+    for ch in "2001:db8::1".chars() {
+        assert!(launcher.handle(UiEvent::Key { key: Key::Char(ch) }));
+    }
+    assert_eq!(launcher.input, "2001:db8::1");
+    assert!(launcher.input_error.is_none());
+}
+
+#[test]
+fn click_to_copy_ip_ptr_asn_and_right_click_context_menu_work_in_both_table_views() {
+    let mut snapshot = snapshot_with_hops(2);
+    snapshot.hops[0].name = Some("gw.example.net".to_string());
+    snapshot.hops[0].asn = Some(64512);
+    snapshot.hops[1].name = Some("target.example.net".to_string());
+    snapshot.hops[1].asn = Some(13335);
+
+    let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
+    app.handle(UiEvent::Resize {
+        width: 1280,
+        height: 820,
+    });
+    let mut canvas = Canvas::new(1, 1);
+    app.draw(&mut canvas);
+    let initial_selected = app.tabs[0].selected_hop;
+
+    // Mini-MTR: click IP, PTR, and ASN lines on row 0.
+    let s = font::ui_scale(app.font_px);
+    let line_h = font::line_height(app.font_px) as i32;
+    let rows_top = app.layout.stats.y + app.layout.metrics.table_header_h;
+    let row_h = table::data_row_height(&app.layout);
+    let stack_h = 3 * line_h + 2 * s;
+    let line1_y = rows_top + ((row_h - stack_h).max(0)) / 2;
+    let line2_y = line1_y + line_h + s;
+    let line3_y = line2_y + line_h + s;
+    let click_x = app.layout.stats.x + 36 * s;
+
+    assert!(app.handle(UiEvent::MouseDown {
+        x: click_x,
+        y: line1_y + 2,
+        button: MouseButton::Left,
+    }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("192.0.2.1"));
+    assert!(app.copy_flash.is_some());
+    assert_eq!(
+        app.tabs[0].selected_hop, initial_selected,
+        "copying IP must not toggle hop selection"
+    );
+    // Draw with copy_flash active so the visual highlight halo path is exercised.
+    app.draw(&mut canvas);
+
+    assert!(app.handle(UiEvent::MouseDown {
+        x: click_x,
+        y: line2_y + 2,
+        button: MouseButton::Left,
+    }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("gw.example.net"));
+
+    assert!(app.handle(UiEvent::MouseDown {
+        x: click_x,
+        y: line3_y + 2,
+        button: MouseButton::Left,
+    }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("64512"));
+
+    // Right-click opens hop context menu; Copy full MTR table works and closes menu.
+    assert!(app.handle(UiEvent::MouseDown {
+        x: app.layout.stats.x + 60,
+        y: rows_top + 10,
+        button: MouseButton::Right,
+    }));
+    assert!(app.context_menu.is_some());
+    app.draw(&mut canvas);
+    let menu = app.context_menu.clone().unwrap();
+    app.execute_context_action(&menu, table::ContextAction::CopyTable);
+    let table_text = app.take_clipboard_text().expect("table copied");
+    assert!(table_text.contains("192.0.2.1"));
+    assert!(table_text.contains("gw.example.net"));
+    assert!(table_text.contains("AS64512"));
+    assert!(app.handle(UiEvent::Key { key: Key::Escape }));
+    assert!(app.context_menu.is_none());
+
+    // Switch to full-MTR view and verify click-to-copy works there too.
+    app.tabs[0].mtr_only = true;
+    app.recompute_layout();
+    app.draw(&mut canvas);
+    let mtr_row_y = app.layout.stats.y + app.layout.metrics.table_header_h + 6;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: app.layout.stats.x + 50,
+        y: mtr_row_y,
+        button: MouseButton::Left,
+    }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("192.0.2.1"));
+    assert!(app.copy_flash.is_some());
+    app.draw(&mut canvas);
+
+    // WHOIS modal renders, copies all lines, and closes on Escape.
+    app.whois = Some(table::WhoisModalState {
+        ip: "192.0.2.1".parse().unwrap(),
+        server: "whois.iana.org".to_string(),
+        loading: false,
+        lines: vec!["NetName: TEST-NET-1".to_string(), "OrgId: IANA".to_string()],
+        is_error: false,
+        scroll: 0,
+    });
+    app.draw(&mut canvas);
+    let (_, copy_btn, _, _) = table::whois_modal_rects(&app.layout, app.font_px, app.lang);
+    assert!(app.handle(UiEvent::MouseDown {
+        x: copy_btn.x + 4,
+        y: copy_btn.y + 4,
+        button: MouseButton::Left,
+    }));
+    assert_eq!(
+        app.take_clipboard_text().as_deref(),
+        Some("NetName: TEST-NET-1\nOrgId: IANA")
+    );
+    assert!(app.handle(UiEvent::Key { key: Key::Escape }));
+    assert!(app.whois.is_none());
 }

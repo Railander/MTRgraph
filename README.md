@@ -23,12 +23,13 @@ Continuously probe every hop to up to eight hosts and inspect latency, packet lo
 
 ## Highlights
 
-- **Per-hop timeline graphs** — Live latency waveforms, red loss bands spanning between replies, dashed route-change markers, and a synchronized live detail zoom view (`ZOOM`) alongside the main timeline.
-- **Classic MTR table & ECMP support** — Live statistics (`Sent`, `LostP`, `Lost%`, `Avg`, `Min`, `Max`, `StDev`, `Jitter`) with reverse DNS and origin ASN lookup. Multipath (ECMP) hops keep a stable primary address with a hoverable `+N` alternate counter, and the full-window **MTR** view stacks every responder on its own row like `mtr`.
-- **Multi-host tabs** — Run up to eight independent targets in one process with drag-to-reorder tabs, per-tab sampling intervals, per-tab MTR toggle, and per-tab zoom/scrollback state.
+- **Per-hop timeline graphs & focus-window stats** — Live latency waveforms, red loss bands spanning between replies, dashed route-change markers, and an on-demand focus zoom pane (`ZOOM`) that opens when you drag-select a region on the main graph and recalculates the MTR table strictly over that brushed window (`FOCUS`). When no focus region is selected, the zoom pane collapses completely so the mini-MTR table gets the full height.
+- **Classic MTR table, ECMP, click-to-copy & WHOIS** — Live statistics (`Sent`, `LostP`, `Lost%`, `Avg`, `Min`, `Max`, `StDev`, `Jitter`) with reverse DNS and origin ASN lookup. Click any IP, PTR, or ASN in either the mini-MTR or full-MTR view to copy it to the clipboard with a brief highlight pulse; right-click any hop row for copy/export actions or an inline WHOIS lookup. Multipath (ECMP) hops keep a stable primary address with a hoverable `+N` alternate counter, and the full-window **MTR** view stacks every responder on its own row like `mtr`.
+- **Dual-stack IPv4 & IPv6 + configurable probe payload & DSCP** — Full unprivileged IPv4 and IPv6 probing (`Auto`, `IPv4`, or `IPv6` in Settings or `--ip-version`), inline header controls for ICMP payload size (`16–1472 B`) and DSCP/ToS (`0–63`) alongside the sampling interval.
+- **Multi-host tabs** — Run up to eight independent targets in one process with drag-to-reorder tabs, per-tab sampling intervals, packet size, DSCP, MTR toggle, and zoom/scrollback state.
 - **Up to 7 days in RAM, zero disk writes by default** — Packed in-memory ring (`16 + 2 × max_hops` bytes per tick, hard-capped at 96 MiB per host). Scroll back and zoom from 1 minute to 7 days with exact hover readouts.
 - **Opt-in append-only `.mtrg` recordings** — Pass `--history <path>` to record CRC-32–protected blocks that survive crashes and reopen read-only via `--replay` without sending a single packet.
-- **Unprivileged on Windows & Linux** — Uses Win32 `IcmpSendEcho` on Windows (no admin, no UAC, no driver, no service, no raw sockets) and unprivileged `SOCK_DGRAM` ICMP sockets on Linux.
+- **Unprivileged on Windows & Linux** — Uses Win32 `IcmpSendEcho` / `Icmp6SendEcho2` on Windows (no admin, no UAC, no driver, no service, no raw sockets) and unprivileged `SOCK_DGRAM` ICMP/ICMPv6 ping sockets on Linux.
 - **Zero third-party crates** — Empty `[dependencies]`, no `build.rs`, no proc macros, and a pure software renderer with embedded vector glyph outlines (ASCII + Brazilian Portuguese).
 - **Dark & light themes, EN & PT-BR** — Dark mode by default, first-class light mode, English and Brazilian Portuguese UI, integer UI scaling (`1×` / `2×`), and headless CLI mode for servers and automation.
 
@@ -74,14 +75,17 @@ mtrg --demo                                               # Deterministic 12-hop
 | Input | Action |
 |---|---|
 | **Wheel (main graph)** | Zoom timeline (`1.25×`); live views stay pinned to now, panned views zoom around the cursor |
-| **Wheel (zoomed graph)** | Resize the live detail window without pausing |
-| **Left-drag (main graph)** | Brush-select a range for the zoomed graph; plain click clears custom zoom |
+| **Wheel (zoomed graph)** | Zoom around the cursor inside the active focus window |
+| **Left-drag (main graph)** | Brush-select a focus region (opens the zoom pane and updates table stats to that window); plain click or `Reset` collapses it back out |
 | **Right-drag (main graph)** | Pan through scrollback history (panning back to the right edge resumes live follow) |
+| **Click IP / PTR / ASN** | Copy that cell's value to the clipboard with a brief highlight halo (works in both mini-MTR and full-MTR views) |
 | **Click table row** | Focus a single hop's full latency scale; click again to return to all hops |
+| **Right-click table row** | Open hop context menu (Copy IP/PTR/ASN/row/full table, WHOIS lookup, Focus/Show all hops) |
+| **Packet size & DSCP pills** | Click to type or scroll the mouse wheel over `[16 B]` / `[DSCP 0]` left of the interval arrows |
 | **Drag pane dividers** | Resize graph/table splits (intersection drags both axes at once) |
 | **Drag tab** | Reorder tabs in the strip |
 | **MTR button** | Toggle full-window classic MTR table for the active tab |
-| **Sliders icon** | Open settings (font size `8–32 px`, UI scale, dark/light theme, language, restore defaults) |
+| **Sliders icon** | Open settings (font size `8–32 px`, UI scale, dark/light theme, IP protocol `Auto/IPv4/IPv6`, language, restore defaults) |
 
 ---
 
@@ -92,6 +96,9 @@ mtrg --demo                                               # Deterministic 12-hop
 | `--interval-ms <100..10000>` | Sampling interval in ms (default `1000`) |
 | `--timeout-ms <50..10000>` | Probe timeout in ms (default `min(1000, interval)`) |
 | `--max-hops <1..64>` | Maximum TTL to probe (default `30`) |
+| `--packet-size <16..1472>` | ICMP echo payload size in bytes (default `16`) |
+| `--dscp <0..63>` | IP DSCP value encoded into `IP_TOS` / `IPV6_TCLASS` (default `0`) |
+| `--ip-version <auto\|ipv4\|ipv6>` | Preferred IP protocol family (default `auto`) |
 | `--retain-hours <1..168>` | In-memory scrollback retention in hours (default `168` / 7 days) |
 | `--history <PATH>` | Record the initial tab to a new `.mtrg` file (create-new; never overwrites) |
 | `--no-save` | Explicitly force memory-only mode (the default) |
@@ -182,18 +189,18 @@ Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` a
 
 ## Privacy & Safety
 
-- **Minimal network footprint** — Sends only ICMP echo requests to your chosen targets, standard forward/reverse DNS queries, and (for public router IPs only) origin-ASN DNS TXT queries to Team Cymru (`origin.asn.cymru.com`). Pass `--no-rdns` to disable both PTR and ASN lookups. No listening sockets, no telemetry, no update checks, no cloud sync.
-- **Unprivileged by design** — Windows uses `iphlpapi.dll` (`IcmpSendEcho`); Linux uses unprivileged `SOCK_DGRAM` ICMP sockets (`net.ipv4.ping_group_range`). Never uses raw sockets, `setuid`, capabilities, or UAC.
+- **Minimal network footprint** — Sends only ICMP/ICMPv6 echo requests to your chosen targets, standard forward/reverse DNS queries, origin-ASN DNS TXT queries to Team Cymru (`origin.asn.cymru.com` / `origin6.asn.cymru.com`) for public router IPs only, and on-demand TCP:43 WHOIS lookups only when explicitly clicked. Pass `--no-rdns` to disable both PTR and ASN lookups. No listening sockets, no telemetry, no update checks, no cloud sync.
+- **Unprivileged by design** — Windows uses `iphlpapi.dll` (`IcmpSendEcho` / `Icmp6SendEcho2`); Linux uses unprivileged `SOCK_DGRAM` ICMP/ICMPv6 sockets (`net.ipv4.ping_group_range`). Never uses raw sockets, `setuid`, capabilities, or UAC.
 - **Quarantined `unsafe`** — `#![deny(unsafe_code)]` at both crate roots. `unsafe` is permitted only in five OS-boundary modules (`src/probe/{linux,windows}.rs`, `src/platform/{win32,x11,sys}.rs`), each with `SAFETY:` invariants enforced by `scripts/check-unsafe.sh`.
 
 ---
 
 ## Limitations
 
-- **IPv4 and ICMP echo only** (no IPv6, TCP, or UDP probes).
+- **ICMP/ICMPv6 echo only** (no TCP or UDP probes).
 - **0.1 ms RTT granularity** (values are tracked in tenths of a millisecond, saturating at `6553.4 ms`).
 - **Up to 8 tabs per process**; launch multiple instances if you need more hosts.
-- **ASCII hostnames only** in the GUI host entry field (max 253 bytes; no IME or window drag-and-drop).
+- **ASCII hostnames/IPs only** in the GUI host entry field (max 253 bytes; no IME or window drag-and-drop).
 - **Intermediate router ICMP rate-limiting** can show loss on a hop while the destination is unaffected; always read the target row/lane for end-to-end reachability.
 
 ---

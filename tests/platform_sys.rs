@@ -75,7 +75,7 @@ fn local_time_tracks_minute_rollovers() {
 fn reverse_dns_is_display_safe() {
     // The lookup is synchronous (bounded by the dedicated PTR worker in the
     // core), so there is no per-call deadline to assert here.
-    let result = reverse_dns(Ipv4Addr::LOCALHOST);
+    let result = reverse_dns(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
     if let Some(name) = result {
         assert!(!name.is_empty());
         assert!(name.chars().count() <= 255);

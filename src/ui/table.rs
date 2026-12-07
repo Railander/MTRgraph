@@ -4,9 +4,11 @@
 //! are formatted into fixed-size stack buffers; the render path performs no
 //! heap allocation.
 
+use std::net::IpAddr;
+
 use crate::cli;
 use crate::i18n::{self, Lang, Text};
-use crate::model::{HopSnapshot, Snapshot};
+use crate::model::{HopSnapshot, Snapshot, WindowHopStats};
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::font::{self, TextBuf};
 use crate::ui::theme::{Theme, blend};
@@ -34,6 +36,183 @@ pub(crate) enum TableTooltip {
     Ptr(usize),
     /// The `+N` multipath marker at this hop.
     Ecmp(usize),
+}
+
+/// Which identity field of a hop row was clicked for copy-to-clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyField {
+    /// Responder IP address.
+    Ip,
+    /// Reverse-DNS hostname.
+    Ptr,
+    /// Origin ASN.
+    Asn,
+}
+
+/// Active brief visual highlight around a copied IP / PTR / ASN cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyFlash {
+    /// Zero-based hop index in `snapshot.hops`.
+    pub(crate) hop_index: usize,
+    /// 0 = primary responder, 1.. = stacked ECMP alternate row in full-MTR view.
+    pub(crate) responder: usize,
+    /// Which identity field is flashing.
+    pub(crate) field: CopyField,
+    /// Remaining highlight intensity (`0..=255`).
+    pub(crate) alpha: u8,
+}
+
+/// Result of clicking a copyable IP / PTR / ASN cell in mini-MTR or full-MTR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CellCopyHit {
+    /// Zero-based hop index.
+    pub(crate) hop_index: usize,
+    /// 0 = primary responder, 1.. = ECMP alternate.
+    pub(crate) responder: usize,
+    /// Clicked field.
+    pub(crate) field: CopyField,
+    /// Exact text to place in the clipboard.
+    pub(crate) text: String,
+}
+
+/// One action in the hop right-click context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextAction {
+    CopyIp,
+    CopyPtr,
+    CopyAsn,
+    CopyRow,
+    CopyTable,
+    Whois,
+    ToggleFocus,
+}
+
+/// Open hop right-click context menu state.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextMenuState {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) hop_index: usize,
+    pub(crate) responder: usize,
+    pub(crate) ip: Option<IpAddr>,
+    pub(crate) ptr: Option<String>,
+    pub(crate) asn: Option<u32>,
+    pub(crate) is_focused: bool,
+}
+
+/// Open WHOIS modal state.
+#[derive(Clone, Debug)]
+pub(crate) struct WhoisModalState {
+    pub(crate) ip: IpAddr,
+    pub(crate) server: String,
+    pub(crate) loading: bool,
+    pub(crate) lines: Vec<String>,
+    pub(crate) is_error: bool,
+    pub(crate) scroll: usize,
+}
+
+#[derive(Clone, Copy)]
+struct HopMetrics {
+    sent: u64,
+    recv: u64,
+    loss_pct: f32,
+    avg_ms: Option<f32>,
+    min_ms: Option<f32>,
+    max_ms: Option<f32>,
+    stddev_ms: Option<f32>,
+    jitter_ms: Option<f32>,
+}
+
+fn effective_hop_metrics(hop: &HopSnapshot, focus: Option<&[WindowHopStats]>) -> HopMetrics {
+    if let Some(window) = focus {
+        let slot = usize::from(hop.ttl.saturating_sub(1));
+        if let Some(w) = window.get(slot).filter(|w| w.ttl == hop.ttl) {
+            return HopMetrics {
+                sent: w.sent,
+                recv: w.recv,
+                loss_pct: w.loss_pct,
+                avg_ms: w.avg_ms,
+                min_ms: w.min_ms,
+                max_ms: w.max_ms,
+                stddev_ms: w.stddev_ms,
+                jitter_ms: w.jitter_ms,
+            };
+        }
+        return HopMetrics {
+            sent: 0,
+            recv: 0,
+            loss_pct: 0.0,
+            avg_ms: None,
+            min_ms: None,
+            max_ms: None,
+            stddev_ms: None,
+            jitter_ms: None,
+        };
+    }
+    HopMetrics {
+        sent: hop.sent,
+        recv: hop.recv,
+        loss_pct: hop.loss_pct,
+        avg_ms: hop.avg_ms,
+        min_ms: hop.min_ms,
+        max_ms: hop.max_ms,
+        stddev_ms: hop.stddev_ms,
+        jitter_ms: hop.jitter_ms,
+    }
+}
+
+fn draw_copy_flash_halo(canvas: &mut Canvas, theme: &Theme, rect: Rect, scale: u32, alpha: u8) {
+    if alpha == 0 || rect.is_empty() {
+        return;
+    }
+    let s = font::ui_scale(scale);
+    let pad_x = 4 * s;
+    let pad_y = 2 * s;
+    let pill = Rect::new(
+        rect.x - pad_x,
+        rect.y - pad_y,
+        rect.width + 2 * pad_x,
+        rect.height + 2 * pad_y,
+    );
+    let outer = Rect::new(
+        pill.x - s,
+        pill.y - s,
+        pill.width + 2 * s,
+        pill.height + 2 * s,
+    );
+    let radius = 3 * s;
+    canvas.fill_rounded_rect_alpha(outer, radius + s, theme.accent, alpha / 5);
+    canvas.fill_rounded_rect_alpha(pill, radius, theme.accent, alpha / 3);
+    let border = blend(theme.accent, theme.panel, u32::from((255 - alpha) / 16));
+    canvas.outline_rounded_rect(pill, radius, border);
+}
+
+fn draw_focus_header_badge(
+    canvas: &mut Canvas,
+    theme: &Theme,
+    right_x: i32,
+    header_y: i32,
+    header_h: i32,
+    scale: u32,
+    lang: Lang,
+) {
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let label = i18n::FOCUS_BADGE.get(lang);
+    let badge_w = font::text_width(label, scale) as i32 + 8 * s;
+    let badge_h = (line_h + 2 * s).min(header_h.saturating_sub(2 * s)).max(1);
+    let x = right_x - badge_w - 4 * s;
+    let y = header_y + (header_h - badge_h) / 2;
+    let rect = Rect::new(x, y, badge_w, badge_h);
+    canvas.fill_rounded_rect(rect, 2 * s, theme.button_active);
+    canvas.outline_rounded_rect(rect, 2 * s, theme.accent);
+    canvas.text(
+        rect.x + 4 * s,
+        rect.y + (rect.height - line_h) / 2,
+        label,
+        theme.accent,
+        scale,
+    );
 }
 
 /// Left/top position for `text_w` inside a `width`-wide cell at `x`.
@@ -410,57 +589,15 @@ fn draw_empty_table(
     (0, None)
 }
 
-/// Draw the statistics table, returning `(clamped_offset, hovered_clipped_ptr)`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_table(
-    canvas: &mut Canvas,
-    theme: &Theme,
-    layout: &Layout,
-    scale: u32,
+/// Compute column widths for the mini-MTR (split) table.
+fn mini_column_widths(
     snapshot: &Snapshot,
-    offset: usize,
-    selected: Option<usize>,
-    hovered: Option<usize>,
-    pointer: Option<(i32, i32)>,
+    focus_stats: Option<&[WindowHopStats]>,
+    inner_w: i32,
+    scale: u32,
     lang: Lang,
-) -> (usize, Option<TableTooltip>) {
-    let panel = layout.stats;
-    if panel.is_empty() {
-        return (0, None);
-    }
-    if layout.mtr_only {
-        return draw_mtr_table(
-            canvas, theme, layout, scale, snapshot, offset, selected, hovered, pointer, lang,
-        );
-    }
-    canvas.fill(panel, theme.panel);
+) -> ([i32; COLUMN_COUNT], i32) {
     let s = font::ui_scale(scale);
-    let line_h = font::line_height(scale) as i32;
-    let top = panel.y;
-    let inner_x = panel.x + s;
-    let header_h = layout.metrics.table_header_h;
-    let row_h = data_row_height(layout);
-    let rows_top = top + header_h;
-    let avail_h = (panel.bottom() - rows_top).max(0);
-    let visible = (avail_h / row_h).max(0) as usize;
-    let draw_rows = if avail_h > 0 {
-        ((avail_h + row_h - 1) / row_h) as usize
-    } else {
-        0
-    };
-    let count = snapshot.hops.len();
-    let max_offset = count.saturating_sub(visible);
-    let offset = offset.min(max_offset);
-    let scrollbar_w = if max_offset > 0 { 8 * s } else { 0 };
-    let inner_w = (panel.width - s - scrollbar_w - 2 * s).max(0);
-    let block_w = inner_w + 2 * s;
-
-    if count == 0 {
-        return draw_empty_table(canvas, theme, layout, scale, snapshot, lang);
-    }
-
-    // Dynamic column widths: 9 columns with IP, PTR, and ASN stacked vertically
-    // inside the "IP, PTR, ASN" column.
     let headings = table_headings();
     let col_gap = 8 * s;
     let ttl_prefix_w = font::text_width("99", scale) as i32 + 6 * s;
@@ -470,6 +607,7 @@ pub(crate) fn draw_table(
     }
     let mut buffer = TextBuf::<128>::new();
     for hop in &snapshot.hops {
+        let metrics = effective_hop_metrics(hop, focus_stats);
         let ip_w = {
             buffer.clear();
             write_hop_ip(&mut buffer, hop);
@@ -487,22 +625,22 @@ pub(crate) fn draw_table(
         });
         text_need[0] = text_need[0].max(ttl_prefix_w + ip_w.max(ptr_w).max(asn_w));
 
-        let text = buffer.u64(hop.sent);
+        let text = buffer.u64(metrics.sent);
         text_need[1] = text_need[1].max(font::text_width(text, scale) as i32);
-        let lost_packets = hop.sent.saturating_sub(hop.recv);
+        let lost_packets = metrics.sent.saturating_sub(metrics.recv);
         let text = buffer.u64(lost_packets);
         text_need[2] = text_need[2].max(font::text_width(text, scale) as i32);
-        let text = buffer.one_decimal(hop.loss_pct.clamp(0.0, 100.0));
+        let text = buffer.one_decimal(metrics.loss_pct.clamp(0.0, 100.0));
         text_need[3] = text_need[3].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_one_decimal(hop.avg_ms);
+        let text = buffer.optional_one_decimal(metrics.avg_ms);
         text_need[4] = text_need[4].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_one_decimal(hop.min_ms);
+        let text = buffer.optional_one_decimal(metrics.min_ms);
         text_need[5] = text_need[5].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_one_decimal(hop.max_ms);
+        let text = buffer.optional_one_decimal(metrics.max_ms);
         text_need[6] = text_need[6].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_one_decimal(hop.stddev_ms);
+        let text = buffer.optional_one_decimal(metrics.stddev_ms);
         text_need[7] = text_need[7].max(font::text_width(text, scale) as i32);
-        let text = buffer.optional_one_decimal(hop.jitter_ms);
+        let text = buffer.optional_one_decimal(metrics.jitter_ms);
         text_need[8] = text_need[8].max(font::text_width(text, scale) as i32);
     }
 
@@ -514,11 +652,8 @@ pub(crate) fn draw_table(
     let mut widths = [0_i32; COLUMN_COUNT];
     if need_sum <= inner_w {
         widths = need;
-        // Give all leftover horizontal space to the IP, PTR, ASN column.
         widths[0] += inner_w - need_sum;
     } else {
-        // Compress only the flexible IP, PTR, ASN column first so every numeric
-        // column and header stays 100% unclipped.
         let non_id_sum: i32 = need_sum - need[0];
         let min_id = (130 * s).min(need[0]);
         if non_id_sum + min_id <= inner_w {
@@ -549,6 +684,73 @@ pub(crate) fn draw_table(
             }
         }
     }
+    (widths, ttl_prefix_w)
+}
+
+/// Draw the statistics table, returning `(clamped_offset, hovered_clipped_ptr)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_table(
+    canvas: &mut Canvas,
+    theme: &Theme,
+    layout: &Layout,
+    scale: u32,
+    snapshot: &Snapshot,
+    focus_stats: Option<&[WindowHopStats]>,
+    copy_flash: Option<CopyFlash>,
+    offset: usize,
+    selected: Option<usize>,
+    hovered: Option<usize>,
+    pointer: Option<(i32, i32)>,
+    lang: Lang,
+) -> (usize, Option<TableTooltip>) {
+    let panel = layout.stats;
+    if panel.is_empty() {
+        return (0, None);
+    }
+    if layout.mtr_only {
+        return draw_mtr_table(
+            canvas,
+            theme,
+            layout,
+            scale,
+            snapshot,
+            focus_stats,
+            copy_flash,
+            offset,
+            selected,
+            hovered,
+            pointer,
+            lang,
+        );
+    }
+    canvas.fill(panel, theme.panel);
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let top = panel.y;
+    let inner_x = panel.x + s;
+    let header_h = layout.metrics.table_header_h;
+    let row_h = data_row_height(layout);
+    let rows_top = top + header_h;
+    let avail_h = (panel.bottom() - rows_top).max(0);
+    let visible = (avail_h / row_h).max(0) as usize;
+    let draw_rows = if avail_h > 0 {
+        ((avail_h + row_h - 1) / row_h) as usize
+    } else {
+        0
+    };
+    let count = snapshot.hops.len();
+    let max_offset = count.saturating_sub(visible);
+    let offset = offset.min(max_offset);
+    let scrollbar_w = if max_offset > 0 { 8 * s } else { 0 };
+    let inner_w = (panel.width - s - scrollbar_w - 2 * s).max(0);
+    let block_w = inner_w + 2 * s;
+
+    if count == 0 {
+        return draw_empty_table(canvas, theme, layout, scale, snapshot, lang);
+    }
+
+    let headings = table_headings();
+    let (widths, ttl_prefix_w) = mini_column_widths(snapshot, focus_stats, inner_w, scale, lang);
 
     let header_rect = Rect::new(inner_x, top, block_w, header_h);
     canvas.fill(header_rect, theme.panel_alt);
@@ -574,6 +776,9 @@ pub(crate) fn draw_table(
             scale,
             room as u32,
         );
+        if index == 0 && focus_stats.is_some() && width > text_w + 56 * s {
+            draw_focus_header_badge(canvas, theme, x + width, top, header_h, scale, lang);
+        }
         x += width;
     }
 
@@ -644,7 +849,7 @@ pub(crate) fn draw_table(
 
         let content_x = x + ttl_prefix_w;
         let id_room = (id_col_w - ttl_prefix_w - 2 * s).max(1);
-        let mut ip_buf = TextBuf::<40>::new();
+        let mut ip_buf = TextBuf::<56>::new();
         write_hop_ip(&mut ip_buf, hop);
         let ip_text = ip_buf.as_str();
         let ip_w = font::text_width(ip_text, scale) as i32;
@@ -657,6 +862,23 @@ pub(crate) fn draw_table(
                     table_tooltip = Some(TableTooltip::Ecmp(index));
                 }
             }
+        }
+        if let (Some(flash), Some(addr)) = (
+            copy_flash
+                .filter(|f| f.hop_index == index && f.responder == 0 && f.field == CopyField::Ip),
+            hop.addr,
+        ) {
+            use std::fmt::Write as _;
+            let mut addr_only = TextBuf::<48>::new();
+            let _ = write!(addr_only, "{addr}");
+            let w = (font::text_width(addr_only.as_str(), scale) as i32).min(id_room);
+            draw_copy_flash_halo(
+                canvas,
+                theme,
+                Rect::new(content_x, line1_y, w, line_h),
+                scale,
+                flash.alpha,
+            );
         }
         canvas.text_fit(
             content_x,
@@ -673,6 +895,18 @@ pub(crate) fn draw_table(
         if line2_y + line_h <= row_rect.bottom() {
             match hop.name.as_deref() {
                 Some(ptr) => {
+                    if let Some(flash) = copy_flash.filter(|f| {
+                        f.hop_index == index && f.responder == 0 && f.field == CopyField::Ptr
+                    }) {
+                        let w = (font::text_width(ptr, scale) as i32).min(id_room);
+                        draw_copy_flash_halo(
+                            canvas,
+                            theme,
+                            Rect::new(content_x, line2_y, w, line_h),
+                            scale,
+                            flash.alpha,
+                        );
+                    }
                     canvas.text_fit(content_x, line2_y, ptr, theme.muted, scale, id_room as u32);
                     if font::text_width(ptr, scale) as i32 > id_room {
                         let ptr_rect = Rect::new(content_x, line2_y, id_room, line_h);
@@ -700,6 +934,18 @@ pub(crate) fn draw_table(
                 use std::fmt::Write as _;
                 let mut asn_buf = TextBuf::<16>::new();
                 let _ = write!(asn_buf, "{asn}");
+                if let Some(flash) = copy_flash.filter(|f| {
+                    f.hop_index == index && f.responder == 0 && f.field == CopyField::Asn
+                }) {
+                    let w = (font::text_width(asn_buf.as_str(), scale) as i32).min(id_room);
+                    draw_copy_flash_halo(
+                        canvas,
+                        theme,
+                        Rect::new(content_x, line3_y, w, line_h),
+                        scale,
+                        flash.alpha,
+                    );
+                }
                 canvas.text_fit(
                     content_x,
                     line3_y,
@@ -721,6 +967,7 @@ pub(crate) fn draw_table(
         }
         x += id_col_w;
 
+        let metrics = effective_hop_metrics(hop, focus_stats);
         let mut sent = TextBuf::<24>::new();
         let mut lost_p = TextBuf::<24>::new();
         let mut loss = TextBuf::<24>::new();
@@ -729,29 +976,29 @@ pub(crate) fn draw_table(
         let mut max = TextBuf::<24>::new();
         let mut stddev = TextBuf::<24>::new();
         let mut jitter = TextBuf::<24>::new();
-        let lost_packets = hop.sent.saturating_sub(hop.recv);
+        let lost_packets = metrics.sent.saturating_sub(metrics.recv);
         let lost_p_color = if lost_packets > 0 {
             theme.loss
         } else {
             theme.muted
         };
-        let row_loss_color = if !hop.loss_pct.is_finite() || hop.loss_pct <= 0.0 {
+        let row_loss_color = if !metrics.loss_pct.is_finite() || metrics.loss_pct <= 0.0 {
             theme.muted
         } else {
             theme.loss
         };
         let cells: [(&str, u32); 8] = [
-            (sent.u64(hop.sent), theme.muted),
+            (sent.u64(metrics.sent), theme.muted),
             (lost_p.u64(lost_packets), lost_p_color),
             (
-                loss.one_decimal(hop.loss_pct.clamp(0.0, 100.0)),
+                loss.one_decimal(metrics.loss_pct.clamp(0.0, 100.0)),
                 row_loss_color,
             ),
-            (avg.optional_one_decimal(hop.avg_ms), theme.text),
-            (min.optional_one_decimal(hop.min_ms), theme.muted),
-            (max.optional_one_decimal(hop.max_ms), theme.muted),
-            (stddev.optional_one_decimal(hop.stddev_ms), theme.muted),
-            (jitter.optional_one_decimal(hop.jitter_ms), theme.muted),
+            (avg.optional_one_decimal(metrics.avg_ms), theme.text),
+            (min.optional_one_decimal(metrics.min_ms), theme.muted),
+            (max.optional_one_decimal(metrics.max_ms), theme.muted),
+            (stddev.optional_one_decimal(metrics.stddev_ms), theme.muted),
+            (jitter.optional_one_decimal(metrics.jitter_ms), theme.muted),
         ];
         for (cell_index, (text, color)) in cells.iter().enumerate() {
             let width = widths[1 + cell_index];
@@ -906,11 +1153,6 @@ fn mtr_row(snapshot: &Snapshot, mut row: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Map a display row to its hop index.
-fn mtr_row_hop(snapshot: &Snapshot, row: usize) -> Option<usize> {
-    mtr_row(snapshot, row).map(|(index, _)| index)
-}
-
 /// First display row of a hop.
 fn mtr_hop_row(snapshot: &Snapshot, hop: usize) -> usize {
     snapshot.hops.iter().take(hop).map(mtr_hop_rows).sum()
@@ -961,18 +1203,24 @@ fn ecmp_marker_rect(
     line_y: i32,
     line_h: i32,
     ip_text: &str,
-    addr: std::net::Ipv4Addr,
+    addr: IpAddr,
     scale: u32,
 ) -> Rect {
     use std::fmt::Write as _;
-    let mut addr_buf = TextBuf::<16>::new();
+    let mut addr_buf = TextBuf::<48>::new();
     let _ = write!(addr_buf, "{addr}");
     let addr_w = font::text_width(addr_buf.as_str(), scale) as i32;
     let ip_w = font::text_width(ip_text, scale) as i32;
     Rect::new(content_x + addr_w, line_y, (ip_w - addr_w).max(1), line_h)
 }
 
-fn mtr_column_widths(snapshot: &Snapshot, inner_w: i32, scale: u32, lang: Lang) -> [i32; 12] {
+fn mtr_column_widths(
+    snapshot: &Snapshot,
+    focus_stats: Option<&[WindowHopStats]>,
+    inner_w: i32,
+    scale: u32,
+    lang: Lang,
+) -> [i32; 12] {
     use std::fmt::Write as _;
     let s = font::ui_scale(scale);
     let gap = 4 * s;
@@ -1016,30 +1264,31 @@ fn mtr_column_widths(snapshot: &Snapshot, inner_w: i32, scale: u32, lang: Lang) 
         }
         need[3] = need[3].max(font::text_width(buffer.as_str(), scale) as i32 + gap);
 
-        let lost_packets = hop.sent.saturating_sub(hop.recv);
+        let metrics = effective_hop_metrics(hop, focus_stats);
+        let lost_packets = metrics.sent.saturating_sub(metrics.recv);
         buffer.clear();
-        let text = buffer.u64(hop.sent);
+        let text = buffer.u64(metrics.sent);
         need[4] = need[4].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
         let text = buffer.u64(lost_packets);
         need[5] = need[5].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.one_decimal(hop.loss_pct.clamp(0.0, 100.0));
+        let text = buffer.one_decimal(metrics.loss_pct.clamp(0.0, 100.0));
         need[6] = need[6].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_one_decimal(hop.avg_ms);
+        let text = buffer.optional_one_decimal(metrics.avg_ms);
         need[7] = need[7].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_one_decimal(hop.min_ms);
+        let text = buffer.optional_one_decimal(metrics.min_ms);
         need[8] = need[8].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_one_decimal(hop.max_ms);
+        let text = buffer.optional_one_decimal(metrics.max_ms);
         need[9] = need[9].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_one_decimal(hop.stddev_ms);
+        let text = buffer.optional_one_decimal(metrics.stddev_ms);
         need[10] = need[10].max(font::text_width(text, scale) as i32 + gap);
         buffer.clear();
-        let text = buffer.optional_one_decimal(hop.jitter_ms);
+        let text = buffer.optional_one_decimal(metrics.jitter_ms);
         need[11] = need[11].max(font::text_width(text, scale) as i32 + gap);
     }
 
@@ -1082,6 +1331,8 @@ fn draw_mtr_table(
     layout: &Layout,
     scale: u32,
     snapshot: &Snapshot,
+    focus_stats: Option<&[WindowHopStats]>,
+    copy_flash: Option<CopyFlash>,
     offset: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
@@ -1114,7 +1365,7 @@ fn draw_mtr_table(
     let scrollbar_w = if max_offset > 0 { 8 * s } else { 0 };
     let inner_w = (panel.width - s - scrollbar_w - 2 * s).max(0);
     let block_w = inner_w + 2 * s;
-    let widths = mtr_column_widths(snapshot, inner_w, scale, lang);
+    let widths = mtr_column_widths(snapshot, focus_stats, inner_w, scale, lang);
     let headings = mtr_headings();
 
     let header_rect = Rect::new(inner_x, top, block_w, header_h);
@@ -1136,6 +1387,9 @@ fn draw_mtr_table(
             scale,
             room as u32,
         );
+        if index == 2 && focus_stats.is_some() && width > text_w + 56 * s {
+            draw_focus_header_badge(canvas, theme, x + width, top, header_h, scale, lang);
+        }
         x += width;
     }
 
@@ -1205,6 +1459,22 @@ fn draw_mtr_table(
         } else {
             "* * *"
         };
+        if let (Some(flash), Some(_)) = (
+            copy_flash.filter(|f| {
+                f.hop_index == index && f.responder == responder && f.field == CopyField::Ip
+            }),
+            addr,
+        ) {
+            let room = (widths[1] - indent - 4 * s).max(1);
+            let w = (font::text_width(ip_text, scale) as i32).min(room);
+            draw_copy_flash_halo(
+                canvas,
+                theme,
+                Rect::new(x + indent + 2 * s, text_y, w, line_h),
+                scale,
+                flash.alpha,
+            );
+        }
         draw_mtr_cell(
             canvas,
             theme,
@@ -1228,6 +1498,22 @@ fn draw_mtr_table(
         } else {
             None
         };
+        if let (Some(flash), Some(ptr_str)) = (
+            copy_flash.filter(|f| {
+                f.hop_index == index && f.responder == responder && f.field == CopyField::Ptr
+            }),
+            ptr,
+        ) {
+            let room = (widths[2] - 4 * s).max(1);
+            let w = (font::text_width(ptr_str, scale) as i32).min(room);
+            draw_copy_flash_halo(
+                canvas,
+                theme,
+                Rect::new(x + 2 * s, text_y, w, line_h),
+                scale,
+                flash.alpha,
+            );
+        }
         draw_mtr_cell(
             canvas,
             theme,
@@ -1265,6 +1551,22 @@ fn draw_mtr_table(
         } else {
             "--"
         };
+        if let (Some(flash), Some(_)) = (
+            copy_flash.filter(|f| {
+                f.hop_index == index && f.responder == responder && f.field == CopyField::Asn
+            }),
+            asn,
+        ) {
+            let room = (widths[3] - 4 * s).max(1);
+            let w = (font::text_width(asn_text, scale) as i32).min(room);
+            draw_copy_flash_halo(
+                canvas,
+                theme,
+                Rect::new(x + 2 * s, text_y, w, line_h),
+                scale,
+                flash.alpha,
+            );
+        }
         draw_mtr_cell(
             canvas,
             theme,
@@ -1287,6 +1589,7 @@ fn draw_mtr_table(
             continue;
         }
 
+        let metrics = effective_hop_metrics(hop, focus_stats);
         let mut sent = TextBuf::<24>::new();
         let mut lost_p = TextBuf::<24>::new();
         let mut loss = TextBuf::<24>::new();
@@ -1295,29 +1598,29 @@ fn draw_mtr_table(
         let mut max = TextBuf::<24>::new();
         let mut stddev = TextBuf::<24>::new();
         let mut jitter = TextBuf::<24>::new();
-        let lost_packets = hop.sent.saturating_sub(hop.recv);
+        let lost_packets = metrics.sent.saturating_sub(metrics.recv);
         let lost_p_color = if lost_packets > 0 {
             theme.loss
         } else {
             theme.muted
         };
-        let row_loss_color = if !hop.loss_pct.is_finite() || hop.loss_pct <= 0.0 {
+        let row_loss_color = if !metrics.loss_pct.is_finite() || metrics.loss_pct <= 0.0 {
             theme.muted
         } else {
             theme.loss
         };
         let cells: [(&str, u32); 8] = [
-            (sent.u64(hop.sent), theme.muted),
+            (sent.u64(metrics.sent), theme.muted),
             (lost_p.u64(lost_packets), lost_p_color),
             (
-                loss.one_decimal(hop.loss_pct.clamp(0.0, 100.0)),
+                loss.one_decimal(metrics.loss_pct.clamp(0.0, 100.0)),
                 row_loss_color,
             ),
-            (avg.optional_one_decimal(hop.avg_ms), theme.text),
-            (min.optional_one_decimal(hop.min_ms), theme.muted),
-            (max.optional_one_decimal(hop.max_ms), theme.muted),
-            (stddev.optional_one_decimal(hop.stddev_ms), theme.muted),
-            (jitter.optional_one_decimal(hop.jitter_ms), theme.muted),
+            (avg.optional_one_decimal(metrics.avg_ms), theme.text),
+            (min.optional_one_decimal(metrics.min_ms), theme.muted),
+            (max.optional_one_decimal(metrics.max_ms), theme.muted),
+            (stddev.optional_one_decimal(metrics.stddev_ms), theme.muted),
+            (jitter.optional_one_decimal(metrics.jitter_ms), theme.muted),
         ];
         for (cell_index, (text, color)) in cells.iter().enumerate() {
             let column = 4 + cell_index;
@@ -1831,15 +2134,14 @@ pub(crate) fn table_row_for_hop(layout: &Layout, snapshot: &Snapshot, hop: usize
     }
 }
 
-/// Map a pointer position to a table row index, including a partially visible
-/// bottom row clipped by the table border.
-pub(crate) fn table_row_at(
+/// Map a pointer position to `(hop_index, responder_index)`.
+pub(crate) fn table_row_responder_at(
     layout: &Layout,
     offset: usize,
     snapshot: &Snapshot,
     x: i32,
     y: i32,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     if !layout.stats.contains(x, y) {
         return None;
     }
@@ -1849,10 +2151,579 @@ pub(crate) fn table_row_at(
     }
     let row = offset + ((y - rows_top) / data_row_height(layout)) as usize;
     if layout.mtr_only {
-        mtr_row_hop(snapshot, row)
+        mtr_row(snapshot, row)
     } else {
-        (row < snapshot.hops.len()).then_some(row)
+        (row < snapshot.hops.len()).then_some((row, 0))
     }
+}
+
+/// Hit-test whether `(x, y)` landed directly on a copyable IP, PTR, or ASN
+/// value in either the mini-MTR (split) or full-MTR table.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn table_copy_hit(
+    layout: &Layout,
+    scale: u32,
+    offset: usize,
+    snapshot: &Snapshot,
+    focus_stats: Option<&[WindowHopStats]>,
+    x: i32,
+    y: i32,
+    lang: Lang,
+) -> Option<CellCopyHit> {
+    let panel = layout.stats;
+    if panel.is_empty() || !panel.contains(x, y) || snapshot.hops.is_empty() {
+        return None;
+    }
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let rows_top = panel.y + layout.metrics.table_header_h;
+    if y < rows_top {
+        return None;
+    }
+    let row_h = data_row_height(layout);
+    let avail_h = (panel.bottom() - rows_top).max(0);
+    let visible = (avail_h / row_h).max(0) as usize;
+    let inner_x = panel.x + s;
+    let table_x = inner_x + 2 * s;
+
+    if layout.mtr_only {
+        let count = mtr_display_rows(snapshot);
+        let max_offset = count.saturating_sub(visible);
+        let offset = offset.min(max_offset);
+        let scrollbar_w = if max_offset > 0 { 8 * s } else { 0 };
+        let inner_w = (panel.width - s - scrollbar_w - 2 * s).max(0);
+        let widths = mtr_column_widths(snapshot, focus_stats, inner_w, scale, lang);
+        let display_row = offset + ((y - rows_top) / row_h) as usize;
+        let (index, responder) = mtr_row(snapshot, display_row)?;
+        let hop = snapshot.hops.get(index)?;
+        let col1_x = table_x + widths[0];
+        let col2_x = col1_x + widths[1];
+        let col3_x = col2_x + widths[2];
+        let col4_x = col3_x + widths[3];
+        if x >= col1_x && x < col2_x {
+            let addr = if responder == 0 {
+                hop.addr
+            } else {
+                hop.alternates.get(responder - 1).copied()
+            };
+            let addr = addr?;
+            return Some(CellCopyHit {
+                hop_index: index,
+                responder,
+                field: CopyField::Ip,
+                text: addr.to_string(),
+            });
+        }
+        if responder == 0 && x >= col2_x && x < col3_x {
+            let ptr = hop.name.as_ref()?;
+            return Some(CellCopyHit {
+                hop_index: index,
+                responder: 0,
+                field: CopyField::Ptr,
+                text: ptr.clone(),
+            });
+        }
+        if responder == 0 && x >= col3_x && x < col4_x {
+            let asn = hop.asn?;
+            return Some(CellCopyHit {
+                hop_index: index,
+                responder: 0,
+                field: CopyField::Asn,
+                text: asn.to_string(),
+            });
+        }
+        return None;
+    }
+
+    let count = snapshot.hops.len();
+    let max_offset = count.saturating_sub(visible);
+    let offset = offset.min(max_offset);
+    let scrollbar_w = if max_offset > 0 { 8 * s } else { 0 };
+    let inner_w = (panel.width - s - scrollbar_w - 2 * s).max(0);
+    let (widths, ttl_prefix_w) = mini_column_widths(snapshot, focus_stats, inner_w, scale, lang);
+    let visual_row = ((y - rows_top) / row_h) as usize;
+    let index = offset + visual_row;
+    let hop = snapshot.hops.get(index)?;
+    let row_y = rows_top + visual_row as i32 * row_h;
+    let stack_gap = s;
+    let stack_h = 3 * line_h + 2 * stack_gap;
+    let line1_y = row_y + ((row_h - stack_h).max(0)) / 2;
+    let line2_y = line1_y + line_h + stack_gap;
+    let line3_y = line2_y + line_h + stack_gap;
+    let content_x = table_x + ttl_prefix_w;
+    let id_room = (widths[0] - ttl_prefix_w - 2 * s).max(1);
+    if x < content_x || x >= content_x + id_room {
+        return None;
+    }
+    let pad_y = s;
+    if y >= line1_y - pad_y && y < line1_y + line_h + pad_y {
+        let addr = hop.addr?;
+        let text = addr.to_string();
+        let ip_w = (font::text_width(&text, scale) as i32).min(id_room);
+        if x <= content_x + ip_w + 2 * s {
+            return Some(CellCopyHit {
+                hop_index: index,
+                responder: 0,
+                field: CopyField::Ip,
+                text,
+            });
+        }
+        return None;
+    }
+    if y >= line2_y - pad_y && y < line2_y + line_h + pad_y {
+        let ptr = hop.name.as_ref()?;
+        let ptr_w = (font::text_width(ptr, scale) as i32).min(id_room);
+        if x <= content_x + ptr_w + 2 * s {
+            return Some(CellCopyHit {
+                hop_index: index,
+                responder: 0,
+                field: CopyField::Ptr,
+                text: ptr.clone(),
+            });
+        }
+        return None;
+    }
+    if y >= line3_y - pad_y && y < line3_y + line_h + pad_y {
+        let asn = hop.asn?;
+        let text = asn.to_string();
+        let asn_w = (font::text_width(&text, scale) as i32).min(id_room);
+        if x <= content_x + asn_w + 2 * s {
+            return Some(CellCopyHit {
+                hop_index: index,
+                responder: 0,
+                field: CopyField::Asn,
+                text,
+            });
+        }
+    }
+    None
+}
+
+/// Format one hop row as a plain-text line for clipboard export.
+pub(crate) fn format_hop_row_text(
+    hop: &HopSnapshot,
+    focus_stats: Option<&[WindowHopStats]>,
+) -> String {
+    let m = effective_hop_metrics(hop, focus_stats);
+    let ip = hop
+        .addr
+        .map_or_else(|| "* * *".to_string(), |a| a.to_string());
+    let ptr = hop.name.as_deref().unwrap_or("--");
+    let asn = hop
+        .asn
+        .map_or_else(|| "--".to_string(), |a| format!("AS{a}"));
+    let fmt_opt = |v: Option<f32>| v.map_or_else(|| "--".to_string(), |x| format!("{x:.1}"));
+    format!(
+        "{:>2}  {:<39}  {:<36}  {:<9}  Sent:{:<5} Lost:{:<4} ({:>5.1}%)  Avg:{:>6}  Min:{:>6}  Max:{:>6}  StDev:{:>5}  Jit:{:>5}",
+        hop.ttl,
+        ip,
+        ptr,
+        asn,
+        m.sent,
+        m.sent.saturating_sub(m.recv),
+        m.loss_pct.clamp(0.0, 100.0),
+        fmt_opt(m.avg_ms),
+        fmt_opt(m.min_ms),
+        fmt_opt(m.max_ms),
+        fmt_opt(m.stddev_ms),
+        fmt_opt(m.jitter_ms),
+    )
+}
+
+/// Format the entire active tab's MTR table as plain text for clipboard export.
+pub(crate) fn format_mtr_table_text(
+    snapshot: &Snapshot,
+    focus_stats: Option<&[WindowHopStats]>,
+) -> String {
+    let mut out = String::new();
+    let mode = if focus_stats.is_some() {
+        " [FOCUS]"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "MTRgraph - {}{mode} (interval {} ms, size {} B, DSCP {})\n",
+        snapshot.target, snapshot.interval_ms, snapshot.packet_size, snapshot.dscp
+    ));
+    for hop in &snapshot.hops {
+        out.push_str(&format_hop_row_text(hop, focus_stats));
+        out.push('\n');
+    }
+    out
+}
+
+fn context_menu_items(
+    menu: &ContextMenuState,
+    lang: Lang,
+) -> [(ContextAction, &'static str, bool); 7] {
+    [
+        (
+            ContextAction::CopyIp,
+            i18n::CTX_COPY_IP.get(lang),
+            menu.ip.is_some(),
+        ),
+        (
+            ContextAction::CopyPtr,
+            i18n::CTX_COPY_PTR.get(lang),
+            menu.ptr.is_some(),
+        ),
+        (
+            ContextAction::CopyAsn,
+            i18n::CTX_COPY_ASN.get(lang),
+            menu.asn.is_some(),
+        ),
+        (ContextAction::CopyRow, i18n::CTX_COPY_ROW.get(lang), true),
+        (
+            ContextAction::CopyTable,
+            i18n::CTX_COPY_TABLE.get(lang),
+            true,
+        ),
+        (
+            ContextAction::Whois,
+            i18n::CTX_WHOIS.get(lang),
+            menu.ip.is_some(),
+        ),
+        (
+            ContextAction::ToggleFocus,
+            if menu.is_focused {
+                i18n::CTX_SHOW_ALL_HOPS.get(lang)
+            } else {
+                i18n::CTX_FOCUS_HOP.get(lang)
+            },
+            true,
+        ),
+    ]
+}
+
+fn context_menu_layout(
+    menu: &ContextMenuState,
+    canvas_w: i32,
+    canvas_h: i32,
+    scale: u32,
+    lang: Lang,
+) -> (Rect, [Rect; 7]) {
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let pad = 4 * s;
+    let row_h = line_h + 8 * s;
+    let items = context_menu_items(menu, lang);
+    let mut widest = 0_i32;
+    for (_, label, _) in items {
+        widest = widest.max(font::text_width(label, scale) as i32);
+    }
+    let w = (widest + 24 * s)
+        .max(140 * s)
+        .min((canvas_w - 16 * s).max(1));
+    let h = 7 * row_h + 2 * pad;
+    let x = menu.x.clamp(8 * s, (canvas_w - w - 8 * s).max(8 * s));
+    let y = menu.y.clamp(8 * s, (canvas_h - h - 8 * s).max(8 * s));
+    let card = Rect::new(x, y, w, h);
+    let mut rows = [Rect::EMPTY; 7];
+    for (i, r) in rows.iter_mut().enumerate() {
+        *r = Rect::new(
+            x + pad,
+            y + pad + i as i32 * row_h,
+            (w - 2 * pad).max(1),
+            row_h,
+        );
+    }
+    (card, rows)
+}
+
+/// Hit-test a pointer position against the open hop context menu.
+pub(crate) fn context_menu_hit(
+    menu: &ContextMenuState,
+    canvas_w: i32,
+    canvas_h: i32,
+    scale: u32,
+    lang: Lang,
+    x: i32,
+    y: i32,
+) -> Option<Option<ContextAction>> {
+    let (card, rows) = context_menu_layout(menu, canvas_w, canvas_h, scale, lang);
+    if !card.contains(x, y) {
+        return None;
+    }
+    let items = context_menu_items(menu, lang);
+    for (i, rect) in rows.iter().enumerate() {
+        if rect.contains(x, y) {
+            let (action, _, enabled) = items[i];
+            return Some(enabled.then_some(action));
+        }
+    }
+    Some(None)
+}
+
+/// Draw the floating hop right-click context menu.
+pub(crate) fn draw_context_menu(
+    canvas: &mut Canvas,
+    theme: &Theme,
+    menu: &ContextMenuState,
+    scale: u32,
+    hover: Option<(i32, i32)>,
+    lang: Lang,
+) {
+    let s = font::ui_scale(scale);
+    let line_h = font::line_height(scale) as i32;
+    let (card, rows) = context_menu_layout(
+        menu,
+        canvas.width() as i32,
+        canvas.height() as i32,
+        scale,
+        lang,
+    );
+    let radius = 4 * s;
+    canvas.fill_rounded_rect_alpha(
+        Rect::new(card.x + 2 * s, card.y + 3 * s, card.width, card.height),
+        radius,
+        0x0000_0000,
+        84,
+    );
+    canvas.fill_rounded_rect(card, radius, theme.panel);
+    canvas.outline_rounded_rect(card, radius, theme.grid);
+
+    let items = context_menu_items(menu, lang);
+    let disabled_color = blend(theme.muted, theme.panel, 5);
+    for (i, rect) in rows.iter().enumerate() {
+        let (_, label, enabled) = items[i];
+        let hovered = enabled && hover.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        if hovered {
+            canvas.fill_rounded_rect(*rect, 3 * s, theme.row_hover);
+        }
+        let color = if !enabled {
+            disabled_color
+        } else if hovered {
+            theme.text
+        } else {
+            theme.muted
+        };
+        canvas.text_fit(
+            rect.x + 8 * s,
+            rect.y + (rect.height - line_h) / 2,
+            label,
+            color,
+            scale,
+            (rect.width - 16 * s).max(1) as u32,
+        );
+        if i == 2 || i == 4 {
+            canvas.hline(
+                card.x + 6 * s,
+                rect.bottom(),
+                (card.width - 12 * s).max(0),
+                blend(theme.grid, theme.panel, 3),
+            );
+        }
+    }
+}
+
+/// Geometry of the centered WHOIS modal (`card`, `copy_btn`, `close_btn`, `body_rect`).
+pub(crate) fn whois_modal_rects(
+    layout: &Layout,
+    scale: u32,
+    lang: Lang,
+) -> (Rect, Rect, Rect, Rect) {
+    let s = font::ui_scale(scale);
+    let pad = 16 * s;
+    let line_h = font::line_height(scale) as i32;
+    let title_h = line_h + 10 * s;
+    let width = (layout.width - 2 * pad).min(780 * s).max(1);
+    let height = (layout.height - 2 * pad).min(560 * s).max(1);
+    let card = Rect::new(
+        (layout.width - width) / 2,
+        (layout.height - height) / 2,
+        width,
+        height,
+    );
+    let close_side = (line_h + 8 * s).min(24 * s).max(16 * s);
+    let close_btn = Rect::new(
+        card.right() - pad - close_side,
+        card.y + pad - 3 * s,
+        close_side,
+        close_side,
+    );
+    let copy_label = i18n::WHOIS_COPY_ALL.get(lang);
+    let copy_w = font::text_width(copy_label, scale) as i32 + 14 * s;
+    let copy_h = line_h + 6 * s;
+    let copy_btn = Rect::new(
+        close_btn.x - 8 * s - copy_w,
+        close_btn.y + (close_side - copy_h) / 2,
+        copy_w,
+        copy_h,
+    );
+    let body_top = card.y + pad + title_h + 8 * s;
+    let body = Rect::new(
+        card.x + pad,
+        body_top,
+        (card.width - 2 * pad).max(1),
+        (card.bottom() - pad - body_top).max(1),
+    );
+    (card, copy_btn, close_btn, body)
+}
+
+/// Draw the centered WHOIS lookup modal overlay.
+pub(crate) fn draw_whois_modal(
+    canvas: &mut Canvas,
+    theme: &Theme,
+    layout: &Layout,
+    scale: u32,
+    modal: &WhoisModalState,
+    hover: Option<(i32, i32)>,
+    lang: Lang,
+) {
+    use std::fmt::Write as _;
+    let s = font::ui_scale(scale);
+    let pad = 16 * s;
+    let line_h = font::line_height(scale) as i32;
+    let line_step = line_h + 3 * s;
+
+    canvas.fill_rect_alpha(0, 0, layout.width, layout.height, 0x0000_0000, 110);
+    let (card, copy_btn, close_btn, body) = whois_modal_rects(layout, scale, lang);
+    let radius = 5 * s;
+    canvas.fill_rounded_rect_alpha(
+        Rect::new(card.x + 4 * s, card.y + 4 * s, card.width, card.height),
+        radius,
+        0x0000_0000,
+        84,
+    );
+    canvas.fill_rounded_rect(card, radius, theme.panel);
+    canvas.outline_rounded_rect(card, radius, theme.grid);
+
+    let mut title = TextBuf::<128>::new();
+    let _ = write!(title, "{} - {}", i18n::WHOIS_TITLE.get(lang), modal.ip);
+    if !modal.server.is_empty() && !modal.loading {
+        let _ = write!(title, " ({})", modal.server);
+    }
+    let title_room = (copy_btn.x - 8 * s - (card.x + pad)).max(1) as u32;
+    canvas.text_fit(
+        card.x + pad,
+        card.y + pad,
+        title.as_str(),
+        theme.text,
+        scale,
+        title_room,
+    );
+
+    if !modal.loading && !modal.lines.is_empty() {
+        let copy_hovered = hover.is_some_and(|(x, y)| copy_btn.contains(x, y));
+        canvas.fill_rounded_rect(
+            copy_btn,
+            3 * s,
+            if copy_hovered {
+                theme.row_hover
+            } else {
+                theme.panel_alt
+            },
+        );
+        canvas.outline_rounded_rect(
+            copy_btn,
+            3 * s,
+            if copy_hovered {
+                theme.accent
+            } else {
+                theme.grid
+            },
+        );
+        let label = i18n::WHOIS_COPY_ALL.get(lang);
+        let tw = font::text_width(label, scale) as i32;
+        canvas.text(
+            copy_btn.x + (copy_btn.width - tw) / 2,
+            copy_btn.y + (copy_btn.height - line_h) / 2,
+            label,
+            if copy_hovered {
+                theme.text
+            } else {
+                theme.muted
+            },
+            scale,
+        );
+    }
+
+    let close_hovered = hover.is_some_and(|(x, y)| close_btn.contains(x, y));
+    draw_close_button(canvas, theme, close_btn, scale, close_hovered);
+    canvas.hline(
+        card.x + pad,
+        body.y - 4 * s,
+        (card.width - 2 * pad).max(0),
+        theme.grid,
+    );
+
+    canvas.fill_rounded_rect(body, 3 * s, theme.panel_alt);
+    canvas.outline_rounded_rect(body, 3 * s, blend(theme.grid, theme.panel, 3));
+
+    let inner = Rect::new(
+        body.x + 8 * s,
+        body.y + 6 * s,
+        (body.width - 20 * s).max(1),
+        (body.height - 12 * s).max(1),
+    );
+    canvas.set_clip(Some(inner));
+    if modal.loading {
+        canvas.text_fit(
+            inner.x,
+            inner.y,
+            i18n::WHOIS_LOADING.get(lang),
+            theme.accent,
+            scale,
+            inner.width as u32,
+        );
+    } else {
+        let visible = (inner.height / line_step).max(1) as usize;
+        let max_scroll = modal.lines.len().saturating_sub(visible);
+        let scroll = modal.scroll.min(max_scroll);
+        let text_color = if modal.is_error {
+            theme.loss
+        } else {
+            theme.text
+        };
+        for (row, line) in modal
+            .lines
+            .iter()
+            .skip(scroll)
+            .take(visible + 1)
+            .enumerate()
+        {
+            let y = inner.y + row as i32 * line_step;
+            if y >= inner.bottom() {
+                break;
+            }
+            let color = if !modal.is_error && (line.starts_with('%') || line.starts_with('#')) {
+                theme.muted
+            } else {
+                text_color
+            };
+            canvas.text_fit(inner.x, y, line, color, scale, inner.width as u32);
+        }
+        canvas.set_clip(None);
+        if max_scroll > 0 {
+            draw_scrollbar(
+                canvas,
+                theme,
+                body.right() - 8 * s,
+                body.y + 4 * s,
+                8 * s,
+                (body.height - 8 * s).max(1),
+                visible,
+                modal.lines.len(),
+                scroll,
+                max_scroll,
+                s,
+            );
+        }
+        return;
+    }
+    canvas.set_clip(None);
+}
+
+/// Map a pointer position to a table row index, including a partially visible
+/// bottom row clipped by the table border.
+pub(crate) fn table_row_at(
+    layout: &Layout,
+    offset: usize,
+    snapshot: &Snapshot,
+    x: i32,
+    y: i32,
+) -> Option<usize> {
+    table_row_responder_at(layout, offset, snapshot, x, y).map(|(hop, _)| hop)
 }
 
 #[cfg(test)]
@@ -1865,7 +2736,7 @@ mod tests {
     fn target_snapshot() -> Snapshot {
         let mut snapshot = Snapshot::empty();
         snapshot.target = "target.example".to_string();
-        snapshot.resolved = Some(Ipv4Addr::new(203, 0, 113, 12));
+        snapshot.resolved = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12)));
         snapshot.state = RunState::Live;
         snapshot.ticks = 600;
         snapshot.route_len = 1;
@@ -1885,15 +2756,15 @@ mod tests {
 
         let mut snapshot = target_snapshot();
         snapshot.hops[0].ttl = 12;
-        snapshot.hops[0].addr = Some(Ipv4Addr::new(255, 255, 255, 255));
+        snapshot.hops[0].addr = Some(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)));
         snapshot.hops[0].alternates = vec![
-            Ipv4Addr::new(203, 0, 113, 12),
-            Ipv4Addr::new(203, 0, 113, 13),
-            Ipv4Addr::new(203, 0, 113, 14),
-            Ipv4Addr::new(203, 0, 113, 15),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 13)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 14)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 15)),
         ];
         let mut layout = Layout::compute(1280, 900, 2, Metrics::for_scale(2), 0.5, 0.5);
-        let widths = mtr_column_widths(&snapshot, layout.width - 8, 28, Lang::En);
+        let widths = mtr_column_widths(&snapshot, None, layout.width - 8, 28, Lang::En);
         let need = font::text_width("255.255.255.255", 28) as i32;
         assert!(
             widths[1] >= need,
@@ -1913,14 +2784,14 @@ mod tests {
     fn mtr_rows_stack_each_ecmp_responder_under_the_same_hop() {
         let mut snapshot = Snapshot::empty();
         let mut hop = HopSnapshot::empty(7);
-        hop.addr = Some(Ipv4Addr::new(198, 51, 100, 7));
+        hop.addr = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
         hop.alternates = vec![
-            Ipv4Addr::new(198, 51, 100, 8),
-            Ipv4Addr::new(198, 51, 100, 9),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
         ];
         snapshot.hops.push(hop);
         let mut hop = HopSnapshot::empty(8);
-        hop.addr = Some(Ipv4Addr::new(198, 51, 100, 10));
+        hop.addr = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
         snapshot.hops.push(hop);
 
         assert_eq!(mtr_display_rows(&snapshot), 4);
@@ -1959,7 +2830,14 @@ mod tests {
     #[test]
     fn ecmp_marker_rect_covers_only_the_plus_suffix() {
         let ip_text = "198.51.100.1 +2";
-        let rect = ecmp_marker_rect(100, 50, 13, ip_text, Ipv4Addr::new(198, 51, 100, 1), 13);
+        let rect = ecmp_marker_rect(
+            100,
+            50,
+            13,
+            ip_text,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            13,
+        );
         let addr_w = font::text_width("198.51.100.1", 13) as i32;
         let ip_w = font::text_width(ip_text, 13) as i32;
         assert_eq!(rect.x, 100 + addr_w);
@@ -2003,14 +2881,14 @@ mod tests {
     fn mtr_selection_outline_covers_the_whole_ecmp_group_once() {
         let mut snapshot = Snapshot::empty();
         let mut hop = HopSnapshot::empty(7);
-        hop.addr = Some(Ipv4Addr::new(198, 51, 100, 7));
+        hop.addr = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
         hop.alternates = vec![
-            Ipv4Addr::new(198, 51, 100, 8),
-            Ipv4Addr::new(198, 51, 100, 9),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
         ];
         snapshot.hops.push(hop);
         let mut hop = HopSnapshot::empty(8);
-        hop.addr = Some(Ipv4Addr::new(198, 51, 100, 10));
+        hop.addr = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
         snapshot.hops.push(hop);
 
         let rect =

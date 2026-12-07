@@ -9,7 +9,8 @@ review checklist item where practical.
 | Boundary | Trust | Controls |
 |---|---|---|
 | ICMP replies from the network | untrusted | strict type/length/id/seq/token checks; bounded reads; no payload interpretation beyond the echo token |
-| DNS answers (A/PTR) | untrusted data | validate addresses; PTR output stripped of control characters; never used for authorization |
+| DNS answers (A/AAAA/PTR/TXT) | untrusted data | validate addresses; PTR/ASN output stripped of control characters; never used for authorization |
+| WHOIS responses (TCP:43, explicit user click only) | untrusted | 5 s deadline, 64 KiB / 400 lines / 200 chars-per-line caps, at most one validated `refer:` hop, control/bidi stripped |
 | `.mtrg` files | untrusted | magic/version/length/CRC and timestamp validation; bounded allocations; read-only replay |
 | Screenshot output path | user-controlled | `create_new`; cannot alias a replay/history file; failed writes are surfaced |
 | Win32 / X11 API surface | trusted OS | validated pointers/lengths, owned buffers, `#[repr(C)]` types |
@@ -23,42 +24,49 @@ target is user-chosen; the tool does not scan).
 
 ## 2. Privilege and attack surface
 
-- **Windows**: `IcmpSendEcho` from `iphlpapi.dll` requires no administrator
-  rights and creates no listening socket. The GUI uses `user32`/`gdi32`. No
-  service, driver, firewall rule, registry write, or UAC prompt.
-- **Linux**: `SOCK_DGRAM` ICMP requires the user's group to be inside
-  `net.ipv4.ping_group_range`. The program never invokes `setuid`, `setcap`,
-  `sudo`, raw sockets, or `AF_PACKET`. If the kernel refuses, the error names
-  the sysctl and exits; no privilege escalation path exists.
+- **Windows**: `IcmpSendEcho` (IPv4) and `Icmp6CreateFile`/`Icmp6SendEcho2`
+  (IPv6) from `iphlpapi.dll` require no administrator rights and create no
+  listening socket. The GUI uses `user32`/`gdi32` (including `CF_UNICODETEXT`
+  clipboard writes on explicit click/menu copy). No service, driver, firewall
+  rule, registry write, or UAC prompt.
+- **Linux**: `SOCK_DGRAM` `IPPROTO_ICMP` / `IPPROTO_ICMPV6` ping sockets require
+  the user's group to be inside `net.ipv4.ping_group_range`. The program never
+  invokes `setuid`, `setcap`, `sudo`, raw sockets, or `AF_PACKET`. If the kernel
+  refuses, the error names the sysctl and exits; no privilege escalation path
+  exists.
 - **No dynamic code**: the only dynamic library load permitted is the fixed
   `libX11.so.6` in Linux GUI mode; it is resolved by symbol table, never by a
   user-controlled path. Do not add a general plugin loader or `Command`.
-- **No inbound network**: the tool opens no listening sockets. `connect` is
-  not used; ICMP sends are datagram sends to the probe target.
+- **No inbound network**: the tool opens no listening sockets. Outbound traffic
+  is limited to ICMP/ICMPv6 echo datagrams to the user's probe targets,
+  standard forward/reverse/ASN DNS queries (unless `--no-rdns`), and on-demand
+  TCP port 43 WHOIS queries triggered explicitly by right-clicking a hop.
 - **No implicit monitoring data.** Without an explicit `--history` or
   `--screenshot`, no monitoring data file is created. There is no default
   history path or writer thread. A normal GUI run writes only
-  `ui-state.conf` (settings, window size, validated tab targets, and each
-  tab's selected hop, sampling interval, and MTR view) in the
-  roaming configuration directory; it contains no ticks, RTTs, routes, loss,
-  or history. GUI host entry is ASCII-only and capped at eight tabs; each
+  `ui-state.conf` (settings including preferred IP protocol, window size,
+  validated tab targets, and each tab's selected hop, sampling interval,
+  packet size, DSCP, and MTR view) in the roaming configuration directory; it
+  contains no ticks, RTTs, routes, loss, or history. GUI host entry is
+  ASCII-only (including `:` for IPv6 literals) and capped at eight tabs; each
   tab's resources are bounded independently.
 
 ## 3. ICMP input validation
 
 Linux path (see `ARCHITECTURE.md` §4):
 
-- Receive buffer is fixed (≤2048 bytes); `recvmsg` truncation is detected via
-  `MSG_TRUNC` and the packet is ignored.
-- Echo reply: type 0, code 0, length ≥ 8 + token length, identifier equals the
-  socket's kernel-assigned id, sequence equals the expected sequence, token
-  equals the per-probe token. Source address is recorded only after these
-  checks.
-- Error queue: require an `IP_RECVERR` control message of at least 32 bytes,
-  level `IPPROTO_IP`, type `IP_RECVERR`; parse `sock_extended_err` and the
-  following `sockaddr_in`; require `AF_INET`; match the quoted packet's
-  sequence; ignore stale or malformed entries. The router address comes from
-  the control data, not from the outer source.
+- Receive buffer is fixed (4096 bytes to accommodate up to 1472-byte ICMP
+  payloads); `recvmsg` truncation is detected via `MSG_TRUNC` and the packet is
+  ignored.
+- Echo reply: type 0 (ICMPv4) or 129 (ICMPv6), code 0, length ≥ 8 + token
+  length, identifier equals the socket's kernel-assigned id, sequence equals
+  the expected sequence, token equals the per-probe token. Source address is
+  recorded only after these checks.
+- Error queue: require an `IP_RECVERR` (`IPPROTO_IP`) or `IPV6_RECVERR`
+  (`IPPROTO_IPV6`) control message; parse `sock_extended_err` and the following
+  `sockaddr_in` / `sockaddr_in6`; match the quoted packet's sequence; ignore
+  stale or malformed entries. The router address comes from the control data,
+  not from the outer source.
 - Unexpected packets and errors are dropped without logging per packet (no
   log flooding).
 - Sequence wrap is handled by only accepting the current expected value;
@@ -86,7 +94,7 @@ The reader is the larger attack surface. Rules:
   header target containing control characters; non-ASCII display names remain
   valid data.
 - For each block: magic, kind, hop count, exact payload length for the kind,
-  payload length ≤1024, CRC. Compute CRC over the same bytes the writer used.
+  payload length ≤2048, CRC. Compute CRC over the same bytes the writer used.
 - Validate timestamps across block kinds: ticks must strictly increase; ROUTE,
   INTERVAL, and END blocks may match the high-water mark or trail it by at
   most 1 ms. A violation is treated as a truncated tail at that block.
@@ -107,10 +115,11 @@ The reader is the larger attack surface. Rules:
   path containing a newline cannot split or forge a machine-greppable line.
   The operating system still receives the exact path the user supplied.
 - Host entry is a text field, not a shell or URL parser: it accepts ASCII
-  letters, digits, `.`, `-`, and `_` only, rejects spaces/control characters,
-  caps at 253 bytes, and calls the same `cli::validate_target` as the command
-  line. IME and non-ASCII composition are unsupported, so there is no hidden
-  Unicode input path. GUI tabs are capped at eight.
+  letters, digits, `.`, `-`, `_`, and `:` (for IPv6 literals) only, rejects
+  spaces/control characters, caps at 253 bytes, and calls the same
+  `cli::validate_target` as the command line. IME and non-ASCII composition are
+  unsupported, so there is no hidden Unicode input path. GUI tabs are capped at
+  eight.
 - The UI state file is untrusted input. The loader requires a regular file,
   a 64 KiB maximum, UTF-8 text, and the exact `mtrg-ui-state 1` header. It
   parses bounded integers/floats, clamps ranges, ignores unknown keys, and

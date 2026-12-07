@@ -19,16 +19,17 @@ pub mod tabs;
 pub mod theme;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_INTERVAL_MS, MIN_INTERVAL_MS,
+    DEFAULT_DSCP, DEFAULT_PACKET_SIZE, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, IpVersion,
+    MAX_DSCP, MAX_INTERVAL_MS, MAX_PACKET_SIZE, MIN_INTERVAL_MS, MIN_PACKET_SIZE,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use crate::i18n::{self, Lang};
-use crate::model::{MonitorSource, RunState, Snapshot, ViewData};
+use crate::model::{MonitorSource, RunState, Snapshot, ViewData, WindowHopStats};
 use crate::state::{self, SavedSelection, SavedState, SavedTab};
 use crate::timefmt::{MS_PER_DAY, MS_PER_HOUR, MS_PER_MINUTE};
 use crate::ui::canvas::{Canvas, MAX_DIMENSION, MAX_PIXELS, Rect};
@@ -52,6 +53,9 @@ const MAX_PENDING_STOPS: usize = 2 * MAX_TABS;
 
 /// How long a transient status toast stays on screen.
 const STATUS_TTL: Duration = Duration::from_secs(5);
+
+/// How long the visual highlight halo around a clicked IP/PTR/ASN cell lasts.
+const COPY_FLASH_DURATION: Duration = Duration::from_millis(550);
 
 /// Wait this long after the last settings/tab change before writing the state
 /// file, so dragging a divider or typing a font size does not write per frame.
@@ -181,6 +185,8 @@ pub enum UiEvent {
 pub struct UiOptions {
     /// Dark or light theme.
     pub theme: ThemeChoice,
+    /// Preferred IP protocol family (`auto`, `ipv4`, `ipv6`).
+    pub ip_version: IpVersion,
     /// UI language.
     pub lang: crate::i18n::Lang,
     /// Integer UI scale: 1 or 2. Used only when `font_px` is `None`.
@@ -227,6 +233,7 @@ impl Default for UiOptions {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            ip_version: IpVersion::Auto,
             lang: crate::i18n::Lang::En,
             scale: 1,
             font_px: None,
@@ -301,6 +308,36 @@ const DEFAULT_SPLIT_Y: f32 = 0.50;
 // the UI can display a week as soon as the core retains it.
 const MAX_SPAN_MS: u64 = 7 * MS_PER_DAY;
 const INTERVALS_MS: [u64; 10] = [100, 200, 250, 500, 1000, 2000, 2500, 5000, 7500, 10_000];
+const PACKET_SIZES: [u16; 10] = [16, 32, 56, 64, 128, 256, 512, 1024, 1400, 1472];
+const DSCP_PRESETS: [u8; 13] = [0, 8, 10, 16, 18, 24, 26, 32, 34, 40, 46, 48, 56];
+
+fn ip_version_index(version: IpVersion) -> usize {
+    match version {
+        IpVersion::Auto => 0,
+        IpVersion::V4 => 1,
+        IpVersion::V6 => 2,
+    }
+}
+
+fn compute_sub_graph(panel: Rect, metrics: Metrics, scale: u32) -> (Rect, Rect, Rect) {
+    let s = font::ui_scale(scale);
+    let y_axis_needed = font::text_width("999.9", scale) as i32 + 6 * s;
+    let plot_x = panel.x;
+    let plot_y = panel.y;
+    let plot_w = panel.width.max(0);
+    let axis_h = metrics.axis_h.min(panel.height.max(0));
+    let plot_h = (panel.height - axis_h).max(0);
+    let plot = Rect::new(plot_x, plot_y, plot_w, plot_h);
+    let axis = Rect::new(panel.x, panel.bottom() - axis_h, plot_w, axis_h);
+    let y_axis_w = y_axis_needed.min(plot_w / 2).max(0);
+    let data = Rect::new(
+        plot.x + y_axis_w,
+        plot.y,
+        (plot.width - y_axis_w).max(0),
+        plot.height.max(0),
+    );
+    (plot, data, axis)
+}
 
 /// Integer layout for one window size, computed on resize or divider drag.
 #[derive(Clone, Copy, Debug)]
@@ -401,7 +438,7 @@ impl Layout {
         // controls; wrapping a trailing button is cheaper than truncating the
         // host placeholder.
         let wrap_limit =
-            (w - bar_hpad - Self::header_right_extras(scale) - 120 * s - 12 * s).max(bar_hpad);
+            (w - bar_hpad - Self::header_right_extras(scale) - 80 * s - 12 * s).max(bar_hpad);
         let mut row_y = content_top + bar_vpad;
         let mut x = bar_hpad;
         let mut rows = 1_i32;
@@ -487,29 +524,8 @@ impl Layout {
             (zoom_graph.height - zoom_header_h).max(0),
         );
 
-        // One decimal of millisecond precision needs five cells (`999.9`) for
-        // the cursor readout; four-digit static scales still fit comfortably.
-        let y_axis_needed = font::text_width("999.9", scale) as i32 + 6 * s;
-        let compute_sub_graph = |panel: Rect| -> (Rect, Rect, Rect) {
-            let plot_x = panel.x;
-            let plot_y = panel.y;
-            let plot_w = panel.width.max(0);
-            let axis_h = metrics.axis_h.min(panel.height.max(0));
-            let plot_h = (panel.height - axis_h).max(0);
-            let plot = Rect::new(plot_x, plot_y, plot_w, plot_h);
-            let axis = Rect::new(panel.x, panel.bottom() - axis_h, plot_w, axis_h);
-            let y_axis_w = y_axis_needed.min(plot_w / 2).max(0);
-            let data = Rect::new(
-                plot.x + y_axis_w,
-                plot.y,
-                (plot.width - y_axis_w).max(0),
-                plot.height.max(0),
-            );
-            (plot, data, axis)
-        };
-
-        let (plot, data, axis) = compute_sub_graph(graph_rect);
-        let (zoom_plot, zoom_data, zoom_axis) = compute_sub_graph(zoom_graph_body);
+        let (plot, data, axis) = compute_sub_graph(graph_rect, metrics, scale);
+        let (zoom_plot, zoom_data, zoom_axis) = compute_sub_graph(zoom_graph_body, metrics, scale);
 
         Self {
             width: w,
@@ -561,6 +577,53 @@ impl Layout {
         }
     }
 
+    /// Collapse the bottom-right zoom/focus panel when no focus range is active.
+    ///
+    /// In the desktop side-by-side layout the mini-MTR table expands vertically
+    /// to reclaim the full right-hand height; in stacked/narrow layouts the main
+    /// graph expands horizontally to reclaim the full bottom width.
+    pub(crate) fn set_zoom_visible(&mut self, zoom_visible: bool, font_px: u32) {
+        if self.mtr_only || zoom_visible {
+            return;
+        }
+        let stacked = self.stats.x == 0 && self.stats.width == self.body.width;
+        self.zoom_graph = Rect::EMPTY;
+        self.zoom_header = Rect::EMPTY;
+        self.zoom_reset = Rect::EMPTY;
+        self.zoom_graph_body = Rect::EMPTY;
+        self.zoom_plot = Rect::EMPTY;
+        self.zoom_data = Rect::EMPTY;
+        self.zoom_axis = Rect::EMPTY;
+        if stacked {
+            self.graph = Rect::new(0, self.graph.y, self.body.width, self.graph.height);
+            let (plot, data, axis) = compute_sub_graph(self.graph, self.metrics, font_px);
+            self.plot = plot;
+            self.data = data;
+            self.axis = axis;
+            self.v_divider_x = 0;
+        } else {
+            self.stats = Rect::new(
+                self.stats.x,
+                self.body.y,
+                self.stats.width,
+                self.body.height,
+            );
+            self.h_divider_y = 0;
+        }
+    }
+
+    /// Width reserved for the inline ICMP packet-size pill.
+    fn packet_size_width(scale: u32) -> i32 {
+        let s = font::ui_scale(scale);
+        font::text_width("1472 B", scale) as i32 + 8 * s
+    }
+
+    /// Width reserved for the inline DSCP/ToS pill.
+    fn dscp_width(scale: u32) -> i32 {
+        let s = font::ui_scale(scale);
+        font::text_width("DSCP 63", scale) as i32 + 8 * s
+    }
+
     /// Width reserved to the left of the host field for the MTR toggle.
     fn mtr_toggle_width(scale: u32) -> i32 {
         let s = font::ui_scale(scale);
@@ -582,9 +645,13 @@ impl Layout {
     }
 
     /// Space the header must keep free to the left of the host field:
-    /// interval arrows, interval text, and the MTR toggle.
+    /// packet size, DSCP, interval arrows, interval text, and the MTR toggle.
     fn header_right_extras(scale: u32) -> i32 {
-        Self::interval_arrow_width(scale)
+        Self::packet_size_width(scale)
+            + Self::header_gap(scale)
+            + Self::dscp_width(scale)
+            + Self::header_gap(scale)
+            + Self::interval_arrow_width(scale)
             + Self::header_gap(scale)
             + Self::interval_text_width(scale)
             + Self::header_gap(scale)
@@ -686,6 +753,35 @@ impl Layout {
         )
     }
 
+    /// Inline DSCP/ToS selector, immediately left of the interval arrows.
+    pub(crate) fn header_dscp_rect(&self, scale: u32) -> Rect {
+        let up = self.header_interval_up_rect(scale);
+        let input = self.header_input_rect(scale);
+        if up.is_empty() || input.is_empty() {
+            return Rect::EMPTY;
+        }
+        let width = Self::dscp_width(scale);
+        let x = up.x - Self::header_gap(scale) - width;
+        if x < self.header.x {
+            return Rect::EMPTY;
+        }
+        Rect::new(x, input.y, width, input.height)
+    }
+
+    /// Inline ICMP packet-size selector, immediately left of the DSCP selector.
+    pub(crate) fn header_packet_size_rect(&self, scale: u32) -> Rect {
+        let dscp = self.header_dscp_rect(scale);
+        if dscp.is_empty() {
+            return Rect::EMPTY;
+        }
+        let width = Self::packet_size_width(scale);
+        let x = dscp.x - Self::header_gap(scale) - width;
+        if x < self.header.x {
+            return Rect::EMPTY;
+        }
+        Rect::new(x, dscp.y, width, dscp.height)
+    }
+
     /// The `MTR` view toggle, immediately left of the host field.
     pub(crate) fn header_mtr_rect(&self, scale: u32) -> Rect {
         let input = self.header_input_rect(scale);
@@ -735,7 +831,11 @@ impl Layout {
     /// showing the graph crosshair, the divider neither highlights nor accepts
     /// a drag. It can still be grabbed from the right-hand pane.
     pub(crate) fn hit_v_divider(&self, x: i32, y: i32) -> bool {
-        if self.mtr_only || self.data.contains(x, y) || self.zoom_data.contains(x, y) {
+        if self.mtr_only
+            || self.v_divider_x <= 0
+            || self.data.contains(x, y)
+            || self.zoom_data.contains(x, y)
+        {
             return false;
         }
         let tol = u32::try_from(4 * self.scale as i32).unwrap_or(0);
@@ -744,7 +844,7 @@ impl Layout {
 
     /// Whether a point hits the draggable horizontal divider.
     pub(crate) fn hit_h_divider(&self, x: i32, y: i32) -> bool {
-        if self.mtr_only {
+        if self.mtr_only || self.h_divider_y <= self.stats.y {
             return false;
         }
         let tol = u32::try_from(4 * self.scale as i32).unwrap_or(0);
@@ -805,6 +905,13 @@ enum DragMode {
     },
 }
 
+struct FocusStatsCache {
+    generation: u64,
+    t0_ms: u64,
+    t1_ms: u64,
+    stats: Vec<WindowHopStats>,
+}
+
 /// Per-tab monitor source plus that tab's own snapshot, view window, and
 /// scroll state. Switching tabs never transfers view state between hosts.
 struct Tab {
@@ -814,6 +921,7 @@ struct Tab {
     last_generation: u64,
     view_cache: Option<ViewCache>,
     zoom_view_cache: Option<ViewCache>,
+    focus_stats_cache: Option<FocusStatsCache>,
     view_end_ms: u64,
     view_span_ms: u64,
     zoom_range: Option<(u64, u64)>,
@@ -825,6 +933,8 @@ struct Tab {
     selected_preset: Option<SpanPreset>,
     last_preset: SpanPreset,
     interval_request: Option<u64>,
+    packet_size_request: Option<u16>,
+    dscp_request: Option<u8>,
     hop_offset: usize,
     table_offset: usize,
     selected_row: Option<usize>,
@@ -860,6 +970,7 @@ impl Tab {
             last_generation,
             view_cache: None,
             zoom_view_cache: None,
+            focus_stats_cache: None,
             view_end_ms: end,
             view_span_ms: preset.span_ms(),
             zoom_range: None,
@@ -868,6 +979,8 @@ impl Tab {
             selected_preset: Some(preset),
             last_preset: preset,
             interval_request: None,
+            packet_size_request: None,
+            dscp_request: None,
             hop_offset: 0,
             table_offset: 0,
             selected_row: selected_hop,
@@ -939,11 +1052,29 @@ impl Tab {
         clamp_tab_scroll(self, layout);
     }
 
-    /// Drop a pending interval request once the monitor reports it.
+    /// Drop a pending interval/probe-param request once the monitor reports it.
     fn sync_interval_request(&mut self) {
         if self.interval_request == Some(self.snapshot.interval_ms) {
             self.interval_request = None;
         }
+        if self.packet_size_request == Some(self.snapshot.packet_size) {
+            self.packet_size_request = None;
+        }
+        if self.dscp_request == Some(self.snapshot.dscp) {
+            self.dscp_request = None;
+        }
+    }
+
+    fn effective_packet_size(&self) -> u16 {
+        self.packet_size_request
+            .unwrap_or(self.snapshot.packet_size)
+            .clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE)
+    }
+
+    fn effective_dscp(&self) -> u8 {
+        self.dscp_request
+            .unwrap_or(self.snapshot.dscp)
+            .min(MAX_DSCP)
     }
 
     /// Drop cached aggregations after an explicit view change.
@@ -1030,6 +1161,9 @@ pub struct UiApp {
     input_active: bool,
     input_error: Option<String>,
     theme: ThemeChoice,
+    ip_version: IpVersion,
+    ip_menu_open: bool,
+    ip_menu_index: usize,
     lang: Lang,
     language_menu_open: bool,
     language_menu_index: usize,
@@ -1037,6 +1171,15 @@ pub struct UiApp {
     font_px: u32,
     font_input: String,
     font_input_active: bool,
+    size_input: String,
+    size_input_active: bool,
+    dscp_input: String,
+    dscp_input_active: bool,
+    clipboard_pending: Option<String>,
+    copy_flash: Option<(table::CopyFlash, Instant)>,
+    context_menu: Option<table::ContextMenuState>,
+    whois: Option<table::WhoisModalState>,
+    whois_rx: Option<mpsc::Receiver<crate::whois::WhoisResult>>,
     zoom_pct: u32,
     metrics: Metrics,
     split_x_ratio: f32,
@@ -1166,6 +1309,7 @@ impl UiApp {
         };
         if let Some(index) = active {
             layout.set_mtr_only(tabs[index].mtr_only);
+            layout.set_zoom_visible(tabs[index].zoom_range.is_some(), font_px);
         }
         let input_active = active.is_none() && factory.is_some();
         Self {
@@ -1177,6 +1321,9 @@ impl UiApp {
             input_active,
             input_error: None,
             theme: opts.theme,
+            ip_version: opts.ip_version,
+            ip_menu_open: false,
+            ip_menu_index: ip_version_index(opts.ip_version),
             lang: opts.lang,
             language_menu_open: false,
             language_menu_index: match opts.lang {
@@ -1187,6 +1334,15 @@ impl UiApp {
             font_px,
             font_input: font_px.to_string(),
             font_input_active: false,
+            size_input: DEFAULT_PACKET_SIZE.to_string(),
+            size_input_active: false,
+            dscp_input: DEFAULT_DSCP.to_string(),
+            dscp_input_active: false,
+            clipboard_pending: None,
+            copy_flash: None,
+            context_menu: None,
+            whois: None,
+            whois_rx: None,
             zoom_pct,
             metrics,
             split_x_ratio,
@@ -1257,6 +1413,8 @@ impl UiApp {
                     self.drag = None;
                     self.input_active = false;
                     self.input_error = None;
+                    self.context_menu = None;
+                    self.blur_probe_inputs();
                     if self.font_input_active {
                         self.font_input_active = false;
                         self.commit_font_input();
@@ -1301,6 +1459,43 @@ impl UiApp {
         }
         if let Some((text, kind)) = history_status {
             self.set_status(text, kind);
+            self.needs_redraw = true;
+        }
+        // Poll an in-flight WHOIS lookup without blocking the UI thread.
+        if let Some(rx) = self.whois_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Some(modal) = self.whois.as_mut() {
+                        if modal.ip == result.ip {
+                            modal.server = result.server;
+                            modal.lines = result.lines;
+                            modal.is_error = result.is_error;
+                            modal.loading = false;
+                            modal.scroll = 0;
+                        }
+                    }
+                    self.whois_rx = None;
+                    self.needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(modal) = self.whois.as_mut() {
+                        if modal.loading {
+                            modal.loading = false;
+                            modal.is_error = true;
+                            modal.lines = vec!["WHOIS lookup cancelled".to_string()];
+                        }
+                    }
+                    self.whois_rx = None;
+                    self.needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Drive the brief copy-to-clipboard highlight halo fade smoothly.
+        if let Some((_, started)) = self.copy_flash {
+            if started.elapsed() >= COPY_FLASH_DURATION {
+                self.copy_flash = None;
+            }
             self.needs_redraw = true;
         }
         // The platform only calls `after_draw` after a blit. Keep a frame
@@ -1356,14 +1551,24 @@ impl UiApp {
         let mut table_tooltip: Option<table::TableTooltip> = None;
         let columns = self.layout.data.width.max(1) as u32;
         let zoom_columns = self.layout.zoom_data.width.max(1) as u32;
+        let overlay_open = self.help_open
+            || self.settings_open
+            || self.whois.is_some()
+            || self.context_menu.is_some();
+        let copy_flash = self.active_copy_flash();
         if let Some(index) = self.active {
             if !self.layout.mtr_only {
-                self.ensure_zoom_view(zoom_columns);
+                if !self.layout.zoom_graph.is_empty() {
+                    self.ensure_zoom_view(zoom_columns);
+                }
                 self.ensure_view(columns);
             }
+            self.ensure_focus_stats();
             let tab = &mut self.tabs[index];
             let cache = tab.view_cache.take();
             let zoom_cache = tab.zoom_view_cache.take();
+            let focus_cache = tab.focus_stats_cache.take();
+            let zoom_highlight = tab.zoom_range;
             let (zoom_t0, zoom_t1) = tab.effective_zoom_range();
             let paused = tab
                 .paused_override
@@ -1371,6 +1576,10 @@ impl UiApp {
             {
                 let view = cache.as_ref().map(|cache| &cache.data);
                 let zoom_view = zoom_cache.as_ref().map(|cache| &cache.data);
+                let focus_stats = focus_cache
+                    .as_ref()
+                    .filter(|_| zoom_highlight.is_some())
+                    .map(|cache| cache.stats.as_slice());
                 let mut frame = Frame {
                     canvas,
                     theme,
@@ -1380,13 +1589,12 @@ impl UiApp {
                     snapshot: &tab.snapshot,
                     view,
                     zoom_view,
+                    focus_stats,
+                    copy_flash,
+                    zoom_highlight,
                     zoom_t0,
                     zoom_t1,
-                    hover: if self.help_open || self.settings_open {
-                        None
-                    } else {
-                        self.hover
-                    },
+                    hover: if overlay_open { None } else { self.hover },
                     dragging_v: matches!(
                         self.drag,
                         Some(DragMode::VDivider | DragMode::BothDividers)
@@ -1399,7 +1607,7 @@ impl UiApp {
                     table_offset: tab.table_offset,
                     selected_row: tab.selected_row,
                     selected_hop: tab.selected_hop,
-                    table_hover: self.table_hover,
+                    table_hover: if overlay_open { None } else { self.table_hover },
                     paused,
                     follow: tab.follow,
                     selected_preset: tab.selected_preset,
@@ -1420,6 +1628,7 @@ impl UiApp {
             }
             tab.view_cache = cache;
             tab.zoom_view_cache = zoom_cache;
+            tab.focus_stats_cache = focus_cache;
             // Host-entry box on the far-right of the second (control) bar.
             let input_rect = self.host_input_rect();
             tabs::draw_input(
@@ -1434,9 +1643,7 @@ impl UiApp {
                 self.factory.is_some(),
                 self.lang,
             );
-            let active_hover = (!self.help_open && !self.settings_open)
-                .then_some(self.hover)
-                .flatten();
+            let active_hover = (!overlay_open).then_some(self.hover).flatten();
             let mtr_rect = self.layout.header_mtr_rect(self.font_px);
             tabs::draw_mtr_toggle(
                 canvas,
@@ -1447,10 +1654,16 @@ impl UiApp {
                 active_hover.is_some_and(|(hx, hy)| mtr_rect.contains(hx, hy)),
                 self.lang,
             );
-            let interval_ms = self
+            let (interval_ms, packet_size, dscp) = self
                 .active_tab()
-                .map(|tab| tab.interval_request.unwrap_or(tab.snapshot.interval_ms))
-                .unwrap_or(0);
+                .map(|tab| {
+                    (
+                        tab.interval_request.unwrap_or(tab.snapshot.interval_ms),
+                        tab.effective_packet_size(),
+                        tab.effective_dscp(),
+                    )
+                })
+                .unwrap_or((0, DEFAULT_PACKET_SIZE, DEFAULT_DSCP));
             tabs::draw_interval_controls(
                 canvas,
                 theme,
@@ -1461,6 +1674,37 @@ impl UiApp {
                 self.font_px,
                 active_hover,
             );
+            {
+                use std::fmt::Write as _;
+                let size_rect = self.layout.header_packet_size_rect(self.font_px);
+                let mut size_buf = font::TextBuf::<16>::new();
+                let _ = write!(size_buf, "{packet_size} B");
+                tabs::draw_probe_param_box(
+                    canvas,
+                    theme,
+                    size_rect,
+                    self.font_px,
+                    size_buf.as_str(),
+                    self.size_input.as_str(),
+                    self.size_input_active,
+                    packet_size != DEFAULT_PACKET_SIZE,
+                    active_hover.is_some_and(|(hx, hy)| size_rect.contains(hx, hy)),
+                );
+                let dscp_rect = self.layout.header_dscp_rect(self.font_px);
+                let mut dscp_buf = font::TextBuf::<16>::new();
+                let _ = write!(dscp_buf, "DSCP {dscp}");
+                tabs::draw_probe_param_box(
+                    canvas,
+                    theme,
+                    dscp_rect,
+                    self.font_px,
+                    dscp_buf.as_str(),
+                    self.dscp_input.as_str(),
+                    self.dscp_input_active,
+                    dscp != DEFAULT_DSCP,
+                    active_hover.is_some_and(|(hx, hy)| dscp_rect.contains(hx, hy)),
+                );
+            }
         } else {
             let launcher_area = self.launcher_area();
             tabs::draw_launcher(
@@ -1486,13 +1730,38 @@ impl UiApp {
                 self.lang,
             );
         }
-        if !self.settings_open && !self.help_open {
+        if !overlay_open {
             if let Some((hx, hy)) = self.hover {
                 let tab_tip = tab_tooltip
                     .and_then(|index| self.tabs.get(index))
                     .map(|tab| tab.name.as_str());
                 if let Some(tip) = tab_tip {
                     table::draw_tooltip(canvas, theme, hx, hy, tip, self.font_px);
+                } else if self.active.is_some()
+                    && self
+                        .layout
+                        .header_packet_size_rect(self.font_px)
+                        .contains(hx, hy)
+                {
+                    table::draw_tooltip(
+                        canvas,
+                        theme,
+                        hx,
+                        hy,
+                        i18n::PACKET_SIZE_TIP.get(self.lang),
+                        self.font_px,
+                    );
+                } else if self.active.is_some()
+                    && self.layout.header_dscp_rect(self.font_px).contains(hx, hy)
+                {
+                    table::draw_tooltip(
+                        canvas,
+                        theme,
+                        hx,
+                        hy,
+                        i18n::DSCP_TIP.get(self.lang),
+                        self.font_px,
+                    );
                 } else if let Some(target) = table_tooltip {
                     match target {
                         table::TableTooltip::Ptr(hop) => {
@@ -1517,6 +1786,9 @@ impl UiApp {
             self.font_px,
             self.footer_status.as_ref(),
         );
+        if let Some(menu) = self.context_menu.as_ref() {
+            table::draw_context_menu(canvas, theme, menu, self.font_px, self.hover, self.lang);
+        }
         if self.settings_open {
             let popover = self.settings_popover();
             tabs::draw_settings_popover(
@@ -1529,6 +1801,9 @@ impl UiApp {
                 self.zoom_pct,
                 self.theme == ThemeChoice::Dark,
                 self.hover,
+                self.ip_version,
+                self.ip_menu_open,
+                self.ip_menu_index,
                 self.lang,
                 self.language_menu_open,
                 self.language_menu_index,
@@ -1540,6 +1815,17 @@ impl UiApp {
                 theme,
                 &self.layout,
                 self.font_px,
+                self.hover,
+                self.lang,
+            );
+        }
+        if let Some(modal) = self.whois.as_ref() {
+            table::draw_whois_modal(
+                canvas,
+                theme,
+                &self.layout,
+                self.font_px,
+                modal,
                 self.hover,
                 self.lang,
             );
@@ -1591,15 +1877,20 @@ impl UiApp {
             let interval_ms = tab.interval_request.unwrap_or(tab.snapshot.interval_ms);
             let interval_ms =
                 (interval_ms > 0).then(|| interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS));
+            let packet_size = tab.effective_packet_size();
+            let dscp = tab.effective_dscp();
             tabs.push(SavedTab {
                 target: target.to_string(),
                 selection,
                 interval_ms,
                 mtr_only: Some(tab.mtr_only),
+                packet_size: Some(packet_size),
+                dscp: Some(dscp),
             });
         }
         SavedState {
             theme: self.theme,
+            ip_version: self.ip_version,
             lang: self.lang,
             font_px: self.font_px,
             zoom_pct: self.zoom_pct,
@@ -1700,6 +1991,9 @@ impl UiApp {
     /// Recompute the integer layout for the current size, font, and view mode.
     fn recompute_layout(&mut self) {
         let mtr_only = self.active_tab().is_some_and(|tab| tab.mtr_only);
+        let zoom_visible = self
+            .active_tab()
+            .is_some_and(|tab| tab.zoom_range.is_some());
         let mut layout = Layout::compute(
             self.width,
             self.height,
@@ -1709,6 +2003,7 @@ impl UiApp {
             self.split_y_ratio,
         );
         layout.set_mtr_only(mtr_only);
+        layout.set_zoom_visible(zoom_visible, self.font_px);
         self.layout = layout;
     }
 
@@ -1728,6 +2023,9 @@ impl UiApp {
     /// timeframe/zoom, and the window back to the default size.
     fn reset_settings(&mut self) -> bool {
         self.theme = ThemeChoice::default();
+        self.ip_version = IpVersion::Auto;
+        self.ip_menu_open = false;
+        self.ip_menu_index = ip_version_index(self.ip_version);
         self.lang = Lang::default();
         self.language_menu_open = false;
         self.language_menu_index = match self.lang {
@@ -1737,6 +2035,8 @@ impl UiApp {
         self.font_px = 14;
         self.font_input = self.font_px.to_string();
         self.font_input_active = false;
+        self.size_input_active = false;
+        self.dscp_input_active = false;
         self.zoom_pct = 100;
         self.scale = 1;
         self.metrics = Metrics::for_zoom(self.zoom_pct, self.font_px);
@@ -1744,11 +2044,13 @@ impl UiApp {
         self.split_y_ratio = DEFAULT_SPLIT_Y;
         self.default_span_ms = DEFAULT_SPAN_MS;
         for tab in &mut self.tabs {
+            tab.source.set_ip_version(self.ip_version);
             tab.mtr_only = false;
             tab.set_timeframe(SpanPreset::Minute5);
             tab.zoom_range = None;
             tab.zoom_span_ms = None;
             tab.zoom_view_cache = None;
+            tab.focus_stats_cache = None;
         }
         self.width = DEFAULT_WINDOW_WIDTH;
         self.height = DEFAULT_WINDOW_HEIGHT;
@@ -1782,6 +2084,11 @@ impl UiApp {
         self.window_command.take()
     }
 
+    /// Take any pending plain-text clipboard write requested by a copy action.
+    pub fn take_clipboard_text(&mut self) -> Option<String> {
+        self.clipboard_pending.take()
+    }
+
     /// Update whether the OS window is currently maximized (for the restore icon).
     pub fn set_maximized(&mut self, maximized: bool) {
         if self.maximized != maximized {
@@ -1793,10 +2100,15 @@ impl UiApp {
     /// Whether a client-area coordinate lies in an empty draggable caption area
     /// (either the top tab bar or the second control bar).
     pub fn is_draggable_caption(&self, x: i32, y: i32) -> bool {
-        // Overlays and text entry must receive the click that dismisses or
-        // blurs them. On Windows a caption hit becomes `HTCAPTION`, so the app
-        // would never see a click on the top bar while settings is open.
-        if self.settings_open || self.help_open || self.input_active {
+        // Blocking overlays must receive clicks that dismiss them. Text input
+        // focus (including the fresh launcher's auto-focused host field) does
+        // NOT block dragging empty titlebar space so the very first click can
+        // move the window natively.
+        if self.settings_open
+            || self.help_open
+            || self.whois.is_some()
+            || self.context_menu.is_some()
+        {
             return false;
         }
         if self.layout.tab_bar.contains(x, y) {
@@ -1807,6 +2119,11 @@ impl UiApp {
             return self.layout.hit_button(x, y).is_none()
                 && !self.host_input_rect().contains(x, y)
                 && !self.layout.header_mtr_rect(self.font_px).contains(x, y)
+                && !self
+                    .layout
+                    .header_packet_size_rect(self.font_px)
+                    .contains(x, y)
+                && !self.layout.header_dscp_rect(self.font_px).contains(x, y)
                 && !self
                     .layout
                     .header_interval_text_rect(self.font_px)
@@ -1854,9 +2171,12 @@ impl UiApp {
 
     fn draw_tab_strip(&self, canvas: &mut Canvas, theme: &Theme) -> Option<usize> {
         let geometry = self.tab_bar_geometry();
-        let active_hover = (!self.help_open && !self.settings_open)
-            .then_some(self.hover)
-            .flatten();
+        let active_hover = (!self.help_open
+            && !self.settings_open
+            && self.whois.is_none()
+            && self.context_menu.is_none())
+        .then_some(self.hover)
+        .flatten();
         let mut tooltip: Option<usize> = None;
         let mut timer_buf = font::TextBuf::<32>::new();
         for (index, tab) in self.tabs.iter().take(MAX_TABS).enumerate() {
@@ -2251,6 +2571,32 @@ impl UiApp {
         }
     }
 
+    fn ensure_focus_stats(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let Some((t0, t1)) = tab.zoom_range else {
+            tab.focus_stats_cache = None;
+            return;
+        };
+        let generation = tab.last_generation;
+        let hit = tab.focus_stats_cache.as_ref().is_some_and(|cache| {
+            cache.generation == generation && cache.t0_ms == t0 && cache.t1_ms == t1
+        });
+        if !hit {
+            if let Some(stats) = tab.source.window_stats(t0, t1) {
+                tab.focus_stats_cache = Some(FocusStatsCache {
+                    generation,
+                    t0_ms: t0,
+                    t1_ms: t1,
+                    stats,
+                });
+            } else {
+                tab.focus_stats_cache = None;
+            }
+        }
+    }
+
     fn apply_zoom_brush(&mut self, x0: i32, x1: i32) {
         let data = self.layout.data;
         let Some(tab) = self.active_tab_mut() else {
@@ -2259,6 +2605,7 @@ impl UiApp {
         if data.width <= 1 {
             return;
         }
+        let was_hidden = tab.zoom_range.is_none();
         let left = x0.min(x1).clamp(data.x, data.right());
         let right = x0.max(x1).clamp(data.x, data.right());
         let span = tab.view_span_ms.max(MIN_SPAN_MS);
@@ -2276,6 +2623,11 @@ impl UiApp {
         }
         tab.zoom_range = Some((zt0, zt1));
         tab.zoom_view_cache = None;
+        tab.focus_stats_cache = None;
+        if was_hidden {
+            self.recompute_layout();
+            self.clamp_scroll();
+        }
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) -> bool {
@@ -2342,6 +2694,7 @@ impl UiApp {
                             let (clamped_t0, clamped_t1) = clamp_zoom_to_view(tab, span, new_t1);
                             tab.zoom_range = Some((clamped_t0, clamped_t1));
                             tab.zoom_view_cache = None;
+                            tab.focus_stats_cache = None;
                         }
                     }
                     self.drag = Some(DragMode::ZoomPan {
@@ -2443,7 +2796,21 @@ impl UiApp {
             self.input_error = None;
             self.needs_redraw = true;
         }
+        let size_rect = self.layout.header_packet_size_rect(self.font_px);
+        let dscp_rect = self.layout.header_dscp_rect(self.font_px);
+        if self.size_input_active && !size_rect.contains(x, y) {
+            self.commit_size_input();
+        }
+        if self.dscp_input_active && !dscp_rect.contains(x, y) {
+            self.commit_dscp_input();
+        }
         if button == MouseButton::Right {
+            if self.whois.is_some() {
+                self.whois = None;
+                self.whois_rx = None;
+                self.needs_redraw = true;
+                return true;
+            }
             if self.help_open || self.settings_open {
                 if self.font_input_active {
                     self.font_input_active = false;
@@ -2451,7 +2818,43 @@ impl UiApp {
                 }
                 self.help_open = false;
                 self.settings_open = false;
+                self.ip_menu_open = false;
                 self.language_menu_open = false;
+                self.needs_redraw = true;
+                return true;
+            }
+            if self.active.is_some() && self.layout.stats.contains(x, y) {
+                if let Some(tab) = self.active_tab() {
+                    if let Some((hop_index, responder)) = table::table_row_responder_at(
+                        &self.layout,
+                        tab.table_offset,
+                        &tab.snapshot,
+                        x,
+                        y,
+                    ) {
+                        if let Some(hop) = tab.snapshot.hops.get(hop_index) {
+                            let ip = if responder == 0 {
+                                hop.addr
+                            } else {
+                                hop.alternates.get(responder - 1).copied()
+                            };
+                            self.context_menu = Some(table::ContextMenuState {
+                                x,
+                                y,
+                                hop_index,
+                                responder,
+                                ip,
+                                ptr: (responder == 0).then(|| hop.name.clone()).flatten(),
+                                asn: (responder == 0).then_some(hop.asn).flatten(),
+                                is_focused: tab.selected_hop == Some(hop_index),
+                            });
+                            self.needs_redraw = true;
+                            return true;
+                        }
+                    }
+                }
+            }
+            if self.context_menu.take().is_some() {
                 self.needs_redraw = true;
                 return true;
             }
@@ -2474,6 +2877,38 @@ impl UiApp {
         if button != MouseButton::Left {
             return false;
         }
+        if let Some(modal) = self.whois.as_ref() {
+            let (card, copy_btn, close_btn, _) =
+                table::whois_modal_rects(&self.layout, self.font_px, self.lang);
+            if copy_btn.contains(x, y) && !modal.loading && !modal.lines.is_empty() {
+                let text = modal.lines.join("\n");
+                self.copy_to_clipboard(text, None);
+                return true;
+            }
+            if close_btn.contains(x, y) || !card.contains(x, y) {
+                self.whois = None;
+                self.whois_rx = None;
+                self.needs_redraw = true;
+            }
+            return true;
+        }
+        if let Some(menu) = self.context_menu.clone() {
+            let hit = table::context_menu_hit(
+                &menu,
+                self.layout.width,
+                self.layout.height,
+                self.font_px,
+                self.lang,
+                x,
+                y,
+            );
+            self.context_menu = None;
+            self.needs_redraw = true;
+            if let Some(Some(action)) = hit {
+                self.execute_context_action(&menu, action);
+            }
+            return true;
+        }
         let geometry = self.tab_bar_geometry();
         if self.help_open {
             let (card, close_btn) =
@@ -2486,6 +2921,20 @@ impl UiApp {
         }
         if self.settings_open {
             let popover = self.settings_popover();
+            if self.ip_menu_open {
+                if let Some(version) = popover.ip_version_option_at(x, y) {
+                    self.ip_menu_open = false;
+                    self.set_ip_version(version);
+                    return true;
+                }
+                if popover.ip_version_button.contains(x, y) {
+                    self.ip_menu_open = false;
+                    self.needs_redraw = true;
+                    return true;
+                }
+                self.ip_menu_open = false;
+                self.needs_redraw = true;
+            }
             if self.language_menu_open {
                 if let Some(lang) = popover.language_option_at(x, y) {
                     self.lang = lang;
@@ -2534,11 +2983,25 @@ impl UiApp {
                     self.mark_state_dirty();
                     return true;
                 }
+                Some(tabs::SettingsHit::IpVersionToggle) => {
+                    if self.font_input_active {
+                        self.font_input_active = false;
+                        self.commit_font_input();
+                    }
+                    self.language_menu_open = false;
+                    self.ip_menu_open = !self.ip_menu_open;
+                    if self.ip_menu_open {
+                        self.ip_menu_index = ip_version_index(self.ip_version);
+                    }
+                    self.needs_redraw = true;
+                    return true;
+                }
                 Some(tabs::SettingsHit::LanguageToggle) => {
                     if self.font_input_active {
                         self.font_input_active = false;
                         self.commit_font_input();
                     }
+                    self.ip_menu_open = false;
                     self.language_menu_open = !self.language_menu_open;
                     if self.language_menu_open {
                         self.language_menu_index = match self.lang {
@@ -2563,6 +3026,7 @@ impl UiApp {
                         self.commit_font_input();
                     }
                     self.settings_open = false;
+                    self.ip_menu_open = false;
                     self.language_menu_open = false;
                     self.needs_redraw = true;
                     return true;
@@ -2580,6 +3044,7 @@ impl UiApp {
                         self.commit_font_input();
                     }
                     self.settings_open = false;
+                    self.ip_menu_open = false;
                     self.language_menu_open = false;
                     self.needs_redraw = true;
                     // The dismissing click is consumed: it must not also close
@@ -2606,12 +3071,18 @@ impl UiApp {
         }
         if geometry.settings_at(x, y) {
             self.settings_open = !self.settings_open;
+            self.ip_menu_open = false;
             self.language_menu_open = false;
             if self.settings_open {
                 self.help_open = false;
+                self.context_menu = None;
+                self.whois = None;
+                self.whois_rx = None;
                 self.input_active = false;
+                self.blur_probe_inputs();
                 self.font_input = self.font_px.to_string();
                 self.font_input_active = true;
+                self.ip_menu_index = ip_version_index(self.ip_version);
                 self.language_menu_index = match self.lang {
                     Lang::En => 0,
                     Lang::PtBr => 1,
@@ -2654,6 +3125,40 @@ impl UiApp {
             return true;
         }
         if self.active.is_some() {
+            if size_rect.contains(x, y) {
+                if let Some(tab) = self.active_tab() {
+                    if tab.source.is_replay() || tab.snapshot.state == RunState::Replay {
+                        self.set_status(
+                            i18n::REPLAY_READ_ONLY.get(self.lang).to_string(),
+                            StatusKind::Info,
+                        );
+                    } else {
+                        self.size_input = tab.effective_packet_size().to_string();
+                        self.size_input_active = true;
+                        self.dscp_input_active = false;
+                        self.input_active = false;
+                    }
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
+            if dscp_rect.contains(x, y) {
+                if let Some(tab) = self.active_tab() {
+                    if tab.source.is_replay() || tab.snapshot.state == RunState::Replay {
+                        self.set_status(
+                            i18n::REPLAY_READ_ONLY.get(self.lang).to_string(),
+                            StatusKind::Info,
+                        );
+                    } else {
+                        self.dscp_input = tab.effective_dscp().to_string();
+                        self.dscp_input_active = true;
+                        self.size_input_active = false;
+                        self.input_active = false;
+                    }
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
             if self
                 .layout
                 .header_interval_up_rect(self.font_px)
@@ -2697,22 +3202,56 @@ impl UiApp {
             self.needs_redraw = true;
             return true;
         }
-        // Reset button in the zoomed graph header restores the default
-        // live-tail window (or clears a brushed range).
+        // Reset button in the zoomed graph header clears the brushed focus
+        // range and collapses the zoom panel back out.
         if self.layout.zoom_reset.contains(x, y) {
             if let Some(tab) = self.active_tab_mut() {
                 tab.zoom_range = None;
                 tab.zoom_span_ms = None;
                 tab.zoom_view_cache = None;
+                tab.focus_stats_cache = None;
+                self.recompute_layout();
+                self.clamp_scroll();
                 self.needs_redraw = true;
                 return true;
             }
         }
-        // Clicking an MTR table row selects/unselects that hop for the dedicated graph.
+        // Clicking directly on an IP, PTR, or ASN value copies it to clipboard
+        // with a brief visual highlight; clicking anywhere else on a row
+        // toggles hop selection for the dedicated graph.
         if self.layout.stats.contains(x, y) {
             let Some(index) = self.active else {
                 return false;
             };
+            let copy_hit = self.tabs.get(index).and_then(|tab| {
+                let focus_stats = tab
+                    .focus_stats_cache
+                    .as_ref()
+                    .filter(|_| tab.zoom_range.is_some())
+                    .map(|c| c.stats.as_slice());
+                table::table_copy_hit(
+                    &self.layout,
+                    self.font_px,
+                    tab.table_offset,
+                    &tab.snapshot,
+                    focus_stats,
+                    x,
+                    y,
+                    self.lang,
+                )
+            });
+            if let Some(hit) = copy_hit {
+                self.copy_to_clipboard(
+                    hit.text,
+                    Some(table::CopyFlash {
+                        hop_index: hit.hop_index,
+                        responder: hit.responder,
+                        field: hit.field,
+                        alpha: 255,
+                    }),
+                );
+                return true;
+            }
             let Some(tab) = self.tabs.get_mut(index) else {
                 return false;
             };
@@ -2766,13 +3305,25 @@ impl UiApp {
             return false;
         }
         let drag = self.drag.take();
-        // A plain click (without dragging) in the main graph unselects custom zoom.
+        // A plain click (without dragging) in the main graph clears custom
+        // focus and collapses the zoom panel back out.
         if let Some(DragMode::ZoomBrush { moved: false, .. }) = drag {
-            if let Some(tab) = self.active_tab_mut() {
+            let cleared = if let Some(tab) = self.active_tab_mut() {
                 if tab.zoom_range.is_some() {
                     tab.zoom_range = None;
+                    tab.zoom_span_ms = None;
                     tab.zoom_view_cache = None;
+                    tab.focus_stats_cache = None;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if cleared {
+                self.recompute_layout();
+                self.clamp_scroll();
             }
         }
         self.needs_redraw = true;
@@ -2780,8 +3331,34 @@ impl UiApp {
     }
 
     fn on_wheel(&mut self, x: i32, y: i32, delta: i32) -> bool {
-        if delta == 0 || self.help_open || self.settings_open || self.active.is_none() {
+        if delta == 0 || self.help_open || self.settings_open || self.context_menu.is_some() {
             return false;
+        }
+        if let Some(modal) = self.whois.as_mut() {
+            let (_, _, _, body) = table::whois_modal_rects(&self.layout, self.font_px, self.lang);
+            let line_h = font::line_height(self.font_px) as i32 + 2 * font::ui_scale(self.font_px);
+            let visible = (body.height / line_h.max(1)).max(1) as usize;
+            let max_scroll = modal.lines.len().saturating_sub(visible);
+            if delta > 0 {
+                modal.scroll = modal.scroll.saturating_sub(3);
+            } else {
+                modal.scroll = (modal.scroll + 3).min(max_scroll);
+            }
+            self.needs_redraw = true;
+            return true;
+        }
+        if self.active.is_none() {
+            return false;
+        }
+        if self
+            .layout
+            .header_packet_size_rect(self.font_px)
+            .contains(x, y)
+        {
+            return self.step_packet_size(if delta > 0 { 1 } else { -1 });
+        }
+        if self.layout.header_dscp_rect(self.font_px).contains(x, y) {
+            return self.step_dscp(if delta > 0 { 1 } else { -1 });
         }
         if self.layout.stats.contains(x, y) {
             let Some(index) = self.active else {
@@ -2847,6 +3424,7 @@ impl UiApp {
             tab.zoom_span_ms = Some(new_span);
         }
         tab.zoom_view_cache = None;
+        tab.focus_stats_cache = None;
     }
 
     fn zoom_at(&mut self, x: i32, delta: i32) {
@@ -2898,16 +3476,86 @@ impl UiApp {
     }
 
     fn on_key(&mut self, key: Key) -> bool {
+        if let Some(modal) = self.whois.as_mut() {
+            let (_, _, _, body) = table::whois_modal_rects(&self.layout, self.font_px, self.lang);
+            let line_h = font::line_height(self.font_px) as i32 + 2 * font::ui_scale(self.font_px);
+            let visible = (body.height / line_h.max(1)).max(1) as usize;
+            let max_scroll = modal.lines.len().saturating_sub(visible);
+            return match key {
+                Key::Escape => {
+                    self.whois = None;
+                    self.whois_rx = None;
+                    self.needs_redraw = true;
+                    true
+                }
+                Key::Up => {
+                    modal.scroll = modal.scroll.saturating_sub(1);
+                    self.needs_redraw = true;
+                    true
+                }
+                Key::Down => {
+                    modal.scroll = (modal.scroll + 1).min(max_scroll);
+                    self.needs_redraw = true;
+                    true
+                }
+                _ => false,
+            };
+        }
+        if self.context_menu.is_some() {
+            if key == Key::Escape {
+                self.context_menu = None;
+                self.needs_redraw = true;
+                return true;
+            }
+            return false;
+        }
         // Hop focus follows the arrow keys from anywhere, including while the
-        // host field or settings text entry has keyboard focus. The language
-        // menu keeps its own up/down navigation.
+        // host field or settings text entry has keyboard focus. Open settings
+        // dropdown menus keep their own up/down navigation.
         if matches!(key, Key::Up | Key::Down)
-            && !(self.settings_open && self.language_menu_open)
+            && !(self.settings_open && (self.language_menu_open || self.ip_menu_open))
             && self.active.is_some()
         {
             return self.move_hop_focus(if key == Key::Up { -1 } else { 1 });
         }
         if self.settings_open {
+            if self.ip_menu_open {
+                match key {
+                    Key::Escape => {
+                        self.ip_menu_open = false;
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                    Key::Up => {
+                        let count = tabs::IP_VERSION_OPTIONS.len();
+                        self.ip_menu_index = (self.ip_menu_index + count - 1) % count;
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                    Key::Down => {
+                        let count = tabs::IP_VERSION_OPTIONS.len();
+                        self.ip_menu_index = (self.ip_menu_index + 1) % count;
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                    Key::Enter => {
+                        if let Some(version) =
+                            tabs::IP_VERSION_OPTIONS.get(self.ip_menu_index).copied()
+                        {
+                            self.ip_menu_open = false;
+                            self.set_ip_version(version);
+                        } else {
+                            self.ip_menu_open = false;
+                            self.needs_redraw = true;
+                        }
+                        return true;
+                    }
+                    _ => {
+                        self.ip_menu_open = false;
+                        self.needs_redraw = true;
+                    }
+                }
+            }
             if self.language_menu_open {
                 match key {
                     Key::Escape => {
@@ -2945,6 +3593,7 @@ impl UiApp {
                         self.commit_font_input();
                     }
                     self.settings_open = false;
+                    self.ip_menu_open = false;
                     self.language_menu_open = false;
                     self.needs_redraw = true;
                     return true;
@@ -2989,6 +3638,64 @@ impl UiApp {
             return match key {
                 Key::F1 | Key::Escape => {
                     self.help_open = false;
+                    self.needs_redraw = true;
+                    true
+                }
+                _ => false,
+            };
+        }
+        if self.size_input_active {
+            return match key {
+                Key::Escape => {
+                    self.size_input_active = false;
+                    self.needs_redraw = true;
+                    true
+                }
+                Key::Enter => {
+                    self.commit_size_input();
+                    true
+                }
+                Key::Backspace | Key::Delete => {
+                    self.size_input.pop();
+                    self.needs_redraw = true;
+                    true
+                }
+                Key::Char(ch) if ch.is_ascii_digit() => {
+                    if self.size_input.len() < 4 {
+                        self.size_input.push(ch);
+                    } else {
+                        self.size_input.clear();
+                        self.size_input.push(ch);
+                    }
+                    self.needs_redraw = true;
+                    true
+                }
+                _ => false,
+            };
+        }
+        if self.dscp_input_active {
+            return match key {
+                Key::Escape => {
+                    self.dscp_input_active = false;
+                    self.needs_redraw = true;
+                    true
+                }
+                Key::Enter => {
+                    self.commit_dscp_input();
+                    true
+                }
+                Key::Backspace | Key::Delete => {
+                    self.dscp_input.pop();
+                    self.needs_redraw = true;
+                    true
+                }
+                Key::Char(ch) if ch.is_ascii_digit() => {
+                    if self.dscp_input.len() < 2 {
+                        self.dscp_input.push(ch);
+                    } else {
+                        self.dscp_input.clear();
+                        self.dscp_input.push(ch);
+                    }
                     self.needs_redraw = true;
                     true
                 }
@@ -3119,7 +3826,7 @@ impl UiApp {
             self.set_input_error(i18n::INPUT_NO_SPACES.get(self.lang));
             return true;
         }
-        if !character.is_ascii_alphanumeric() && !matches!(character, '.' | '-' | '_') {
+        if !character.is_ascii_alphanumeric() && !matches!(character, '.' | '-' | '_' | ':') {
             self.set_input_error(i18n::INPUT_CHARSET.get(self.lang));
             return true;
         }
@@ -3177,6 +3884,7 @@ impl UiApp {
         let host_owned = host.to_string();
         match factory(&host_owned) {
             Ok(source) => {
+                source.set_ip_version(self.ip_version);
                 self.tabs.push(Tab::new(source, self.default_span_ms));
                 self.active = Some(self.tabs.len() - 1);
                 self.recompute_layout();
@@ -3225,6 +3933,9 @@ impl UiApp {
         self.clamp_scroll();
         self.input_active = false;
         self.input_error = None;
+        self.blur_probe_inputs();
+        self.context_menu = None;
+        self.copy_flash = None;
         self.footer_status = None;
         self.footer_status_at = None;
         self.table_hover = None;
@@ -3279,6 +3990,9 @@ impl UiApp {
         }
         self.drag = None;
         self.table_hover = None;
+        self.blur_probe_inputs();
+        self.context_menu = None;
+        self.copy_flash = None;
         self.title_dirty = true;
         self.needs_redraw = true;
         self.mark_state_dirty();
@@ -3354,10 +4068,19 @@ impl UiApp {
         if !self.reset_timeframe() {
             return false;
         }
-        if let Some(tab) = self.active_tab_mut() {
+        let had_zoom = if let Some(tab) = self.active_tab_mut() {
+            let had = tab.zoom_range.is_some();
             tab.zoom_range = None;
             tab.zoom_span_ms = None;
             tab.zoom_view_cache = None;
+            tab.focus_stats_cache = None;
+            had
+        } else {
+            false
+        };
+        if had_zoom {
+            self.recompute_layout();
+            self.clamp_scroll();
         }
         true
     }
@@ -3466,8 +4189,17 @@ impl UiApp {
             }
             preset => {
                 if let Some(span) = preset.span() {
-                    if let Some(tab) = self.active_tab_mut() {
+                    let zoom_changed = if let Some(tab) = self.active_tab_mut() {
+                        let had = tab.zoom_range.is_some();
                         tab.set_timeframe(span);
+                        tab.focus_stats_cache = None;
+                        had != tab.zoom_range.is_some()
+                    } else {
+                        false
+                    };
+                    if zoom_changed {
+                        self.recompute_layout();
+                        self.clamp_scroll();
                     }
                     self.default_span_ms = span.span_ms();
                     self.mark_state_dirty();
@@ -3488,11 +4220,281 @@ impl UiApp {
     fn toggle_help(&mut self) -> bool {
         self.help_open = !self.help_open;
         self.settings_open = false;
+        self.ip_menu_open = false;
         self.language_menu_open = false;
+        self.context_menu = None;
+        self.whois = None;
+        self.whois_rx = None;
         self.input_active = false;
+        self.blur_probe_inputs();
         self.table_hover = None;
         self.needs_redraw = true;
         true
+    }
+
+    fn set_ip_version(&mut self, version: IpVersion) {
+        self.ip_version = version;
+        self.ip_menu_index = ip_version_index(version);
+        for tab in &self.tabs {
+            tab.source.set_ip_version(version);
+        }
+        self.mark_state_dirty();
+        self.needs_redraw = true;
+    }
+
+    fn blur_probe_inputs(&mut self) {
+        if self.size_input_active {
+            self.commit_size_input();
+        }
+        if self.dscp_input_active {
+            self.commit_dscp_input();
+        }
+    }
+
+    fn apply_packet_size(&mut self, bytes: u16) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let bytes = bytes.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE);
+        let source = Arc::clone(&tab.source);
+        match source.set_packet_size(bytes) {
+            Ok(()) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.packet_size_request = Some(bytes);
+                }
+                self.size_input = bytes.to_string();
+                self.mark_state_dirty();
+                self.set_status(i18n::packet_size_set(self.lang, bytes), StatusKind::Info);
+            }
+            Err(error) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.packet_size_request = None;
+                }
+                self.set_status(error, StatusKind::Error);
+            }
+        }
+        self.needs_redraw = true;
+        true
+    }
+
+    fn step_packet_size(&mut self, direction: i32) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let current = tab.effective_packet_size();
+        let next = if direction > 0 {
+            PACKET_SIZES
+                .iter()
+                .copied()
+                .find(|&v| v > current)
+                .unwrap_or(MAX_PACKET_SIZE)
+        } else {
+            PACKET_SIZES
+                .iter()
+                .rev()
+                .copied()
+                .find(|&v| v < current)
+                .unwrap_or(MIN_PACKET_SIZE)
+        };
+        self.apply_packet_size(next)
+    }
+
+    fn commit_size_input(&mut self) {
+        self.size_input_active = false;
+        if let Ok(parsed) = self.size_input.trim().parse::<u16>() {
+            let clamped = parsed.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE);
+            self.apply_packet_size(clamped);
+        } else {
+            self.needs_redraw = true;
+        }
+    }
+
+    fn apply_dscp(&mut self, dscp: u8) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let dscp = dscp.min(MAX_DSCP);
+        let source = Arc::clone(&tab.source);
+        match source.set_dscp(dscp) {
+            Ok(()) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.dscp_request = Some(dscp);
+                }
+                self.dscp_input = dscp.to_string();
+                self.mark_state_dirty();
+                self.set_status(i18n::dscp_set(self.lang, dscp), StatusKind::Info);
+            }
+            Err(error) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.dscp_request = None;
+                }
+                self.set_status(error, StatusKind::Error);
+            }
+        }
+        self.needs_redraw = true;
+        true
+    }
+
+    fn step_dscp(&mut self, direction: i32) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let current = tab.effective_dscp();
+        let next = if direction > 0 {
+            DSCP_PRESETS
+                .iter()
+                .copied()
+                .find(|&v| v > current)
+                .unwrap_or(MAX_DSCP)
+        } else {
+            DSCP_PRESETS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&v| v < current)
+                .unwrap_or(0)
+        };
+        self.apply_dscp(next)
+    }
+
+    fn commit_dscp_input(&mut self) {
+        self.dscp_input_active = false;
+        if let Ok(parsed) = self.dscp_input.trim().parse::<u8>() {
+            let clamped = parsed.min(MAX_DSCP);
+            self.apply_dscp(clamped);
+        } else {
+            self.needs_redraw = true;
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: String, flash: Option<table::CopyFlash>) {
+        let preview = text.lines().next().unwrap_or(&text).trim();
+        let status = i18n::copied_status(self.lang, preview);
+        self.clipboard_pending = Some(text);
+        self.copy_flash = flash.map(|f| (f, Instant::now()));
+        self.set_status(status, StatusKind::Success);
+        self.needs_redraw = true;
+    }
+
+    fn active_copy_flash(&self) -> Option<table::CopyFlash> {
+        let (mut flash, started) = self.copy_flash?;
+        let elapsed = started.elapsed();
+        if elapsed >= COPY_FLASH_DURATION {
+            return None;
+        }
+        let frac = 1.0 - (elapsed.as_secs_f32() / COPY_FLASH_DURATION.as_secs_f32());
+        flash.alpha = (frac.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Some(flash)
+    }
+
+    fn execute_context_action(
+        &mut self,
+        menu: &table::ContextMenuState,
+        action: table::ContextAction,
+    ) {
+        match action {
+            table::ContextAction::CopyIp => {
+                if let Some(ip) = menu.ip {
+                    self.copy_to_clipboard(
+                        ip.to_string(),
+                        Some(table::CopyFlash {
+                            hop_index: menu.hop_index,
+                            responder: menu.responder,
+                            field: table::CopyField::Ip,
+                            alpha: 255,
+                        }),
+                    );
+                }
+            }
+            table::ContextAction::CopyPtr => {
+                if let Some(ptr) = menu.ptr.clone() {
+                    self.copy_to_clipboard(
+                        ptr,
+                        Some(table::CopyFlash {
+                            hop_index: menu.hop_index,
+                            responder: 0,
+                            field: table::CopyField::Ptr,
+                            alpha: 255,
+                        }),
+                    );
+                }
+            }
+            table::ContextAction::CopyAsn => {
+                if let Some(asn) = menu.asn {
+                    self.copy_to_clipboard(
+                        asn.to_string(),
+                        Some(table::CopyFlash {
+                            hop_index: menu.hop_index,
+                            responder: 0,
+                            field: table::CopyField::Asn,
+                            alpha: 255,
+                        }),
+                    );
+                }
+            }
+            table::ContextAction::CopyRow => {
+                let text = self.active_tab().and_then(|tab| {
+                    let hop = tab.snapshot.hops.get(menu.hop_index)?;
+                    let focus = tab
+                        .focus_stats_cache
+                        .as_ref()
+                        .filter(|_| tab.zoom_range.is_some())
+                        .map(|c| c.stats.as_slice());
+                    Some(table::format_hop_row_text(hop, focus))
+                });
+                if let Some(text) = text {
+                    self.copy_to_clipboard(text, None);
+                }
+            }
+            table::ContextAction::CopyTable => {
+                let text = self.active_tab().map(|tab| {
+                    let focus = tab
+                        .focus_stats_cache
+                        .as_ref()
+                        .filter(|_| tab.zoom_range.is_some())
+                        .map(|c| c.stats.as_slice());
+                    table::format_mtr_table_text(&tab.snapshot, focus)
+                });
+                if let Some(text) = text {
+                    self.copy_to_clipboard(text, None);
+                }
+            }
+            table::ContextAction::Whois => {
+                if let Some(ip) = menu.ip {
+                    self.start_whois(ip);
+                }
+            }
+            table::ContextAction::ToggleFocus => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.auto_select_last = false;
+                    tab.pending_selection = None;
+                    if tab.selected_hop == Some(menu.hop_index) {
+                        tab.selected_hop = None;
+                    } else if menu.hop_index < tab.snapshot.hops.len() {
+                        tab.selected_hop = Some(menu.hop_index);
+                    }
+                    tab.selected_row = tab.selected_hop;
+                }
+                self.mark_state_dirty();
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    fn start_whois(&mut self, ip: std::net::IpAddr) {
+        self.context_menu = None;
+        self.settings_open = false;
+        self.help_open = false;
+        self.whois = Some(table::WhoisModalState {
+            ip,
+            server: String::new(),
+            loading: true,
+            lines: Vec::new(),
+            is_error: false,
+            scroll: 0,
+        });
+        self.whois_rx = Some(crate::whois::spawn_lookup(ip));
+        self.needs_redraw = true;
     }
 }
 
@@ -3575,6 +4577,9 @@ struct Frame<'a> {
     snapshot: &'a Snapshot,
     view: Option<&'a ViewData>,
     zoom_view: Option<&'a ViewData>,
+    focus_stats: Option<&'a [WindowHopStats]>,
+    copy_flash: Option<table::CopyFlash>,
+    zoom_highlight: Option<(u64, u64)>,
     zoom_t0: u64,
     zoom_t1: u64,
     hover: Option<(i32, i32)>,
@@ -3627,6 +4632,8 @@ impl Frame<'_> {
                 self.layout,
                 self.scale,
                 self.snapshot,
+                self.focus_stats,
+                self.copy_flash,
                 self.table_offset,
                 self.selected_row,
                 self.table_hover,
@@ -3650,7 +4657,7 @@ impl Frame<'_> {
             self.hop_offset,
             self.selected_hop,
             self.hover,
-            Some((self.zoom_t0, self.zoom_t1)),
+            self.zoom_highlight,
             self.lang,
         );
         let (table_offset, table_tooltip) = table::draw_table(
@@ -3659,26 +4666,30 @@ impl Frame<'_> {
             self.layout,
             self.scale,
             self.snapshot,
+            self.focus_stats,
+            self.copy_flash,
             self.table_offset,
             self.selected_row,
             self.table_hover,
             self.hover,
             self.lang,
         );
-        graph::draw_zoom_graph(
-            self.canvas,
-            self.theme,
-            self.layout,
-            self.scale,
-            self.snapshot,
-            self.zoom_view,
-            self.hop_offset,
-            self.selected_hop,
-            self.hover,
-            self.zoom_t0,
-            self.zoom_t1,
-            self.lang,
-        );
+        if !self.layout.zoom_graph.is_empty() {
+            graph::draw_zoom_graph(
+                self.canvas,
+                self.theme,
+                self.layout,
+                self.scale,
+                self.snapshot,
+                self.zoom_view,
+                self.hop_offset,
+                self.selected_hop,
+                self.hover,
+                self.zoom_t0,
+                self.zoom_t1,
+                self.lang,
+            );
+        }
         graph::draw_dividers(
             self.canvas,
             self.theme,

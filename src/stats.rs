@@ -4,9 +4,9 @@
 //! and jitter are derived only when a [`HopSnapshot`] is requested, so the hot
 //! path stays allocation-free.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
-use crate::model::{HopSnapshot, NO_REPLY};
+use crate::model::{HopSnapshot, NO_REPLY, WindowHopStats};
 
 /// Mutable counters for one TTL.
 #[derive(Clone, Debug, Default)]
@@ -66,10 +66,32 @@ impl HopStats {
     pub fn snapshot(
         &self,
         ttl: u8,
-        addr: Option<Ipv4Addr>,
+        addr: Option<IpAddr>,
         name: Option<String>,
         asn: Option<u32>,
     ) -> HopSnapshot {
+        let win = self.window_snapshot(ttl);
+        HopSnapshot {
+            ttl,
+            addr,
+            name,
+            asn,
+            sent: win.sent,
+            recv: win.recv,
+            loss_pct: win.loss_pct,
+            last_ms: win.last_ms,
+            min_ms: win.min_ms,
+            max_ms: win.max_ms,
+            avg_ms: win.avg_ms,
+            stddev_ms: win.stddev_ms,
+            jitter_ms: win.jitter_ms,
+            route_changes: self.route_changes,
+            alternates: Vec::new(),
+        }
+    }
+
+    /// Build a window-scoped statistics summary for one hop.
+    pub fn window_snapshot(&self, ttl: u8) -> WindowHopStats {
         let loss_pct = if self.sent == 0 {
             0.0
         } else {
@@ -89,11 +111,8 @@ impl HopStats {
             )
         };
 
-        HopSnapshot {
+        WindowHopStats {
             ttl,
-            addr,
-            name,
-            asn,
             sent: self.sent,
             recv: self.recv,
             loss_pct,
@@ -103,8 +122,6 @@ impl HopStats {
             avg_ms,
             stddev_ms,
             jitter_ms: self.jitter_ema.map(|v| v / 10.0),
-            route_changes: self.route_changes,
-            alternates: Vec::new(),
         }
     }
 }

@@ -2497,9 +2497,9 @@ mod tests {
             unix_ms: 0,
             ttl,
             old,
-            new: Some(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+            new: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2))),
         };
-        let prev = Some(std::net::Ipv4Addr::new(10, 0, 0, 1));
+        let prev = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)));
         assert!(route_event_in_target(&snapshot, &event(12, prev)));
         assert!(!route_event_in_target(&snapshot, &event(12, None)));
         assert!(!route_event_in_target(&snapshot, &event(13, prev)));

@@ -214,6 +214,41 @@ struct XDestroyWindowEvent {
     window: c_ulong,
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+struct XSelectionRequestEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    owner: c_ulong,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct XSelectionEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+
+const SELECTION_REQUEST: c_int = 30;
+const SELECTION_NOTIFY: c_int = 31;
+const XA_ATOM: c_ulong = 4;
+const XA_STRING: c_ulong = 31;
+const PROP_MODE_REPLACE: c_int = 0;
+
 /// Xlib's error event, read only by the process-wide error handler.
 #[repr(C)]
 #[allow(dead_code)]
@@ -355,6 +390,21 @@ type FlushFn = unsafe extern "C" fn(*mut Display) -> c_int;
 type ErrorHandlerFn = unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int;
 // SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
 type SetErrorHandlerFn = unsafe extern "C" fn(Option<ErrorHandlerFn>) -> Option<ErrorHandlerFn>;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type SetSelectionOwnerFn = unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, c_ulong) -> c_int;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type ChangePropertyFn = unsafe extern "C" fn(
+    *mut Display,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+    c_int,
+    c_int,
+    *const u8,
+    c_int,
+) -> c_int;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type SendEventFn = unsafe extern "C" fn(*mut Display, c_ulong, c_int, c_long, *mut XEvent) -> c_int;
 
 /// libX11 function table plus the `dlopen` handle that owns the library.
 ///
@@ -390,6 +440,9 @@ struct Xlib {
     lookup_string: LookupStringFn,
     flush: FlushFn,
     set_error_handler: SetErrorHandlerFn,
+    set_selection_owner: SetSelectionOwnerFn,
+    change_property: ChangePropertyFn,
+    send_event: SendEventFn,
 }
 
 impl Xlib {
@@ -595,6 +648,24 @@ impl Xlib {
             SetErrorHandlerFn,
             "XErrorHandler XSetErrorHandler(XErrorHandler)"
         );
+        symbol!(
+            set_selection_owner,
+            "XSetSelectionOwner",
+            SetSelectionOwnerFn,
+            "int XSetSelectionOwner(Display *, Atom, Window, Time)"
+        );
+        symbol!(
+            change_property,
+            "XChangeProperty",
+            ChangePropertyFn,
+            "int XChangeProperty(Display *, Window, Atom, Atom, int, int, const unsigned char *, int)"
+        );
+        symbol!(
+            send_event,
+            "XSendEvent",
+            SendEventFn,
+            "Status XSendEvent(Display *, Window, Bool, long, XEvent *)"
+        );
 
         Ok(Self {
             handle,
@@ -626,6 +697,9 @@ impl Xlib {
             lookup_string,
             flush,
             set_error_handler,
+            set_selection_owner,
+            change_property,
+            send_event,
         })
     }
 }
@@ -922,6 +996,10 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         (xlib.flush)(display.display);
     }
 
+    let atom_clipboard = intern_atom(&xlib, display.display, b"CLIPBOARD\0").unwrap_or(0);
+    let atom_utf8 = intern_atom(&xlib, display.display, b"UTF8_STRING\0").unwrap_or(0);
+    let atom_targets = intern_atom(&xlib, display.display, b"TARGETS\0").unwrap_or(0);
+    let mut clipboard_text = String::new();
     let mut published_minimum = (min_width, min_height);
     let mut app = app;
     // Align the app's internal canvas size with the OS window even before the
@@ -992,6 +1070,10 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
                 &mut event,
                 wm_protocols,
                 wm_delete,
+                atom_clipboard,
+                atom_utf8,
+                atom_targets,
+                &clipboard_text,
                 &mut window_destroyed,
             ) {
                 dirty = true;
@@ -1010,6 +1092,22 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
 
         if app.update() {
             dirty = true;
+        }
+        if let Some(text) = app.take_clipboard_text() {
+            clipboard_text = text;
+            if atom_clipboard != 0 {
+                // SAFETY: display and window are live handles; setting the
+                // CLIPBOARD selection owner is a core X11 request.
+                unsafe {
+                    (xlib.set_selection_owner)(
+                        display.display,
+                        atom_clipboard,
+                        window.window,
+                        CURRENT_TIME,
+                    );
+                    (xlib.flush)(display.display);
+                }
+            }
         }
         if apply_window_command(&xlib, &mut app, display.display, window.window) {
             dirty = true;
@@ -1187,6 +1285,10 @@ fn dispatch_event(
     event: &mut XEvent,
     wm_protocols: c_ulong,
     wm_delete: c_ulong,
+    atom_clipboard: c_ulong,
+    atom_utf8: c_ulong,
+    atom_targets: c_ulong,
+    clipboard_text: &str,
     window_destroyed: &mut bool,
 ) -> bool {
     // SAFETY: every XEvent starts with an int event type; the buffer is at
@@ -1296,6 +1398,70 @@ fn dispatch_event(
             let _destroy = unsafe { &*(event as *const XEvent as *const XDestroyWindowEvent) };
             *window_destroyed = true;
             app.handle(UiEvent::Close);
+            false
+        }
+        SELECTION_REQUEST => {
+            // SAFETY: XNextEvent wrote an XSelectionRequestEvent for this type.
+            let req = unsafe { &*(event as *const XEvent as *const XSelectionRequestEvent) };
+            let mut reply = XEvent { bytes: [0; 192] };
+            let prop = if req.property == 0 {
+                req.target
+            } else {
+                req.property
+            };
+            let mut served_prop = 0_u64;
+            if req.selection == atom_clipboard && prop != 0 {
+                if req.target == atom_targets && atom_targets != 0 {
+                    let targets: [c_ulong; 3] = [atom_targets, atom_utf8, XA_STRING];
+                    // SAFETY: `targets` is an owned stack array of 3 Atoms;
+                    // `display` and `req.requestor` come from the live X event.
+                    unsafe {
+                        (xlib.change_property)(
+                            display,
+                            req.requestor,
+                            prop,
+                            XA_ATOM,
+                            32,
+                            PROP_MODE_REPLACE,
+                            targets.as_ptr().cast::<u8>(),
+                            targets.len() as c_int,
+                        );
+                    }
+                    served_prop = prop;
+                } else if (atom_utf8 != 0 && req.target == atom_utf8) || req.target == XA_STRING {
+                    let bytes = clipboard_text.as_bytes();
+                    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+                    // SAFETY: `bytes` points to valid UTF-8 owned by the event
+                    // loop for the duration of this synchronous XChangeProperty.
+                    unsafe {
+                        (xlib.change_property)(
+                            display,
+                            req.requestor,
+                            prop,
+                            req.target,
+                            8,
+                            PROP_MODE_REPLACE,
+                            bytes.as_ptr(),
+                            len,
+                        );
+                    }
+                    served_prop = prop;
+                }
+            }
+            // SAFETY: `reply` is an aligned 192-byte XEvent buffer large enough
+            // for `XSelectionEvent`.
+            unsafe {
+                let notify = &mut *(&mut reply as *mut XEvent).cast::<XSelectionEvent>();
+                notify.event_type = SELECTION_NOTIFY;
+                notify.display = display;
+                notify.requestor = req.requestor;
+                notify.selection = req.selection;
+                notify.target = req.target;
+                notify.property = served_prop;
+                notify.time = req.time;
+                (xlib.send_event)(display, req.requestor, 0, 0, &mut reply);
+                (xlib.flush)(display);
+            }
             false
         }
         _ => false,

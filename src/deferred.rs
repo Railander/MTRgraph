@@ -15,10 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::config::{MAX_INTERVAL_MS, MIN_INTERVAL_MS, MonitorConfig};
+use crate::config::{
+    IpVersion, MAX_DSCP, MAX_INTERVAL_MS, MAX_PACKET_SIZE, MIN_INTERVAL_MS, MIN_PACKET_SIZE,
+    MonitorConfig,
+};
 use crate::engine::Monitor;
 use crate::i18n::{self, Lang};
-use crate::model::{MonitorSource, RunState, Snapshot, ViewData};
+use crate::model::{MonitorSource, RunState, Snapshot, ViewData, WindowHopStats};
 use crate::util::{lock_recover, wall_ms};
 
 /// Stack size for the monitor-start thread; the monitor spawns its own workers.
@@ -29,6 +32,9 @@ const STARTER_STACK_BYTES: usize = 256 * 1024;
 struct DeferredInfo {
     target: String,
     interval_ms: u64,
+    packet_size: u16,
+    dscp: u8,
+    ip_version: IpVersion,
     max_hops: u8,
     history_path: Option<PathBuf>,
     started_unix_ms: u64,
@@ -39,6 +45,9 @@ impl DeferredInfo {
         Self {
             target: config.target.clone(),
             interval_ms: config.interval_ms,
+            packet_size: config.packet_size,
+            dscp: config.dscp,
+            ip_version: config.ip_version,
             max_hops: config.max_hops,
             history_path: config.history_path.clone(),
             started_unix_ms: wall_ms(),
@@ -48,15 +57,17 @@ impl DeferredInfo {
 
 /// The monitor once the background starter has produced it, or its error.
 ///
-/// Pending pause/interval requests live in the same lock so a UI change made
-/// concurrently with publication can never be lost between reading the pending
-/// fields and storing `source`.
+/// Pending pause/interval/probe requests live in the same lock so a UI change
+/// made concurrently with publication can never be lost.
 #[derive(Default)]
 struct Ready {
     source: Option<Arc<dyn MonitorSource>>,
     error: Option<String>,
     pending_paused: Option<bool>,
     pending_interval: Option<u64>,
+    pending_packet_size: Option<u16>,
+    pending_dscp: Option<u8>,
+    pending_ip_version: Option<IpVersion>,
 }
 
 /// A monitor source that becomes available after a background start.
@@ -129,17 +140,38 @@ impl DeferredSource {
             }
         };
 
-        let (pending_paused, pending_interval) = {
+        let (
+            pending_paused,
+            pending_interval,
+            pending_packet_size,
+            pending_dscp,
+            pending_ip_version,
+        ) = {
             let mut ready = lock_recover(&self.ready);
             ready.source = Some(Arc::clone(&source));
             ready.error = None;
-            (ready.pending_paused.take(), ready.pending_interval.take())
+            (
+                ready.pending_paused.take(),
+                ready.pending_interval.take(),
+                ready.pending_packet_size.take(),
+                ready.pending_dscp.take(),
+                ready.pending_ip_version.take(),
+            )
         };
         if let Some(paused) = pending_paused {
             source.set_paused(paused);
         }
         if let Some(interval_ms) = pending_interval {
             let _ = source.set_interval(interval_ms);
+        }
+        if let Some(size) = pending_packet_size {
+            let _ = source.set_packet_size(size);
+        }
+        if let Some(dscp) = pending_dscp {
+            let _ = source.set_dscp(dscp);
+        }
+        if let Some(ip_version) = pending_ip_version {
+            source.set_ip_version(ip_version);
         }
         // Publish after the source is visible so a reader that observes the
         // new generation cannot miss the monitor it belongs to.
@@ -166,7 +198,12 @@ impl DeferredSource {
     fn placeholder_snapshot(&self) -> Snapshot {
         let mut snapshot = Snapshot::empty();
         snapshot.target.clone_from(&self.info.target);
-        snapshot.interval_ms = self.info.interval_ms;
+        let ready = lock_recover(&self.ready);
+        snapshot.interval_ms = ready.pending_interval.unwrap_or(self.info.interval_ms);
+        snapshot.packet_size = ready.pending_packet_size.unwrap_or(self.info.packet_size);
+        snapshot.dscp = ready.pending_dscp.unwrap_or(self.info.dscp);
+        snapshot.ip_version = ready.pending_ip_version.unwrap_or(self.info.ip_version);
+        drop(ready);
         snapshot.max_hops = self.info.max_hops;
         snapshot.started_unix_ms = self.info.started_unix_ms;
         snapshot.now_unix_ms = wall_ms().max(self.info.started_unix_ms);
@@ -255,6 +292,69 @@ impl MonitorSource for DeferredSource {
         match published {
             Some(source) => source.set_interval(interval_ms),
             None => Ok(()),
+        }
+    }
+
+    fn window_stats(&self, t0_ms: u64, t1_ms: u64) -> Option<Vec<WindowHopStats>> {
+        self.source()
+            .and_then(|source| source.window_stats(t0_ms, t1_ms))
+    }
+
+    fn set_packet_size(&self, packet_size: u16) -> Result<(), String> {
+        if !(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&packet_size) {
+            return Err(format!(
+                "packet size must be within {MIN_PACKET_SIZE}..={MAX_PACKET_SIZE} B"
+            ));
+        }
+        let published = {
+            let mut ready = lock_recover(&self.ready);
+            match &ready.source {
+                Some(source) => Some(Arc::clone(source)),
+                None => {
+                    ready.pending_packet_size = Some(packet_size);
+                    None
+                }
+            }
+        };
+        match published {
+            Some(source) => source.set_packet_size(packet_size),
+            None => Ok(()),
+        }
+    }
+
+    fn set_dscp(&self, dscp: u8) -> Result<(), String> {
+        if dscp > MAX_DSCP {
+            return Err(format!("DSCP must be within 0..={MAX_DSCP}"));
+        }
+        let published = {
+            let mut ready = lock_recover(&self.ready);
+            match &ready.source {
+                Some(source) => Some(Arc::clone(source)),
+                None => {
+                    ready.pending_dscp = Some(dscp);
+                    None
+                }
+            }
+        };
+        match published {
+            Some(source) => source.set_dscp(dscp),
+            None => Ok(()),
+        }
+    }
+
+    fn set_ip_version(&self, ip_version: IpVersion) {
+        let published = {
+            let mut ready = lock_recover(&self.ready);
+            match &ready.source {
+                Some(source) => Some(Arc::clone(source)),
+                None => {
+                    ready.pending_ip_version = Some(ip_version);
+                    None
+                }
+            }
+        };
+        if let Some(source) = published {
+            source.set_ip_version(ip_version);
         }
     }
 
@@ -384,6 +484,9 @@ mod tests {
             target: target.to_string(),
             interval_ms: 1000,
             max_hops: 30,
+            packet_size: crate::config::DEFAULT_PACKET_SIZE,
+            dscp: crate::config::DEFAULT_DSCP,
+            ip_version: crate::config::IpVersion::Auto,
             history_path: None,
             started_unix_ms: 1_000,
         }

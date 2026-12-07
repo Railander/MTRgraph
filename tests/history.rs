@@ -64,7 +64,10 @@ fn write_sample(path: &Path, max_hops: u8, cap: u64) -> (Vec<Tick>, Route) {
     let mut route = Route::default();
     for ttl in 1..=max_hops {
         let octet = ttl % 250;
-        route.set(ttl, Some(Ipv4Addr::new(10, 0, 0, octet.max(1))));
+        route.set(
+            ttl,
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet.max(1)))),
+        );
     }
     writer
         .write_route(1_700_000_000_500, max_hops, &route)
@@ -135,7 +138,10 @@ fn write_crafted_route(path: &Path, max_hops: u8, active_hops: u8) -> usize {
         .expect("tick before route");
     let mut route = Route::default();
     for ttl in 1..=max_hops {
-        route.set(ttl, Some(Ipv4Addr::new(10, 0, 0, ttl.max(1))));
+        route.set(
+            ttl,
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, ttl.max(1)))),
+        );
     }
     writer
         .write_route(1_700_000_000_500, max_hops, &route)
@@ -212,7 +218,7 @@ fn every_validated_header_field_is_rejected_when_corrupt() {
         (0, &[0]),
         (7, &[1]),
         (8, &[0]),
-        (8, &[3]),
+        (8, &[4]),
         (10, &[0x7F]),
         (12, &[0]),
         (12, &[65]),
@@ -460,7 +466,10 @@ fn writer_cap_reserves_end_and_finishes_cleanly() {
     let mut writer = HistoryWriter::create_with_cap(&path, &meta(3), cap).expect("writer");
     let mut route = Route::default();
     for ttl in 1..=3 {
-        route.set(ttl, Some(Ipv4Addr::new(10, 0, 0, ttl)));
+        route.set(
+            ttl,
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, ttl))),
+        );
     }
     writer
         .write_route(1_700_000_000_500, 3, &route)
@@ -614,7 +623,7 @@ fn non_tick_event_timestamps_must_not_move_backwards() {
     )
     .expect("writer");
     let mut route = Route::default();
-    route.set(1, Some(Ipv4Addr::new(10, 0, 0, 1)));
+    route.set(1, Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     writer
         .write_tick(&tick(start + 1_000, 0b1, &[5]))
         .expect("tick1");
@@ -662,7 +671,7 @@ fn equal_non_tick_timestamps_are_allowed() {
     )
     .expect("writer");
     let mut route = Route::default();
-    route.set(1, Some(Ipv4Addr::new(10, 0, 0, 1)));
+    route.set(1, Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     writer
         .write_tick(&tick(start + 1_000, 0b1, &[5]))
         .expect("tick");

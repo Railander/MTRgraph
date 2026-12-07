@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,10 +25,13 @@ use crate::util::Crc32;
 /// File magic (`MTRGv1\0\0`).
 pub const FILE_MAGIC: [u8; 8] = *b"MTRGv1\0\0";
 
-/// Format version written in the file header (v2 stores RTTs in 0.1 ms tenths).
-pub const VERSION: u16 = 2;
+/// Format version written in the file header (v3 adds IPv6 ROUTE blocks; 0.1 ms RTTs).
+pub const VERSION: u16 = 3;
 
-/// Legacy format version still accepted on read (v1 stored RTTs in whole ms).
+/// Legacy v2 format version still accepted on read (0.1 ms RTTs, IPv4-only routes).
+pub const LEGACY_VERSION_V2: u16 = 2;
+
+/// Legacy v1 format version still accepted on read (whole-ms RTTs, IPv4-only routes).
 pub const LEGACY_VERSION: u16 = 1;
 
 /// Exact file-header size in bytes.
@@ -40,8 +43,17 @@ pub const BLOCK_MAGIC: [u8; 4] = *b"MB01";
 /// Exact block-header size in bytes.
 pub const BLOCK_HEADER_LEN: usize = 16;
 
-/// Largest allowed declared block payload.
-pub const MAX_BLOCK_PAYLOAD: usize = 1024;
+/// Largest allowed declared block payload (supports 64 IPv6 hops in a v3 ROUTE block).
+pub const MAX_BLOCK_PAYLOAD: usize = 2048;
+
+/// Stride per hop in a v3 tagged IPv4/IPv6 ROUTE block (`1`-byte family + `16`-byte addr).
+const ROUTE_V3_ENTRY_LEN: usize = 17;
+
+/// ROUTE flags byte selecting legacy 4-byte IPv4 slots.
+const ROUTE_FLAG_IPV4: u8 = 0;
+
+/// ROUTE flags byte selecting v3 tagged 17-byte IPv4/IPv6 slots.
+const ROUTE_FLAG_TAGGED: u8 = 1;
 
 /// Fixed target field in the file header.
 pub const MAX_TARGET_FIELD_LEN: usize = 63;
@@ -450,22 +462,53 @@ impl HistoryWriter {
         }
         let ts = self.preview_ts(unix_ms, false)?;
         let hop_count = usize::from(active_hops);
-        let mut payload = [0_u8; ROUTE_FIXED_LEN + 4 * MAX_HOPS];
-        payload[0..8].copy_from_slice(&ts.to_le_bytes());
-        payload[8] = active_hops;
-        payload[9] = 0;
-        for slot in 0..hop_count {
-            let offset = ROUTE_FIXED_LEN + slot * 4;
-            let octets = route
-                .get(slot as u8 + 1)
-                .map_or([0_u8; 4], |addr| addr.octets());
-            payload[offset..offset + 4].copy_from_slice(&octets);
+        let has_ipv6 =
+            (0..hop_count).any(|slot| matches!(route.get(slot as u8 + 1), Some(IpAddr::V6(_))));
+        if has_ipv6 {
+            let mut payload = [0_u8; ROUTE_FIXED_LEN + ROUTE_V3_ENTRY_LEN * MAX_HOPS];
+            payload[0..8].copy_from_slice(&ts.to_le_bytes());
+            payload[8] = active_hops;
+            payload[9] = ROUTE_FLAG_TAGGED;
+            for slot in 0..hop_count {
+                let offset = ROUTE_FIXED_LEN + slot * ROUTE_V3_ENTRY_LEN;
+                match route.get(slot as u8 + 1) {
+                    None => {
+                        payload[offset] = 0;
+                    }
+                    Some(IpAddr::V4(v4)) => {
+                        payload[offset] = 4;
+                        payload[offset + 1..offset + 5].copy_from_slice(&v4.octets());
+                    }
+                    Some(IpAddr::V6(v6)) => {
+                        payload[offset] = 6;
+                        payload[offset + 1..offset + 17].copy_from_slice(&v6.octets());
+                    }
+                }
+            }
+            self.write_block(
+                BlockKind::Route,
+                active_hops,
+                &payload[..ROUTE_FIXED_LEN + ROUTE_V3_ENTRY_LEN * hop_count],
+            )?;
+        } else {
+            let mut payload = [0_u8; ROUTE_FIXED_LEN + 4 * MAX_HOPS];
+            payload[0..8].copy_from_slice(&ts.to_le_bytes());
+            payload[8] = active_hops;
+            payload[9] = ROUTE_FLAG_IPV4;
+            for slot in 0..hop_count {
+                let offset = ROUTE_FIXED_LEN + slot * 4;
+                let octets = match route.get(slot as u8 + 1) {
+                    Some(IpAddr::V4(v4)) => v4.octets(),
+                    _ => [0_u8; 4],
+                };
+                payload[offset..offset + 4].copy_from_slice(&octets);
+            }
+            self.write_block(
+                BlockKind::Route,
+                active_hops,
+                &payload[..ROUTE_FIXED_LEN + 4 * hop_count],
+            )?;
         }
-        self.write_block(
-            BlockKind::Route,
-            active_hops,
-            &payload[..ROUTE_FIXED_LEN + 4 * hop_count],
-        )?;
         self.commit_ts(ts, false);
         Ok(())
     }
@@ -528,8 +571,12 @@ pub fn is_disallowed_target_char(ch: char) -> bool {
         )
 }
 
+fn is_supported_version(version: u16) -> bool {
+    matches!(version, LEGACY_VERSION | LEGACY_VERSION_V2 | VERSION)
+}
+
 fn validate_meta(meta: &HistoryMeta) -> Result<(), HistoryError> {
-    if meta.version != VERSION && meta.version != LEGACY_VERSION {
+    if !is_supported_version(meta.version) {
         return Err(HistoryError::InvalidHeader("unsupported version"));
     }
     if meta.max_hops == 0 || usize::from(meta.max_hops) > MAX_HOPS {
@@ -578,7 +625,7 @@ fn write_block_to<W: Write>(
     // encoded bytes are exactly header followed by payload; the CRC covers
     // header bytes 4..12 plus the payload, as documented in `docs/FORMAT.md`.
     if payload.len() > MAX_BLOCK_PAYLOAD {
-        return Err(HistoryError::Limit("block payload exceeds 1024 bytes"));
+        return Err(HistoryError::Limit("block payload exceeds 2048 bytes"));
     }
     let mut block = [0_u8; BLOCK_HEADER_LEN + MAX_BLOCK_PAYLOAD];
     block[0..4].copy_from_slice(&BLOCK_MAGIC);
@@ -741,6 +788,7 @@ impl HistoryReader {
                             unix_ms,
                             active_hops,
                             route,
+                            ..
                         } => {
                             push_bounded_event(
                                 &mut events,
@@ -810,7 +858,7 @@ fn read_header<R: Read>(reader: &mut R) -> Result<HistoryMeta, HistoryError> {
         return Err(HistoryError::InvalidHeader("bad magic"));
     }
     let version = u16::from_le_bytes([header[8], header[9]]);
-    if version != VERSION && version != LEGACY_VERSION {
+    if !is_supported_version(version) {
         return Err(HistoryError::InvalidHeader("unsupported version"));
     }
     let header_len = u16::from_le_bytes([header[10], header[11]]);
@@ -878,6 +926,7 @@ enum ParsedBlock {
         unix_ms: u64,
         active_hops: u8,
         route: Box<Route>,
+        wire_payload_len: usize,
     },
     Interval {
         unix_ms: u64,
@@ -891,7 +940,9 @@ enum ParsedBlock {
 fn block_wire_len(block: &ParsedBlock, meta: &HistoryMeta) -> u64 {
     let payload = match block {
         ParsedBlock::Tick(_) => TICK_FIXED_LEN + 2 * usize::from(meta.max_hops),
-        ParsedBlock::Route { active_hops, .. } => ROUTE_FIXED_LEN + 4 * usize::from(*active_hops),
+        ParsedBlock::Route {
+            wire_payload_len, ..
+        } => *wire_payload_len,
         ParsedBlock::Interval { .. } => INTERVAL_PAYLOAD_LEN,
         ParsedBlock::End { .. } => END_PAYLOAD_LEN,
     };
@@ -971,12 +1022,12 @@ fn read_block_with<R: Read>(
     if payload_len > MAX_BLOCK_PAYLOAD {
         return Err(HistoryError::InvalidBlock {
             offset,
-            reason: "payload longer than 1024 bytes",
+            reason: "payload longer than 2048 bytes",
         });
     }
     let expected_crc = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
 
-    let expected_payload = match kind {
+    let payload_len_ok = match kind {
         BlockKind::Tick => {
             if hop_count != meta.max_hops {
                 return Err(HistoryError::InvalidBlock {
@@ -984,7 +1035,7 @@ fn read_block_with<R: Read>(
                     reason: "tick hop_count differs from max_hops",
                 });
             }
-            TICK_FIXED_LEN + 2 * usize::from(meta.max_hops)
+            payload_len == TICK_FIXED_LEN + 2 * usize::from(meta.max_hops)
         }
         BlockKind::Route => {
             if hop_count == 0 || hop_count > meta.max_hops {
@@ -993,7 +1044,9 @@ fn read_block_with<R: Read>(
                     reason: "route hop_count outside 1..=max_hops",
                 });
             }
-            ROUTE_FIXED_LEN + 4 * usize::from(hop_count)
+            let ipv4_len = ROUTE_FIXED_LEN + 4 * usize::from(hop_count);
+            let tagged_len = ROUTE_FIXED_LEN + ROUTE_V3_ENTRY_LEN * usize::from(hop_count);
+            payload_len == ipv4_len || (meta.version >= VERSION && payload_len == tagged_len)
         }
         BlockKind::Interval => {
             if hop_count != 0 {
@@ -1002,7 +1055,7 @@ fn read_block_with<R: Read>(
                     reason: "interval hop_count must be zero",
                 });
             }
-            INTERVAL_PAYLOAD_LEN
+            payload_len == INTERVAL_PAYLOAD_LEN
         }
         BlockKind::End => {
             if hop_count != 0 {
@@ -1011,10 +1064,10 @@ fn read_block_with<R: Read>(
                     reason: "end hop_count must be zero",
                 });
             }
-            END_PAYLOAD_LEN
+            payload_len == END_PAYLOAD_LEN
         }
     };
-    if payload_len != expected_payload {
+    if !payload_len_ok {
         return Err(HistoryError::InvalidBlock {
             offset,
             reason: "payload length does not match kind",
@@ -1085,29 +1138,81 @@ fn read_block_with<R: Read>(
                     reason: "route active_hops differs from hop_count",
                 });
             }
-            if payload[9] != 0 {
-                return Err(HistoryError::InvalidBlock {
-                    offset,
-                    reason: "route flags are non-zero",
-                });
-            }
             let mut route = Route::default();
-            for slot in 0..usize::from(active_hops) {
-                let base = ROUTE_FIXED_LEN + slot * 4;
-                let addr = Ipv4Addr::new(
-                    payload[base],
-                    payload[base + 1],
-                    payload[base + 2],
-                    payload[base + 3],
-                );
-                if !addr.is_unspecified() {
-                    route.set(slot as u8 + 1, Some(addr));
+            match payload[9] {
+                ROUTE_FLAG_IPV4 => {
+                    if payload_len != ROUTE_FIXED_LEN + 4 * usize::from(active_hops) {
+                        return Err(HistoryError::InvalidBlock {
+                            offset,
+                            reason: "route payload length does not match ipv4 flags",
+                        });
+                    }
+                    for slot in 0..usize::from(active_hops) {
+                        let base = ROUTE_FIXED_LEN + slot * 4;
+                        let addr = Ipv4Addr::new(
+                            payload[base],
+                            payload[base + 1],
+                            payload[base + 2],
+                            payload[base + 3],
+                        );
+                        if !addr.is_unspecified() {
+                            route.set(slot as u8 + 1, Some(IpAddr::V4(addr)));
+                        }
+                    }
+                }
+                ROUTE_FLAG_TAGGED if meta.version >= VERSION => {
+                    if payload_len
+                        != ROUTE_FIXED_LEN + ROUTE_V3_ENTRY_LEN * usize::from(active_hops)
+                    {
+                        return Err(HistoryError::InvalidBlock {
+                            offset,
+                            reason: "route payload length does not match tagged flags",
+                        });
+                    }
+                    for slot in 0..usize::from(active_hops) {
+                        let base = ROUTE_FIXED_LEN + slot * ROUTE_V3_ENTRY_LEN;
+                        match payload[base] {
+                            0 => {}
+                            4 => {
+                                let addr = Ipv4Addr::new(
+                                    payload[base + 1],
+                                    payload[base + 2],
+                                    payload[base + 3],
+                                    payload[base + 4],
+                                );
+                                if !addr.is_unspecified() {
+                                    route.set(slot as u8 + 1, Some(IpAddr::V4(addr)));
+                                }
+                            }
+                            6 => {
+                                let mut octets = [0_u8; 16];
+                                octets.copy_from_slice(&payload[base + 1..base + 17]);
+                                let addr = Ipv6Addr::from(octets);
+                                if !addr.is_unspecified() {
+                                    route.set(slot as u8 + 1, Some(IpAddr::V6(addr)));
+                                }
+                            }
+                            _ => {
+                                return Err(HistoryError::InvalidBlock {
+                                    offset,
+                                    reason: "unknown route address family",
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(HistoryError::InvalidBlock {
+                        offset,
+                        reason: "route flags are invalid",
+                    });
                 }
             }
             Ok(Some(ParsedBlock::Route {
                 unix_ms,
                 active_hops,
                 route: Box::new(route),
+                wire_payload_len: payload_len,
             }))
         }
         BlockKind::Interval => {
@@ -1189,7 +1294,7 @@ fn push_bounded_event(events: &mut VecDeque<HistoryEvent>, event: HistoryEvent) 
 }
 
 /// Responder array used by a ROUTE payload, exposing only known addresses.
-pub fn route_addresses(route: &Route, active_hops: u8) -> [Option<Ipv4Addr>; MAX_HOPS] {
+pub fn route_addresses(route: &Route, active_hops: u8) -> [Option<IpAddr>; MAX_HOPS] {
     let mut addresses = [None; MAX_HOPS];
     for (index, slot) in addresses.iter_mut().enumerate() {
         let ttl = index as u8 + 1;
@@ -1308,10 +1413,11 @@ mod tests {
                 unix_ms,
                 active_hops,
                 route,
+                ..
             })) => {
                 assert_eq!(unix_ms, 1_700_000_000_000);
                 assert_eq!(active_hops, 1);
-                assert_eq!(route.get(1), Some(Ipv4Addr::new(10, 0, 0, 1)));
+                assert_eq!(route.get(1), Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
             }
             Ok(Some(_)) => panic!("round trip decoded the wrong block kind"),
             Ok(None) => panic!("round trip ended before the block"),
@@ -1399,7 +1505,7 @@ mod tests {
         let path = dir.0.join("route.mtrg");
         let mut writer = HistoryWriter::create(&path, &meta()).expect("writer");
         let mut route = Route::default();
-        route.set(1, Some(Ipv4Addr::new(10, 0, 0, 1)));
+        route.set(1, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         writer
             .write_route(1_700_000_000_000, 1, &route)
             .expect("route");
@@ -1437,11 +1543,11 @@ mod tests {
     #[test]
     fn format_sizes_match_the_documentation() {
         assert_eq!(FILE_MAGIC, *b"MTRGv1\0\0");
-        assert_eq!(VERSION, 2);
+        assert_eq!(VERSION, 3);
         assert_eq!(HEADER_LEN, 128);
         assert_eq!(BLOCK_MAGIC, *b"MB01");
         assert_eq!(BLOCK_HEADER_LEN, 16);
-        assert_eq!(MAX_BLOCK_PAYLOAD, 1024);
+        assert_eq!(MAX_BLOCK_PAYLOAD, 2048);
         assert_eq!(MAX_TARGET_FIELD_LEN, 63);
         assert_eq!(TICK_FIXED_LEN, 16);
         assert_eq!(ROUTE_FIXED_LEN, 10);
@@ -1513,8 +1619,8 @@ mod tests {
         let path = dir.0.join("session.mtrg");
         let mut writer = HistoryWriter::create_with_cap(&path, &meta(), 1 << 20).expect("writer");
         let mut route = Route::default();
-        route.set(1, Some(Ipv4Addr::new(10, 0, 0, 1)));
-        route.set(2, Some(Ipv4Addr::new(10, 0, 0, 2)));
+        route.set(1, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        route.set(2, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
         writer
             .write_route(1_700_000_000_001, 2, &route)
             .expect("route");
@@ -1539,7 +1645,7 @@ mod tests {
         assert_eq!(loaded.events.len(), 2);
         match &loaded.events[0] {
             HistoryEvent::Route { route, .. } => {
-                assert_eq!(route.get(1), Some(Ipv4Addr::new(10, 0, 0, 1)));
+                assert_eq!(route.get(1), Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
             }
             _ => panic!("expected route event"),
         }
@@ -1549,6 +1655,39 @@ mod tests {
         }
         assert_eq!(loaded.truncated_at, None);
         assert_eq!(loaded.trailing_bytes, 0);
+    }
+
+    #[test]
+    fn v3_ipv6_route_round_trips_cleanly() {
+        let dir = TempDir::new("ipv6-roundtrip");
+        let path = dir.0.join("session.mtrg");
+        let mut writer = HistoryWriter::create(&path, &meta()).expect("create");
+        let mut route = Route::default();
+        let hop1 = IpAddr::V6("2001:db8::1".parse().expect("v6"));
+        let hop2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let hop3 = IpAddr::V6("2001:db8::3".parse().expect("v6"));
+        route.set(1, Some(hop1));
+        route.set(2, Some(hop2));
+        route.set(3, Some(hop3));
+        writer
+            .write_route(1_700_000_000_001, 3, &route)
+            .expect("route");
+        writer.finish(1_700_000_000_002).expect("finish");
+
+        let mut reader = HistoryReader::open(&path).expect("reader");
+        let loaded = reader.load(24).expect("load");
+        assert_eq!(loaded.truncated_at, None);
+        match &loaded.events[0] {
+            HistoryEvent::Route {
+                active_hops, route, ..
+            } => {
+                assert_eq!(*active_hops, 3);
+                assert_eq!(route.get(1), Some(hop1));
+                assert_eq!(route.get(2), Some(hop2));
+                assert_eq!(route.get(3), Some(hop3));
+            }
+            _ => panic!("expected route event"),
+        }
     }
 
     #[test]
@@ -1691,7 +1830,7 @@ mod tests {
 
         let mutations: [(usize, &[u8]); 8] = [
             (0, &[0x00]),         // magic
-            (8, &[0x03]),         // version
+            (8, &[0x04]),         // version
             (10, &[0x7f]),        // header length
             (12, &[0x00]),        // max_hops
             (13, &[0x02]),        // unknown flags
@@ -1906,7 +2045,7 @@ mod tests {
         let path = dir.0.join("fuzz.mtrg");
         let mut writer = HistoryWriter::create(&path, &meta()).expect("writer");
         let mut route = Route::default();
-        route.set(1, Some(Ipv4Addr::new(10, 0, 0, 1)));
+        route.set(1, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         writer
             .write_route(1_700_000_000_000, 1, &route)
             .expect("route");

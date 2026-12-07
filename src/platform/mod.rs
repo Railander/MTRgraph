@@ -6,7 +6,7 @@
 //! module-level justification and `SAFETY:` comments) plus `probe/windows.rs`.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -84,7 +84,7 @@ pub fn config_dir() -> io::Result<PathBuf> {
 /// Reverse-DNS lookup used only for display; control-character stripped and
 /// capped. Call only from the core's dedicated, queue-bounded PTR worker: a
 /// missing name yields `None`, and a slow resolver blocks that worker alone.
-pub fn reverse_dns(ip: Ipv4Addr) -> Option<String> {
+pub fn reverse_dns(ip: IpAddr) -> Option<String> {
     sys::reverse_dns(ip)
 }
 
@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn reverse_dns_results_are_display_safe() {
         // Localhost resolution stays on the host; no public DNS is queried.
-        let result = reverse_dns(Ipv4Addr::LOCALHOST);
+        let result = reverse_dns(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         if let Some(name) = result {
             assert!(!name.is_empty());
             assert!(name.chars().count() <= 255);

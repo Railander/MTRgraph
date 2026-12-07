@@ -5,8 +5,10 @@
 //! per worker thread.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::time::Duration;
+
+use crate::config::{DEFAULT_DSCP, DEFAULT_PACKET_SIZE};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -45,13 +47,41 @@ impl ProbeStatus {
     }
 }
 
+/// Parameters for a single echo probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeRequest {
+    /// Destination address (IPv4 or IPv6).
+    pub target: IpAddr,
+    /// 1-based hop limit / TTL (`1..=64`).
+    pub ttl: u8,
+    /// Maximum time to wait for a reply or ICMP error.
+    pub timeout: Duration,
+    /// Echo payload length in bytes (`16..=1472`).
+    pub payload_len: u16,
+    /// 6-bit DSCP code point (`0..=63`, placed in top 6 bits of ToS / Traffic Class).
+    pub dscp: u8,
+}
+
+impl ProbeRequest {
+    /// Build a probe request with default payload size and DSCP 0.
+    pub const fn new(target: IpAddr, ttl: u8, timeout: Duration) -> Self {
+        Self {
+            target,
+            ttl,
+            timeout,
+            payload_len: DEFAULT_PACKET_SIZE,
+            dscp: DEFAULT_DSCP,
+        }
+    }
+}
+
 /// One probe result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProbeOutcome {
     /// Classification of the reply.
     pub status: ProbeStatus,
     /// Responder address when the protocol carried one.
-    pub responder: Option<Ipv4Addr>,
+    pub responder: Option<IpAddr>,
     /// Measured RTT in tenths of a millisecond (0.1 ms), if any.
     pub rtt_tenths: Option<u16>,
 }
@@ -69,8 +99,8 @@ impl ProbeOutcome {
 
 /// Blocking probe endpoint used from exactly one worker thread.
 pub trait Probe: Send {
-    /// Send one echo request with `ttl` and wait at most `timeout`.
-    fn probe(&mut self, target: Ipv4Addr, ttl: u8, timeout: Duration) -> ProbeOutcome;
+    /// Send one echo request and wait at most `request.timeout`.
+    fn probe(&mut self, request: ProbeRequest) -> ProbeOutcome;
 
     /// Stable transport name for headers and history metadata.
     fn name(&self) -> &'static str;

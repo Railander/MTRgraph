@@ -10,6 +10,8 @@
 
 use std::fmt;
 
+use crate::config::IpVersion;
+
 /// UI language selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -147,6 +149,7 @@ texts! {
 
     // Graph chrome and hover tooltip.
     ZOOM_BADGE = ("ZOOM", "ZOOM"),
+    FOCUS_BADGE = ("FOCUS", "FOCO"),
     RESET = ("Reset", "Redefinir"),
     NO_SAMPLES = ("no samples", "sem amostras"),
 
@@ -170,17 +173,36 @@ texts! {
     FONT_UNIT = ("px  (8-32, Enter)", "px  (8-32, Enter)"),
     ZOOM = ("UI scale", "Escala da interface"),
     THEME = ("Theme", "Tema"),
+    IP_PROTOCOL = ("IP protocol", "Protocolo IP"),
+    IP_AUTO = ("Auto", "Automático"),
+    IP_V4 = ("IPv4", "IPv4"),
+    IP_V6 = ("IPv6", "IPv6"),
     LANGUAGE = ("Language", "Idioma"),
     RESTORE_DEFAULTS = ("Restore defaults", "Restaurar padrões"),
+
+    // Probe controls and hop context menu / WHOIS.
+    PACKET_SIZE_TIP = ("ICMP payload size (16-1472 B): click to edit or scroll", "Tamanho do pacote ICMP (16-1472 B): clique para editar ou role"),
+    DSCP_TIP = ("DSCP / ToS (0-63): click to edit or scroll", "DSCP / ToS (0-63): clique para editar ou role"),
+    CTX_COPY_IP = ("Copy IP", "Copiar IP"),
+    CTX_COPY_PTR = ("Copy PTR", "Copiar PTR"),
+    CTX_COPY_ASN = ("Copy ASN", "Copiar ASN"),
+    CTX_COPY_ROW = ("Copy hop row", "Copiar linha do salto"),
+    CTX_COPY_TABLE = ("Copy MTR table", "Copiar tabela MTR"),
+    CTX_WHOIS = ("WHOIS lookup", "Consulta WHOIS"),
+    CTX_FOCUS_HOP = ("Focus this hop", "Focar este salto"),
+    CTX_SHOW_ALL_HOPS = ("Show all hops", "Mostrar todos os saltos"),
+    WHOIS_TITLE = ("WHOIS", "WHOIS"),
+    WHOIS_LOADING = ("Querying WHOIS...", "Consultando WHOIS..."),
+    WHOIS_COPY_ALL = ("Copy all", "Copiar tudo"),
 
     // Host entry and launcher.
     INPUT_PLACEHOLDER = ("Add new host", "Adicionar novo host"),
     INPUT_UNAVAILABLE = ("host entry unavailable", "entrada de host indisponível"),
     LAUNCHER_SUBTITLE = ("Network Path & Latency Monitor", "Monitor de Caminho e Latência de Rede"),
     LAUNCHER_DESCRIPTION = ("Continuously trace every hop's latency, packet loss, and route changes.", "Acompanhe latência, perda e mudanças de rota em cada salto."),
-    LAUNCHER_ENTER = ("Type a hostname or IPv4 above to start monitoring.", "Digite um host ou IPv4 acima para iniciar o monitoramento."),
+    LAUNCHER_ENTER = ("Type a hostname, IPv4, or IPv6 above to start monitoring.", "Digite um host, IPv4 ou IPv6 acima para iniciar o monitoramento."),
     LAUNCHER_CLICK = ("Select any hop in the table to focus its full graph.", "Selecione um salto na tabela para focar o gráfico completo dele."),
-    LAUNCHER_DRAG = ("Brush the main graph to zoom; click graph to reset.", "Arraste para ampliar; clique para redefinir."),
+    LAUNCHER_DRAG = ("Drag on the main graph to focus and zoom; click graph to reset.", "Arraste no gráfico principal para focar e ampliar; clique para redefinir."),
     LAUNCHER_HELP = ("Open keyboard shortcuts and controls at any time.", "Abra os atalhos de teclado e controles a qualquer momento."),
     LAUNCHER_FOOTNOTE = ("Memory-only by default; up to 8 concurrent host tabs.", "Somente em memória por padrão; até 8 abas de hosts simultâneas."),
     LAUNCHER_DISABLED = ("Host entry is disabled for this session.", "A entrada de host está desativada nesta sessão."),
@@ -189,14 +211,14 @@ texts! {
     // Input validation and transient status.
     INPUT_ASCII_ONLY = ("host entry accepts ASCII only", "a entrada de host aceita apenas ASCII"),
     INPUT_NO_SPACES = ("host must not contain spaces or control characters", "o host não pode conter espaços ou caracteres de controle"),
-    INPUT_CHARSET = ("host accepts letters, digits, '.', '-', and '_' only", "o host aceita apenas letras, dígitos, '.', '-' e '_'"),
+    INPUT_CHARSET = ("host accepts letters, digits, '.', ':', '-', and '_' only", "o host aceita apenas letras, dígitos, '.', ':', '-' e '_'"),
     INPUT_TOO_LONG = ("host is limited to 253 characters", "o host é limitado a 253 caracteres"),
     INPUT_FACTORY_MISSING = ("host entry is unavailable in this session", "a entrada de host está indisponível nesta sessão"),
     DEFERRED_THREAD_FAILED = ("cannot create the monitor startup thread", "não foi possível criar a thread de inicialização do monitor"),
     DEFERRED_STOPPED = ("monitor was stopped before it started", "o monitor foi parado antes de iniciar"),
     DEFERRED_PANICKED = ("monitor startup panicked", "a inicialização do monitor falhou inesperadamente"),
     TAB_LIMIT = ("tab limit reached (8 hosts maximum)", "limite de abas atingido (máximo de 8 hosts)"),
-    ENTER_HOST = ("enter a hostname or IPv4 address", "digite um nome de host ou endereço IPv4"),
+    ENTER_HOST = ("enter a hostname, IPv4, or IPv6 address", "digite um nome de host, IPv4 ou IPv6"),
     PAUSED_MONITORING = ("paused monitoring", "monitoramento pausado"),
     RESUMED_MONITORING = ("resumed monitoring", "monitoramento retomado"),
     SETTINGS_RESET = ("settings restored to defaults", "configurações restauradas para o padrão"),
@@ -209,7 +231,7 @@ texts! {
     TARGET_NOT_ASCII = ("must be ASCII", "deve ser ASCII"),
     TARGET_LEADING_DASH = ("must not start with '-'", "não pode começar com '-'"),
     TARGET_EMPTY_HOSTNAME = ("empty hostname", "nome de host vazio"),
-    TARGET_CHARSET = ("only ASCII letters, digits, '.', '-', and '_' are allowed", "apenas letras ASCII, dígitos, '.', '-' e '_' são permitidos"),
+    TARGET_CHARSET = ("only ASCII letters, digits, '.', ':', '-', and '_' are allowed", "apenas letras ASCII, dígitos, '.', ':', '-' e '_' são permitidos"),
     TARGET_EMPTY_LABEL = ("empty hostname label", "rótulo de host vazio"),
     TARGET_LABEL_TOO_LONG = ("hostname label longer than 63 bytes", "rótulo de host com mais de 63 bytes"),
     TARGET_LABEL_DASH = ("hostname labels must not start or end with '-'", "rótulos de host não podem começar ou terminar com '-'"),
@@ -353,6 +375,47 @@ pub fn recording_stopped(lang: Lang, error: &str) -> String {
     match lang {
         Lang::En => format!("recording stopped: {error}"),
         Lang::PtBr => format!("gravação interrompida: {error}"),
+    }
+}
+
+/// Localized label for an [`IpVersion`] setting.
+pub const fn ip_version_label(version: IpVersion, lang: Lang) -> &'static str {
+    match version {
+        IpVersion::Auto => IP_AUTO.get(lang),
+        IpVersion::V4 => IP_V4.get(lang),
+        IpVersion::V6 => IP_V6.get(lang),
+    }
+}
+
+/// `packet size set to <bytes> B` for a transient status line.
+pub fn packet_size_set(lang: Lang, bytes: u16) -> String {
+    match lang {
+        Lang::En => format!("packet size set to {bytes} B"),
+        Lang::PtBr => format!("tamanho do pacote definido para {bytes} B"),
+    }
+}
+
+/// `DSCP set to <dscp> (ToS 0xXX)` for a transient status line.
+pub fn dscp_set(lang: Lang, dscp: u8) -> String {
+    let tos = dscp << 2;
+    match lang {
+        Lang::En => format!("DSCP set to {dscp} (ToS 0x{tos:02X})"),
+        Lang::PtBr => format!("DSCP definido para {dscp} (ToS 0x{tos:02X})"),
+    }
+}
+
+/// `copied: <preview>` for a transient status line.
+pub fn copied_status(lang: Lang, text: &str) -> String {
+    let preview: String = text
+        .lines()
+        .next()
+        .unwrap_or(text)
+        .chars()
+        .take(48)
+        .collect();
+    match lang {
+        Lang::En => format!("copied: {preview}"),
+        Lang::PtBr => format!("copiado: {preview}"),
     }
 }
 

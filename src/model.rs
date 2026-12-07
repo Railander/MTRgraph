@@ -4,10 +4,10 @@
 //! fills them; the UI and history layers consume them.
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
-pub use crate::config::{MAX_HOPS, NO_REPLY};
+pub use crate::config::{IpVersion, MAX_HOPS, NO_REPLY};
 
 /// Mask with the low `hops` bits set; `64` selects every bit.
 ///
@@ -120,7 +120,7 @@ impl Tick {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
     /// `addr[i]` is the known responder for TTL `i + 1`.
-    pub addr: [Option<Ipv4Addr>; MAX_HOPS],
+    pub addr: [Option<IpAddr>; MAX_HOPS],
 }
 
 impl Default for Route {
@@ -133,7 +133,7 @@ impl Default for Route {
 
 impl Route {
     /// Return the responder for 1-based TTL `ttl`.
-    pub fn get(&self, ttl: u8) -> Option<Ipv4Addr> {
+    pub fn get(&self, ttl: u8) -> Option<IpAddr> {
         let slot = usize::from(ttl).checked_sub(1)?;
         self.addr.get(slot).copied().flatten()
     }
@@ -141,7 +141,7 @@ impl Route {
     /// Set the responder for 1-based TTL `ttl`; returns whether it changed.
     ///
     /// TTLs outside `1..=64` are ignored.
-    pub fn set(&mut self, ttl: u8, addr: Option<Ipv4Addr>) -> bool {
+    pub fn set(&mut self, ttl: u8, addr: Option<IpAddr>) -> bool {
         let Some(slot) = usize::from(ttl).checked_sub(1) else {
             return false;
         };
@@ -173,9 +173,9 @@ pub struct RouteEvent {
     /// 1-based TTL whose responder changed.
     pub ttl: u8,
     /// Previous responder, if any.
-    pub old: Option<Ipv4Addr>,
+    pub old: Option<IpAddr>,
     /// New responder, if any.
-    pub new: Option<Ipv4Addr>,
+    pub new: Option<IpAddr>,
 }
 
 /// High-level state of a monitor.
@@ -224,7 +224,7 @@ pub struct HopSnapshot {
     /// 1-based TTL of this hop.
     pub ttl: u8,
     /// Last known responder address.
-    pub addr: Option<Ipv4Addr>,
+    pub addr: Option<IpAddr>,
     /// Reverse-DNS name, display-only and control-character stripped.
     pub name: Option<String>,
     /// Autonomous System Number (e.g. `15169` for `AS15169`), if known.
@@ -251,7 +251,7 @@ pub struct HopSnapshot {
     pub route_changes: u32,
     /// Other responders recently seen at this TTL (multipath/ECMP), excluding
     /// `addr`. Bounded by the engine; empty for replay sessions.
-    pub alternates: Vec<Ipv4Addr>,
+    pub alternates: Vec<IpAddr>,
 }
 
 impl HopSnapshot {
@@ -277,19 +277,50 @@ impl HopSnapshot {
     }
 }
 
+/// Per-hop statistics computed over a focused time window `[t0_ms, t1_ms]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowHopStats {
+    /// 1-based TTL of this hop.
+    pub ttl: u8,
+    /// Active probes sent inside the focus window.
+    pub sent: u64,
+    /// Probes that produced an RTT inside the focus window.
+    pub recv: u64,
+    /// `(sent - recv) / sent` in percent; zero when `sent == 0`.
+    pub loss_pct: f32,
+    /// Most recent RTT inside the window in ms.
+    pub last_ms: Option<f32>,
+    /// Minimum RTT inside the window in ms.
+    pub min_ms: Option<f32>,
+    /// Maximum RTT inside the window in ms.
+    pub max_ms: Option<f32>,
+    /// Mean RTT inside the window in ms.
+    pub avg_ms: Option<f32>,
+    /// Population standard deviation inside the window in ms.
+    pub stddev_ms: Option<f32>,
+    /// Jitter inside the window in ms.
+    pub jitter_ms: Option<f32>,
+}
+
 /// Immutable report cloned by the UI once per frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     /// User-supplied target string.
     pub target: String,
-    /// Current resolved IPv4 address.
-    pub resolved: Option<Ipv4Addr>,
+    /// Current resolved IP address (IPv4 or IPv6).
+    pub resolved: Option<IpAddr>,
     /// Human-readable transport, e.g. `ICMP`, `IcmpSendEcho`, or `DEMO`.
     pub transport: String,
     /// High-level run state.
     pub state: RunState,
     /// Current sampling interval.
     pub interval_ms: u64,
+    /// Current ICMP payload size in bytes (`16..=1472`).
+    pub packet_size: u16,
+    /// Current 6-bit DSCP code point (`0..=63`).
+    pub dscp: u8,
+    /// Configured IP protocol preference.
+    pub ip_version: IpVersion,
     /// Configured maximum hops.
     pub max_hops: u8,
     /// Wall-clock start of the session.
@@ -330,6 +361,9 @@ impl Default for Snapshot {
             transport: String::new(),
             state: RunState::Stopped,
             interval_ms: crate::config::DEFAULT_INTERVAL_MS,
+            packet_size: crate::config::DEFAULT_PACKET_SIZE,
+            dscp: crate::config::DEFAULT_DSCP,
+            ip_version: IpVersion::Auto,
             max_hops: crate::config::DEFAULT_MAX_HOPS,
             started_unix_ms: 0,
             now_unix_ms: 0,
@@ -527,6 +561,24 @@ pub trait MonitorSource: Send + Sync {
     /// Change the sampling interval, validating the documented bounds.
     fn set_interval(&self, interval_ms: u64) -> Result<(), String>;
 
+    /// Compute exact per-hop statistics strictly over `[t0_ms, t1_ms]`.
+    fn window_stats(&self, _t0_ms: u64, _t1_ms: u64) -> Option<Vec<WindowHopStats>> {
+        None
+    }
+
+    /// Change the ICMP payload size in bytes (`16..=1472`).
+    fn set_packet_size(&self, _packet_size: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Change the 6-bit DSCP code point (`0..=63`).
+    fn set_dscp(&self, _dscp: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Update the preferred IP protocol family for hostname resolution.
+    fn set_ip_version(&self, _ip_version: IpVersion) {}
+
     /// Path of the current history file, if recording or replaying.
     fn history_path(&self) -> Option<PathBuf>;
 
@@ -569,8 +621,8 @@ mod tests {
     #[test]
     fn route_set_reports_changes_and_ignores_bad_ttls() {
         let mut route = Route::default();
-        let first: Ipv4Addr = "192.0.2.1".parse().expect("literal");
-        let second: Ipv4Addr = "192.0.2.2".parse().expect("literal");
+        let first: IpAddr = "192.0.2.1".parse().expect("literal");
+        let second: IpAddr = "2001:db8::2".parse().expect("literal");
         assert!(route.set(1, Some(first)));
         assert!(!route.set(1, Some(first)));
         assert_eq!(route.get(1), Some(first));

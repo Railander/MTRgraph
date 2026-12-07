@@ -51,8 +51,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_HOPS, MAX_INTERVAL_MS, MIN_INTERVAL_MS,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, IpVersion, MAX_DSCP, MAX_HOPS, MAX_INTERVAL_MS,
+    MAX_PACKET_SIZE, MIN_INTERVAL_MS, MIN_PACKET_SIZE, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use crate::i18n::Lang;
 use crate::ui::canvas::{MAX_DIMENSION, MAX_PIXELS};
@@ -91,13 +91,17 @@ pub enum SavedSelection {
 /// optional sampling interval.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedTab {
-    /// Validated hostname or IPv4 address.
+    /// Validated hostname or IP address.
     pub target: String,
     /// Restored hop-selection state.
     pub selection: SavedSelection,
     /// That tab's sampling interval in milliseconds; `None` keeps the launch
     /// default (used by files written before per-tab intervals).
     pub interval_ms: Option<u64>,
+    /// That tab's ICMP payload size in bytes (`16..=1472`); `None` keeps default.
+    pub packet_size: Option<u16>,
+    /// That tab's 6-bit DSCP code point (`0..=63`); `None` keeps default.
+    pub dscp: Option<u8>,
     /// That tab's full-window MTR view state; `None` falls back to the legacy
     /// global `mtr_only` value.
     pub mtr_only: Option<bool>,
@@ -108,6 +112,8 @@ pub struct SavedTab {
 pub struct SavedState {
     /// Dark or light theme.
     pub theme: ThemeChoice,
+    /// Preferred IP protocol family (`auto`, `ipv4`, `ipv6`).
+    pub ip_version: IpVersion,
     /// Interface language.
     pub lang: Lang,
     /// Font pixel height (`8..=32`).
@@ -136,6 +142,7 @@ impl Default for SavedState {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            ip_version: IpVersion::Auto,
             lang: Lang::default(),
             font_px: DEFAULT_FONT_PX,
             zoom_pct: DEFAULT_ZOOM_PCT,
@@ -251,10 +258,16 @@ fn normalize(mut state: SavedState) -> SavedState {
             let interval_ms = tab
                 .interval_ms
                 .filter(|ms| (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(ms));
+            let packet_size = tab
+                .packet_size
+                .filter(|sz| (MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(sz));
+            let dscp = tab.dscp.filter(|d| *d <= MAX_DSCP);
             tabs.push(SavedTab {
                 target: host.to_string(),
                 selection,
                 interval_ms,
+                packet_size,
+                dscp,
                 mtr_only: tab.mtr_only,
             });
         }
@@ -300,6 +313,11 @@ fn parse(text: &str) -> Option<SavedState> {
             "theme" => {
                 if let Some(theme) = ThemeChoice::parse(value) {
                     state.theme = theme;
+                }
+            }
+            "ip_version" => {
+                if let Some(ip_version) = IpVersion::parse(value) {
+                    state.ip_version = ip_version;
                 }
             }
             "lang" => {
@@ -365,6 +383,8 @@ fn parse(text: &str) -> Option<SavedState> {
                         target: value.to_string(),
                         selection: SavedSelection::Unspecified,
                         interval_ms: None,
+                        packet_size: None,
+                        dscp: None,
                         mtr_only: None,
                     });
                 }
@@ -387,6 +407,24 @@ fn parse(text: &str) -> Option<SavedState> {
                     if (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&interval_ms) {
                         if let Some(tab) = tabs.last_mut() {
                             tab.interval_ms = Some(interval_ms);
+                        }
+                    }
+                }
+            }
+            "tab_packet_size" if last_tab_ok => {
+                if let Ok(packet_size) = value.parse::<u16>() {
+                    if (MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&packet_size) {
+                        if let Some(tab) = tabs.last_mut() {
+                            tab.packet_size = Some(packet_size);
+                        }
+                    }
+                }
+            }
+            "tab_dscp" if last_tab_ok => {
+                if let Ok(dscp) = value.parse::<u8>() {
+                    if dscp <= MAX_DSCP {
+                        if let Some(tab) = tabs.last_mut() {
+                            tab.dscp = Some(dscp);
                         }
                     }
                 }
@@ -420,6 +458,9 @@ fn encode(state: &SavedState) -> String {
     out.push_str("# UI settings and open host tabs only; no monitoring data.\n");
     out.push_str("theme=");
     out.push_str(state.theme.as_str());
+    out.push('\n');
+    out.push_str("ip_version=");
+    out.push_str(state.ip_version.as_str());
     out.push('\n');
     out.push_str("lang=");
     out.push_str(state.lang.as_str());
@@ -466,6 +507,16 @@ fn encode(state: &SavedState) -> String {
         if let Some(interval_ms) = tab.interval_ms {
             out.push_str("tab_interval=");
             out.push_str(&interval_ms.to_string());
+            out.push('\n');
+        }
+        if let Some(packet_size) = tab.packet_size {
+            out.push_str("tab_packet_size=");
+            out.push_str(&packet_size.to_string());
+            out.push('\n');
+        }
+        if let Some(dscp) = tab.dscp {
+            out.push_str("tab_dscp=");
+            out.push_str(&dscp.to_string());
             out.push('\n');
         }
         if let Some(mtr_only) = tab.mtr_only {
@@ -562,6 +613,7 @@ mod tests {
     fn sample() -> SavedState {
         SavedState {
             theme: ThemeChoice::Light,
+            ip_version: IpVersion::V6,
             lang: Lang::PtBr,
             font_px: 18,
             zoom_pct: 125,
@@ -577,12 +629,16 @@ mod tests {
                     selection: SavedSelection::Hop(3),
                     interval_ms: Some(2_000),
                     mtr_only: Some(true),
+                    packet_size: Some(128),
+                    dscp: Some(46),
                 },
                 SavedTab {
                     target: "192.0.2.1".to_string(),
                     selection: SavedSelection::Cleared,
                     interval_ms: Some(250),
                     mtr_only: Some(false),
+                    packet_size: None,
+                    dscp: None,
                 },
             ],
             active_tab: 1,
@@ -671,6 +727,8 @@ mod tests {
                 selection: SavedSelection::Hop(index),
                 interval_ms: Some(1_000 + index as u64),
                 mtr_only: Some(index % 2 == 0),
+                packet_size: None,
+                dscp: None,
             })
             .collect();
         state.tabs.push(SavedTab {
@@ -678,6 +736,8 @@ mod tests {
             selection: SavedSelection::Cleared,
             interval_ms: Some(500),
             mtr_only: Some(false),
+            packet_size: None,
+            dscp: None,
         });
         state.tabs[1].interval_ms = Some(MAX_INTERVAL_MS + 1);
         state.active_tab = 10;
@@ -828,6 +888,8 @@ mod tests {
                 selection: SavedSelection::Unspecified,
                 interval_ms: None,
                 mtr_only: None,
+                packet_size: None,
+                dscp: None,
             }]
         );
     }

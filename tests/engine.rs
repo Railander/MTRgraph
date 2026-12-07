@@ -47,6 +47,9 @@ fn config(history: Option<PathBuf>, no_save: bool, interval_ms: u64) -> MonitorC
         interval_ms,
         timeout_ms: 1000,
         max_hops: 30,
+        packet_size: mtrg::config::DEFAULT_PACKET_SIZE,
+        dscp: mtrg::config::DEFAULT_DSCP,
+        ip_version: mtrg::config::IpVersion::Auto,
         retain_hours: 1,
         history_path: history,
         no_save,
@@ -384,7 +387,7 @@ fn replay_uses_last_route_length_for_current_lanes() {
     let temp = TempDir::new("replay-lanes");
     let path = temp.0.join("lanes.mtrg");
     let start = 1_700_000_000_000_u64;
-    let target: std::net::Ipv4Addr = "192.0.2.99".parse().expect("literal");
+    let target: std::net::IpAddr = "192.0.2.99".parse().expect("literal");
     let max_hops = 30_u8;
     let mask = (1_u64 << max_hops) - 1;
     let mut writer = HistoryWriter::create(
@@ -676,6 +679,6 @@ fn live_history_and_replay_round_trip_when_network_tests_are_enabled() {
 fn block_constants_are_stable_for_replay_tests() {
     // Keep the format module and this integration suite wired together.
     assert_eq!(BlockKind::End.as_u8(), 4);
-    assert_eq!(MAX_BLOCK_PAYLOAD, 1024);
+    assert_eq!(MAX_BLOCK_PAYLOAD, 2048);
     let _ = Path::new("noop");
 }
