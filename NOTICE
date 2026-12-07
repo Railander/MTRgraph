@@ -1,0 +1,27 @@
+# NOTICE
+
+MTRgraph is a native per-hop latency and packet-loss monitor.
+
+## Third-party code
+
+MTRgraph has no third-party code dependencies. `[dependencies]`,
+`[dev-dependencies]`, and `[build-dependencies]` are empty; the build uses no
+`build.rs`, and `cargo tree` contains only `mtrg`.
+
+## Embedded assets
+
+MTRgraph embeds derived vector glyph outlines for printable ASCII and the
+accented Latin letters used by its Brazilian Portuguese interface, named
+`MTRgraph Mono`, in `src/ui/font.rs` and `src/ui/font_outlines.rs`. They are
+derived from MonaspiceNe Nerd Font Mono (Monaspace Neon), which is distributed
+under the SIL Open Font License, Version 1.1. Provenance, derivation, and
+licensing details are in `assets/fonts/NOTICE.md`; the full license text is in
+`assets/fonts/LICENSE-Monaspace.txt`.
+
+No other third-party fonts, images, sounds, or code are embedded or shipped.
+
+## Project license
+
+MTRgraph is licensed under the GNU General Public License, Version 2
+(`GPL-2.0-only`); see `LICENSE`. The embedded font outlines in
+`src/ui/font_outlines.rs` remain under the SIL Open Font License, Version 1.1.

@@ -1,0 +1,40 @@
+[package]
+name = "mtrg"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-2.0-only"
+repository = "https://github.com/Railander/MTRgraph"
+description = "A dependency-free per-hop latency and packet-loss monitor with a software-rendered timeline"
+keywords = ["traceroute", "network-monitor", "latency", "packet-loss", "icmp"]
+categories = ["network-programming", "command-line-utilities"]
+
+[lib]
+name = "mtrg"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mtrg"
+path = "src/main.rs"
+
+[dependencies]
+
+[features]
+# Start the GUI in Brazilian Portuguese instead of English; `--lang` still
+# overrides it at runtime.
+default-ptbr = []
+# Start the GUI in the light theme instead of dark; `--theme` still overrides
+# it at runtime.
+default-light = []
+
+[profile.release]
+# Speed matters more than the last ~200 KiB: the software renderer and the
+# 7-day aggregation are the hot paths. LTO + one codegen unit keep the binary
+# near 1 MB; overflow checks and unwinding stay on for the safety contract.
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+overflow-checks = true
+debug-assertions = false
+strip = "symbols"

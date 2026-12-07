@@ -1,0 +1,5 @@
+# Follow upstream stable Rust; upgrade with `rustup update stable`.
+# The project has no crate dependencies, so there is nothing else to update.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

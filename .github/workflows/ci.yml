@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Test
+        run: |
+          cargo test
+          cargo test --all-features
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Unsafe audit
+        run: scripts/check-unsafe.sh
+
+      - name: Dependency and build-script checks
+        run: |
+          set -euo pipefail
+          test ! -e build.rs
+          tree=$(cargo tree --locked --prefix none)
+          printf '%s\n' "$tree"
+          count=$(printf '%s\n' "$tree" | sed '/^$/d' | wc -l)
+          test "$count" -eq 1
+          case "$tree" in
+            "mtrg "*) ;;
+            *) echo "cargo tree does not start with mtrg" >&2; exit 1 ;;
+          esac
+
+  windows-cross:
+    name: Windows GNU cross-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
+
+      - name: Package portable executables
+        run: scripts/build.sh --windows-only
+
+      - name: Upload Windows executable (English)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtrg-windows-x86_64
+          path: target/x86_64-pc-windows-gnu/release/mtrg.exe
+          if-no-files-found: error
+
+      - name: Upload Windows executable (PT-BR)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtrg-windows-x86_64-ptbr
+          path: target/ptbr/x86_64-pc-windows-gnu/release/mtrg.exe
+          if-no-files-found: error

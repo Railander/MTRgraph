@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#131720"/>
+      <stop offset="100%" stop-color="#0B0D11"/>
+    </linearGradient>
+    <linearGradient id="fillTeal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3BC9C9" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#3BC9C9" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bg)" stroke="#262D3B" stroke-width="6"/>
+  <line x1="40" y1="92" x2="216" y2="92" stroke="#1C222D" stroke-width="2" stroke-dasharray="6 6"/>
+  <line x1="40" y1="142" x2="216" y2="142" stroke="#1C222D" stroke-width="2" stroke-dasharray="6 6"/>
+  <line x1="40" y1="192" x2="216" y2="192" stroke="#262D3B" stroke-width="3"/>
+  <!-- Secondary hop trace -->
+  <polyline fill="none" stroke="#5B9CF6" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"
+    points="42,164 68,158 92,166 116,148 142,154 168,144 192,150 212,146"/>
+  <!-- Primary target latency fill + trace -->
+  <polygon fill="url(#fillTeal)"
+    points="42,142 70,130 94,136 120,76 144,124 166,112 188,120 212,96 212,192 42,192"/>
+  <polyline fill="none" stroke="#3BC9C9" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"
+    points="42,142 70,130 94,136 120,76 144,124 166,112 188,120 212,96"/>
+  <!-- Subtle loss tick on baseline -->
+  <rect x="136" y="185" width="16" height="8" rx="2" fill="#EF5A5A"/>
+  <!-- Target endpoint node -->
+  <circle cx="212" cy="96" r="12" fill="#3BC9C9"/>
+  <circle cx="212" cy="96" r="5" fill="#E6EBF2"/>
+</svg>

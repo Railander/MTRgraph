@@ -1,0 +1,31 @@
+# Build output
+/target/
+*.o
+*.exe
+*.pdb
+
+# Generated data, recordings, and test artifacts
+*.ppm
+*.mtrg
+ui-state.conf
+test-artifacts/
+/wine-prefix/
+
+# Local overrides, secrets, and environment files
+*.local.*
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and OS files
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
