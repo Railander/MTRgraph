@@ -245,8 +245,10 @@ The reader is the larger attack surface. Rules:
 - ICMP error-queue messages quote only the 8-byte ICMP header, so the random
   echo token cannot be validated for TTL-exceeded/unreachable replies;
   identifier and sequence checks remain the defense there.
-- Native Windows runtime behavior (TTL-expired ICMP, resize, close) is still a
-  release gate; Wine is a smoke environment, not proof.
+- Automated CI runs on Linux (with Windows cross-compilation and clippy);
+  native Windows runtime behavior (live ICMP tracing, DPI/resize, close) is
+  verified manually on Windows rather than in CI, since Wine is only a UI smoke
+  environment.
 - X11 has no isolation between clients; the GUI trusts the display server.
   This is inherent to X11 and outside the tool's boundary.
 - Windows GUI runs in the user's session; a compromised user account can read

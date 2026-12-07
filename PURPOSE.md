@@ -377,10 +377,10 @@ relevant checks to pass with raw output reported, never summary-only claims.
   and event-storm safety.
 - **Performance (release):** frame p95, 7-day aggregation, pan reuse, history
   throughput, ring accounting, and replay peak.
-- **Platform smoke:** Linux native/headless/Xvfb screenshots; Windows
-  cross-build, Wine version/headless/GUI screenshots, no console on launch, and
-  system-DLL-only imports. Real Windows validation is required before a release
-  is called stable.
+- **Platform verification:** Linux native/headless/Xvfb screenshots; Windows
+  cross-build, no-console subsystem and system-DLL-only import checks, Wine UI
+  smoke checks on Linux, and manual runtime verification on native Windows for
+  releases.
 - **Quality gates:** formatting, clippy with warnings denied on both targets,
   debug and release tests, release build with the committed lockfile, unsafe
   audit, empty dependency tree, and no build script.

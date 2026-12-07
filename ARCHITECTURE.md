@@ -1070,8 +1070,6 @@ mtrg --replay <FILE> [OPTIONS]
 - RTT resolution is 0.1 ms (tenths of a millisecond), saturating at 6553.4 ms.
 - Local time is computed per displayed timestamp.
 - Reverse DNS may be unavailable; the UI falls back to IP addresses.
-- Windows behaviour is smoke-tested under Wine; native Windows validation is
-  required before a release is called stable.
 
 ## 14. Open decisions
 

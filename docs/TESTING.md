@@ -241,8 +241,8 @@ host-field/panel text; Wine can render the window without a window manager,
 but the PPM is the acceptance artifact.
 
 Wine's ICMP implementation is incomplete. A real trace under Wine may show
-timeouts; that does not fail the UI smoke test. Native Windows validation is a
-release gate listed in `PURPOSE.md`.
+timeouts; that does not fail the UI smoke test. Live Windows ICMP tracing and
+desktop interaction are verified directly on native Windows.
 
 ## 7. Test suites and what they cover
 
