@@ -462,8 +462,20 @@ fn renders_both_reference_sizes_with_expected_colors() {
         assert!(count_color(&canvas, DARK.panel) > 1000, "panels");
         assert!(count_color(&canvas, DARK.text) > 100, "text pixels");
         assert!(count_color(&canvas, DARK.loss) > 20, "loss red");
-        assert!(count_color(&canvas, DARK.target_bg) > 10, "target lane");
+        assert!(count_color(&canvas, DARK.target) > 10, "target waveform");
         assert!(count_color(&canvas, DARK.hop_color(7)) > 5, "route marker");
+        // Target hop must not paint a tinted background in the graph area.
+        if width == 1280 {
+            let canvas_ref = &canvas;
+            let graph_target_bg = (80..800_u32)
+                .flat_map(|y| (60..630_u32).map(move |x| pixel_at(canvas_ref, x, y)))
+                .filter(|&p| p == DARK.target_bg)
+                .count();
+            assert_eq!(
+                graph_target_bg, 0,
+                "target hop has no graph background tint"
+            );
+        }
         assert_eq!(
             fixture.view_calls(),
             1,
@@ -503,6 +515,15 @@ fn all_hops_view_labels_every_lane_with_its_responder() {
             "main lane {row} label border"
         );
     }
+    let canvas_ref = &canvas;
+    let graph_target_bg = (80..800_u32)
+        .flat_map(|y| (60..630_u32).map(move |x| pixel_at(canvas_ref, x, y)))
+        .filter(|&p| p == DARK.target_bg)
+        .count();
+    assert_eq!(
+        graph_target_bg, 0,
+        "unselected target hop has no graph background tint"
+    );
 
     // Brush a focus range on the main graph so the zoomed graph appears and labels its lanes.
     assert!(app.handle(UiEvent::MouseDown {
@@ -527,7 +548,15 @@ fn all_hops_view_labels_every_lane_with_its_responder() {
 
 #[test]
 fn route_len_zero_never_marks_a_last_hop_as_target() {
-    let (fixture, mut app) = make_app(mtrg::ui::ThemeChoice::Dark);
+    let fixture = Arc::new(Fixture::new());
+    let mut app = UiApp::new(
+        Arc::clone(&fixture) as Arc<dyn MonitorSource>,
+        UiOptions {
+            theme: mtrg::ui::ThemeChoice::Dark,
+            selected_hops: vec![SavedSelection::Cleared],
+            ..dark_options()
+        },
+    );
     edit_snapshot(&fixture, |snapshot| {
         snapshot.route_len = 0;
         snapshot.ticks = 600;
@@ -538,7 +567,7 @@ fn route_len_zero_never_marks_a_last_hop_as_target() {
     assert_eq!(
         count_color(&unknown, DARK.target_bg),
         0,
-        "no target lane wash without route_len"
+        "no target row highlight without route_len"
     );
 
     edit_snapshot(&fixture, |snapshot| {

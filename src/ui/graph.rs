@@ -330,16 +330,7 @@ fn draw_graph_region(
 
     if let Some(sel_idx) = selected_hop {
         let is_target = target_index == Some(sel_idx);
-        let bg = if is_target {
-            theme.target_bg
-        } else {
-            theme.background
-        };
-        // The canvas clear already painted this lane's background; only the
-        // target tint needs a second fill.
-        if bg != theme.background {
-            canvas.fill(data, bg);
-        }
+        let bg = theme.background;
 
         let hop_max_tenths = view
             .and_then(|v| v.lanes.get(sel_idx))
@@ -459,13 +450,11 @@ fn draw_graph_region(
         // lines are not erased by a target or hover tint. The waveform pass
         // then draws over the guides.
         for row in 0..visible {
-            let index = offset + row;
-            let is_target = target_index == Some(index);
             let hovered = hover_lane == Some(row);
-            let bg = lane_bg(theme, is_target, hovered);
+            let bg = lane_bg(theme, hovered);
             let lane = lane_rect(data, row, visible, band);
             // The whole region was already filled with the theme background;
-            // repainting an untinted, unhovered lane writes identical pixels.
+            // repainting an unhovered lane writes identical pixels.
             if bg != theme.background {
                 canvas.fill(lane, bg);
             }
@@ -481,7 +470,7 @@ fn draw_graph_region(
             let lane = lane_rect(data, row, visible, band);
             let is_target = target_index == Some(index);
             let hovered = hover_lane == Some(row);
-            let bg = lane_bg(theme, is_target, hovered);
+            let bg = lane_bg(theme, hovered);
             let color = if is_target {
                 theme.target
             } else {
@@ -668,14 +657,8 @@ fn draw_zoom_overlay(
     );
 }
 
-fn lane_bg(theme: &Theme, is_target: bool, hovered: bool) -> u32 {
-    if is_target {
-        if hovered {
-            blend(theme.row_hover, theme.target_bg, 3)
-        } else {
-            theme.target_bg
-        }
-    } else if hovered {
+fn lane_bg(theme: &Theme, hovered: bool) -> u32 {
+    if hovered {
         theme.row_hover
     } else {
         theme.background
