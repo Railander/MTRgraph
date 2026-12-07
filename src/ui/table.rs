@@ -2233,43 +2233,30 @@ pub(crate) fn table_copy_hit(
     let pad_y = s;
     if y >= line1_y - pad_y && y < line1_y + line_h + pad_y {
         let addr = hop.addr?;
-        let text = addr.to_string();
-        let ip_w = (font::text_width(&text, scale) as i32).min(id_room);
-        if x <= content_x + ip_w + 2 * s {
-            return Some(CellCopyHit {
-                hop_index: index,
-                responder: 0,
-                field: CopyField::Ip,
-                text,
-            });
-        }
-        return None;
+        return Some(CellCopyHit {
+            hop_index: index,
+            responder: 0,
+            field: CopyField::Ip,
+            text: addr.to_string(),
+        });
     }
     if y >= line2_y - pad_y && y < line2_y + line_h + pad_y {
         let ptr = hop.name.as_ref()?;
-        let ptr_w = (font::text_width(ptr, scale) as i32).min(id_room);
-        if x <= content_x + ptr_w + 2 * s {
-            return Some(CellCopyHit {
-                hop_index: index,
-                responder: 0,
-                field: CopyField::Ptr,
-                text: ptr.clone(),
-            });
-        }
-        return None;
+        return Some(CellCopyHit {
+            hop_index: index,
+            responder: 0,
+            field: CopyField::Ptr,
+            text: ptr.clone(),
+        });
     }
     if y >= line3_y - pad_y && y < line3_y + line_h + pad_y {
         let asn = hop.asn?;
-        let text = asn.to_string();
-        let asn_w = (font::text_width(&text, scale) as i32).min(id_room);
-        if x <= content_x + asn_w + 2 * s {
-            return Some(CellCopyHit {
-                hop_index: index,
-                responder: 0,
-                field: CopyField::Asn,
-                text,
-            });
-        }
+        return Some(CellCopyHit {
+            hop_index: index,
+            responder: 0,
+            field: CopyField::Asn,
+            text: asn.to_string(),
+        });
     }
     None
 }

@@ -178,6 +178,8 @@ mod imp {
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
     const WM_MOUSEWHEEL: u32 = 0x020a;
     const WM_CAPTURECHANGED: u32 = 0x0215;
 
@@ -1085,6 +1087,54 @@ mod imp {
                 if was_captured {
                     // SAFETY: Releases capture previously acquired by this
                     // thread on WM_LBUTTONDOWN.
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                }
+                if redraw {
+                    invalidate(hwnd);
+                }
+                0
+            }
+            WM_RBUTTONDOWN => {
+                let redraw = slot.state.try_borrow_mut().is_ok_and(|mut state| {
+                    state.captured = true;
+                    state.app.handle(UiEvent::MouseDown {
+                        x: x_from_lparam(lparam),
+                        y: y_from_lparam(lparam),
+                        button: MouseButton::Right,
+                    })
+                });
+                // SAFETY: `hwnd` is a live window owned by this thread;
+                // capturing ensures a right-drag released outside the window
+                // still delivers WM_RBUTTONUP (or WM_CAPTURECHANGED).
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                if redraw {
+                    invalidate(hwnd);
+                }
+                apply_window_command(hwnd, slot);
+                0
+            }
+            WM_RBUTTONUP => {
+                let (was_captured, redraw) = slot
+                    .state
+                    .try_borrow_mut()
+                    .map(|mut state| {
+                        let was_captured = state.captured;
+                        state.captured = false;
+                        let redraw = state.app.handle(UiEvent::MouseUp {
+                            x: x_from_lparam(lparam),
+                            y: y_from_lparam(lparam),
+                            button: MouseButton::Right,
+                        });
+                        (was_captured, redraw)
+                    })
+                    .unwrap_or((false, false));
+                if was_captured {
+                    // SAFETY: Releases capture previously acquired by this
+                    // thread on WM_RBUTTONDOWN.
                     unsafe {
                         ReleaseCapture();
                     }
