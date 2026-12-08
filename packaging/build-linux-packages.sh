@@ -199,10 +199,6 @@ install -Dm0644 mtrg.desktop %{buildroot}%{_datadir}/applications/mtrg.desktop
 install -Dm0644 mtrg.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mtrg.svg
 install -Dm0644 io.github.railander.MTRgraph.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.railander.MTRgraph.metainfo.xml
 install -Dm0644 mtrg.1 %{buildroot}%{_mandir}/man1/mtrg.1
-install -Dm0644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
-install -Dm0644 NOTICE %{buildroot}%{_licensedir}/%{name}/NOTICE
-install -Dm0644 fonts/NOTICE.md %{buildroot}%{_licensedir}/%{name}/NOTICE-fonts.md
-install -Dm0644 fonts/LICENSE-Monaspace.txt %{buildroot}%{_licensedir}/%{name}/LICENSE-Monaspace.txt
 
 %files
 %license LICENSE NOTICE fonts/NOTICE.md fonts/LICENSE-Monaspace.txt
