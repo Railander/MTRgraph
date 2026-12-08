@@ -1,0 +1,147 @@
+name: Packaging Health
+
+# Monthly proactive audit covering all four long-term packaging edge cases:
+#   1. Linux glibc ceiling (rust:1-bookworm <= 2.36)
+#   2. Base image / runner lifecycle (Bookworm LTS EOL horizon)
+#   3. GPG signing key expiration (< 180 days warning / expired error)
+#   4. Channel drift & AUR OutOfDate / comments alert
+#
+# Opens or updates a single deduplicated GitHub Issue only if a warning fires.
+
+on:
+  schedule:
+    - cron: '0 9 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  health-check:
+    name: Audit Linux packaging channels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run edge-case checks
+        id: audit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_KEY: ${{ secrets.APT_RPM_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          warnings_file=/tmp/warnings.txt
+          : > "$warnings_file"
+
+          warn() {
+            echo "::warning::$1"
+            printf -- '- %s\n' "$1" >> "$warnings_file"
+          }
+
+          # Latest released tag version (empty if no release yet)
+          latest_tag=$(gh release view --json tagName --jq '.tagName' 2>/dev/null || true)
+          latest_ver="${latest_tag#v}"
+          echo "Latest GitHub release: ${latest_tag:-none}"
+
+          # Edge Case #1 & #2: Debian Bookworm container lifecycle
+          today=$(date +%Y%m%d)
+          if [ "$today" -ge 20280101 ]; then
+            warn "Edge Case #1/#2: Debian 12 (bookworm) LTS ends June 2028 — bump rust:1-bookworm in .github/workflows/release.yml to rust:1-trixie and raise --max-glibc."
+          fi
+
+          # Edge Case #3: GPG signing key expiry
+          if [ -n "$GPG_KEY" ]; then
+            GNUPGHOME=$(mktemp -d)
+            chmod 700 "$GNUPGHOME"
+            export GNUPGHOME
+            printf '%s\n' "$GPG_KEY" | gpg --batch --import >/dev/null 2>&1
+            fpr=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+            expiry=$(gpg --with-colons --list-keys "$fpr" | awk -F: '$1 == "pub" {print $7; exit}')
+            if [ -n "$expiry" ]; then
+              now=$(date +%s)
+              days=$(( (expiry - now) / 86400 ))
+              if [ "$days" -le 0 ]; then
+                warn "Edge Case #3: APT/RPM GPG signing key (${fpr}) has EXPIRED (${days} days). Rotate APT_RPM_GPG_PRIVATE_KEY."
+              elif [ "$days" -le 180 ]; then
+                warn "Edge Case #3: APT/RPM GPG signing key (${fpr}) expires in ${days} days. Plan rotation."
+              else
+                echo "GPG key OK (${days} days remaining)."
+              fi
+            else
+              echo "GPG key OK (no expiration)."
+            fi
+            rm -rf "$GNUPGHOME"
+          else
+            echo "APT_RPM_GPG_PRIVATE_KEY not set; skipping GPG check."
+          fi
+
+          # Edge Case #4: AUR OutOfDate + version sync
+          if [ -n "$latest_ver" ]; then
+            aur_json=$(curl -fsSL 'https://aur.archlinux.org/rpc/v5/info?arg[]=mtrg' || true)
+            if [ -n "$aur_json" ]; then
+              aur_count=$(printf '%s' "$aur_json" | jq -r '.resultcount // 0')
+              if [ "$aur_count" -eq 0 ]; then
+                echo "AUR package mtrg not yet published."
+              else
+                aur_ver=$(printf '%s' "$aur_json" | jq -r '.results[0].Version // ""')
+                aur_ood=$(printf '%s' "$aur_json" | jq -r '.results[0].OutOfDate // empty')
+                if [ -n "$aur_ood" ]; then
+                  warn "Edge Case #4: AUR package \`mtrg\` was flagged OutOfDate. Check comments at https://aur.archlinux.org/packages/mtrg"
+                fi
+                if [ "${aur_ver%-*}" != "$latest_ver" ]; then
+                  warn "Edge Case #4: AUR version (${aur_ver}) does not match latest GitHub release (${latest_ver}). Check https://aur.archlinux.org/packages/mtrg"
+                fi
+              fi
+            fi
+
+            # crates.io version sync
+            crate_json=$(curl -fsSL -A 'mtrg-health-ci' 'https://crates.io/api/v1/crates/mtrg' 2>/dev/null || true)
+            if [ -n "$crate_json" ]; then
+              crate_ver=$(printf '%s' "$crate_json" | jq -r '.crate.newest_version // ""')
+              if [ -n "$crate_ver" ] && [ "$crate_ver" != "$latest_ver" ]; then
+                warn "crates.io version (${crate_ver}) does not match latest GitHub release (${latest_ver})."
+              fi
+            fi
+
+            # Homebrew tap version sync
+            tap_formula=$(curl -fsSL 'https://raw.githubusercontent.com/Railander/homebrew-tap/main/Formula/mtrg.rb' 2>/dev/null || true)
+            if [ -n "$tap_formula" ]; then
+              tap_ver=$(printf '%s\n' "$tap_formula" | awk -F'"' '/version "/ {print $2; exit}')
+              if [ -n "$tap_ver" ] && [ "$tap_ver" != "$latest_ver" ]; then
+                warn "Homebrew tap Formula/mtrg.rb version (${tap_ver}) does not match latest GitHub release (${latest_ver})."
+              fi
+            fi
+
+            # GitHub Pages APT/RPM repo reachability
+            for path in gpg.asc apt/dists/stable/InRelease rpm/x86_64/repodata/repomd.xml.asc; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "https://railander.github.io/MTRgraph/${path}" || true)
+              if [ "$code" != "200" ] && [ "$code" != "404" ]; then
+                warn "GitHub Pages repo endpoint ${path} returned HTTP ${code}."
+              fi
+            done
+          fi
+
+          if [ -s "$warnings_file" ]; then
+            echo "has_warnings=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_warnings=false" >> "$GITHUB_OUTPUT"
+            echo "All packaging health checks passed."
+          fi
+
+      - name: Open or update health alert issue
+        if: steps.audit.outputs.has_warnings == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          title="Packaging health warning"
+          body=$(printf 'Automated monthly check detected packaging issues:\n\n%s\n\nWorkflow run: %s/%s/actions/runs/%s\n' \
+            "$(cat /tmp/warnings.txt)" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          existing=$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MTRgraph
+GenericName=Network Latency Monitor
+Comment=Per-hop latency and packet-loss monitor with a software-rendered timeline
+Exec=mtrg
+Icon=mtrg
+Terminal=false
+Categories=Network;Monitor;System;
+Keywords=mtr;traceroute;ping;latency;network;packet-loss;icmp;
+StartupNotify=false

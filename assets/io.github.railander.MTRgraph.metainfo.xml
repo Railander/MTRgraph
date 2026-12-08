@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.railander.MTRgraph</id>
+  <name>MTRgraph</name>
+  <summary>Per-hop latency and packet-loss monitor with a live timeline</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-2.0-only AND OFL-1.1</project_license>
+  <developer id="io.github.railander">
+    <name>Railander</name>
+  </developer>
+  <launchable type="desktop-id">mtrg.desktop</launchable>
+  <description>
+    <p>
+      MTRgraph continuously probes every hop to up to eight hosts and plots
+      latency, packet loss, and route changes over time in a single native
+      executable with zero third-party crate dependencies.
+    </p>
+    <p>
+      It uses unprivileged ICMP/ICMPv6 ping sockets (no root, setuid, or raw
+      sockets), retains up to 7 days of history strictly in RAM (capped at
+      128 MiB per host), and includes a headless CLI mode for servers and
+      automation.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/Railander/MTRgraph</url>
+  <url type="bugtracker">https://github.com/Railander/MTRgraph/issues</url>
+  <url type="vcs-browser">https://github.com/Railander/MTRgraph</url>
+  <provides>
+    <binary>mtrg</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>Monitor</category>
+    <category>System</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>

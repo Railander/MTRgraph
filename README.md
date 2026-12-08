@@ -46,7 +46,22 @@ mtrg --demo                                               # Deterministic 12-hop
 
 **Windows:** Download `MTRgraph-windows-x86_64.exe` from [GitHub Releases](https://github.com/Railander/MTRgraph/releases) and double-click it — no installer, no runtime DLLs, and no console window flash (it is linked as a Windows GUI-subsystem binary). Language (English / Brazilian Portuguese) and theme (dark / light) can be switched at any time in Settings. Launching from a terminal still attaches to the parent console for `--headless`, `--help`, and `--version`.
 
-**Linux:** Runs under X11 or XWayland (`libX11.so.6` is loaded dynamically only in GUI mode; `--headless` requires no X11 libraries at all).
+**Linux:** Runs under X11 or XWayland (`libX11.so.6` is loaded dynamically only in GUI mode; `--headless` requires no X11 libraries at all). Install via package manager or download `MTRgraph-linux-x86_64.tar.gz`, `.deb`, or `.rpm` from [GitHub Releases](https://github.com/Railander/MTRgraph/releases):
+
+- **Debian / Ubuntu (APT):**
+  ```sh
+  curl -fsSL https://railander.github.io/MTRgraph/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/mtrg.gpg
+  echo "deb [arch=amd64 signed-by=/usr/share/keyrings/mtrg.gpg] https://railander.github.io/MTRgraph/apt stable main" | sudo tee /etc/apt/sources.list.d/mtrg.list
+  sudo apt update && sudo apt install mtrg
+  ```
+- **Fedora / RHEL / openSUSE (DNF):**
+  ```sh
+  sudo curl -fsSL https://railander.github.io/MTRgraph/mtrg.repo -o /etc/yum.repos.d/mtrg.repo
+  sudo dnf install mtrg
+  ```
+- **Arch Linux (AUR):** `yay -S mtrg`
+- **Homebrew (Linux):** `brew install railander/tap/mtrg`
+- **Cargo:** `cargo install mtrg` (or `cargo binstall mtrg`)
 
 ---
 
@@ -152,7 +167,7 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 
 Pass `--windows-only` to skip the native Linux build. The script links the static GNU runtime, embeds the application icon when `windres` is available, and verifies that the Windows binary uses the **Windows GUI** subsystem and imports **Windows system DLLs only** (no bundled MinGW DLLs). Default builds start in English with dark mode; optional `--features default-ptbr` and `--features default-light` are available for custom builds.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs formatting, Clippy, tests, the unsafe audit, dependency checks, and uploads the portable Windows executable as a build artifact on every push. Pushing a version tag (`v*`) triggers `.github/workflows/release.yml` to publish a GitHub Release with `MTRgraph-windows-x86_64.exe` and `SHA256SUMS.txt`.
+GitHub Actions (`.github/workflows/ci.yml`) runs formatting, Clippy, tests, the unsafe audit, dependency checks, and uploads the portable Windows executable as a build artifact on every push. Pushing a version tag (`v*`) triggers `.github/workflows/release.yml` to publish a GitHub Release (`MTRgraph-windows-x86_64.exe`, `MTRgraph-linux-x86_64.tar.gz`, `.deb`, `.rpm`, and `SHA256SUMS.txt`) and automatically updates the signed GitHub Pages APT/RPM repository, AUR (`mtrg`), Homebrew tap (`Railander/homebrew-tap`), and `crates.io`.
 
 ---
 

@@ -12,8 +12,23 @@ jobs:
   verify-linux:
     name: Linux gates
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        id: meta
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          cargo_ver=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [ "$ver" != "$cargo_ver" ]; then
+            echo "::error::Tag ${tag} does not match Cargo.toml version ${cargo_ver}"
+            exit 1
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -34,6 +49,16 @@ jobs:
       - name: Unsafe audit
         run: scripts/check-unsafe.sh
 
+      - name: Packaging script syntax & shellcheck
+        run: |
+          set -euo pipefail
+          for s in packaging/*.sh; do
+            bash -n "$s"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck packaging/*.sh
+          fi
+
       - name: Dependency and build-script checks
         run: |
           set -euo pipefail
@@ -47,12 +72,10 @@ jobs:
             *) echo "cargo tree does not start with mtrg" >&2; exit 1 ;;
           esac
 
-  release-windows:
-    name: Build & publish Windows release
+  build-windows:
+    name: Build Windows x86_64
     needs: verify-linux
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -73,22 +96,353 @@ jobs:
       - name: Build portable Windows executable
         run: scripts/build.sh --windows-only
 
-      - name: Stage release assets
+      - name: Stage Windows artifact
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cp target/x86_64-pc-windows-gnu/release/mtrg.exe dist/MTRgraph-windows-x86_64.exe
-          (cd dist && sha256sum MTRgraph-windows-x86_64.exe > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          mkdir -p dist-windows
+          cp target/x86_64-pc-windows-gnu/release/mtrg.exe dist-windows/MTRgraph-windows-x86_64.exe
 
-      - name: Publish GitHub Release
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist-windows/
+          if-no-files-found: error
+
+  # Edge Case #1 & #2 fix:
+  # - Runs on `ubuntu-latest` (immune to GitHub runner OS retirement).
+  # - Compiles inside `rust:1-bookworm` (Debian 12, glibc 2.36) so the binary
+  #   runs on Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, etc., while still
+  #   supporting dynamic libX11.so.6 dlopen for GUI mode.
+  build-linux:
+    name: Build Linux x86_64 (glibc <= 2.36)
+    needs: verify-linux
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Warn if Debian Bookworm LTS is nearing EOL
+        run: |
+          today=$(date +%Y%m%d)
+          if [ "$today" -ge 20280101 ]; then
+            echo "::warning::Debian 12 (bookworm) LTS ends June 2028. Bump container image to rust:1-trixie and raise --max-glibc."
+          fi
+
+      - name: Install Linux packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dpkg-dev rpm
+
+      - name: Build native Linux release binary
+        run: cargo build --release --locked
+
+      - name: Smoke-test Linux binary (headless demo)
+        run: ./target/release/mtrg --demo --headless --duration-secs 1
+
+      - name: Assemble Linux tarball, .deb, and .rpm (enforces GLIBC <= 2.36)
+        run: |
+          bash packaging/build-linux-packages.sh \
+            --binary target/release/mtrg \
+            --version "${{ needs.verify-linux.outputs.version }}" \
+            --out-dir dist-linux \
+            --max-glibc 2.36
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist-linux/
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [verify-linux, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ needs.verify-linux.outputs.version }}
+      linux_tarball_sha256: ${{ steps.checksums.outputs.linux_tarball_sha256 }}
+      source_tarball_sha256: ${{ steps.checksums.outputs.source_tarball_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: dist
+
+      - name: Compute checksums
+        id: checksums
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum \
+              MTRgraph-windows-x86_64.exe \
+              MTRgraph-linux-x86_64.tar.gz \
+              mtrg_*.deb \
+              mtrg-*.rpm \
+              > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+          linux_sha=$(sha256sum dist/MTRgraph-linux-x86_64.tar.gz | awk '{print $1}')
+          echo "linux_tarball_sha256=${linux_sha}" >> "$GITHUB_OUTPUT"
+
+          # Fetch exact GitHub tag archive for AUR + Homebrew ARM checksums
+          tag="${GITHUB_REF_NAME}"
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${tag}.tar.gz" \
+            -o /tmp/source-tag.tar.gz
+          src_sha=$(sha256sum /tmp/source-tag.tar.gz | awk '{print $1}')
+          echo "source_tarball_sha256=${src_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" \
-            dist/MTRgraph-windows-x86_64.exe \
-            dist/SHA256SUMS.txt \
-            --title "MTRgraph ${TAG}" \
-            --generate-notes
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "MTRgraph ${tag}" \
+              --generate-notes
+          fi
+
+  publish-crates:
+    name: Publish to crates.io (OIDC)
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if version is already on crates.io
+        id: check
+        run: |
+          set -euo pipefail
+          ver="${{ needs.publish-github-release.outputs.version }}"
+          code=$(curl -s -o /tmp/crate.json -w '%{http_code}' -A 'mtrg-release-ci' \
+            "https://crates.io/api/v1/crates/mtrg/${ver}" || true)
+          if [ "$code" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "mtrg ${ver} is already published on crates.io; skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust
+        if: steps.check.outputs.exists != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        if: steps.check.outputs.exists != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      - name: Publish crate
+        if: steps.check.outputs.exists != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
+
+  publish-aur:
+    name: Publish to AUR (mtrg)
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check AUR secret
+        id: check
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_KEY" ]; then
+            echo "::warning::AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR publish."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Render PKGBUILD and .SRCINFO
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          bash packaging/render-aur.sh \
+            --version "${{ needs.publish-github-release.outputs.version }}" \
+            --tarball-sha256 "${{ needs.publish-github-release.outputs.source_tarball_sha256 }}" \
+            --out-dir /tmp/aur-rendered
+
+      - name: Push update to AUR
+        if: steps.check.outputs.configured == 'true'
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ needs.publish-github-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+
+          git clone ssh://aur@aur.archlinux.org/mtrg.git /tmp/aur-repo
+          cp /tmp/aur-rendered/PKGBUILD /tmp/aur-rendered/.SRCINFO /tmp/aur-repo/
+          cd /tmp/aur-repo
+          git config user.name "Railander"
+          git config user.email "leandro_dominic@hotmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package mtrg ${VERSION} is already up to date."
+          else
+            git commit -m "Release v${VERSION}"
+            git push origin master
+          fi
+
+      - name: Check AUR OutOfDate status (Edge Case #4)
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          json=$(curl -fsSL 'https://aur.archlinux.org/rpc/v5/info?arg[]=mtrg' || true)
+          if printf '%s' "$json" | grep -q '"OutOfDate":[0-9]'; then
+            echo "::warning::AUR package mtrg is flagged OutOfDate. Inspect comments at https://aur.archlinux.org/packages/mtrg"
+          fi
+
+  publish-homebrew-tap:
+    name: Publish to Homebrew Tap
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Homebrew deploy key
+        id: check
+        env:
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [ -z "$TAP_KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY secret is not configured; skipping Homebrew tap update."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update Formula/mtrg.rb in Railander/homebrew-tap
+        if: steps.check.outputs.configured == 'true'
+        env:
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.publish-github-release.outputs.version }}
+          LINUX_SHA: ${{ needs.publish-github-release.outputs.linux_tarball_sha256 }}
+          SOURCE_SHA: ${{ needs.publish-github-release.outputs.source_tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$TAP_KEY" > ~/.ssh/homebrew-tap
+          chmod 600 ~/.ssh/homebrew-tap
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/homebrew-tap -o IdentitiesOnly=yes"
+
+          git clone git@github.com:Railander/homebrew-tap.git /tmp/homebrew-tap
+          bash packaging/render-homebrew.sh \
+            --version "$VERSION" \
+            --linux-tarball-sha256 "$LINUX_SHA" \
+            --source-tarball-sha256 "$SOURCE_SHA" \
+            --out-file /tmp/homebrew-tap/Formula/mtrg.rb
+
+          cd /tmp/homebrew-tap
+          git config user.name "Railander"
+          git config user.email "leandro_dominic@hotmail.com"
+          git add Formula/mtrg.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula mtrg ${VERSION} is already up to date."
+          else
+            git commit -m "mtrg ${VERSION}"
+            git push origin HEAD
+          fi
+
+  publish-pages-repo:
+    name: Publish GitHub Pages APT + RPM Repo
+    needs: [publish-github-release, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check GPG signing key secret
+        id: check
+        env:
+          GPG_KEY: ${{ secrets.APT_RPM_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$GPG_KEY" ]; then
+            echo "::warning::APT_RPM_GPG_PRIVATE_KEY secret is not configured; skipping GitHub Pages APT/RPM deploy."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Linux packages
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: dist-linux
+
+      - name: Install repo indexing tools
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev createrepo-c rpm
+
+      - name: Import GPG key and build signed APT + RPM repo (Edge Case #3 check)
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GPG_KEY: ${{ secrets.APT_RPM_GPG_PRIVATE_KEY }}
+          VERSION: ${{ needs.publish-github-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          GNUPGHOME=$(mktemp -d)
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          printf '%s\n' "$GPG_KEY" | gpg --batch --import
+          fpr=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+          if [ -z "$fpr" ]; then
+            echo "::error::Failed to read GPG secret key fingerprint"
+            exit 1
+          fi
+          bash packaging/build-pages-repo.sh \
+            --dist-dir dist-linux \
+            --out-dir pages-site \
+            --version "$VERSION" \
+            --gpg-key-id "$fpr" \
+            --base-url "https://railander.github.io/MTRgraph"
+
+      - name: Setup Pages
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages-site
+
+      - name: Deploy to GitHub Pages
+        if: steps.check.outputs.configured == 'true'
+        id: deployment
+        uses: actions/deploy-pages@v4

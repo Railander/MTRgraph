@@ -1,0 +1,119 @@
+.TH MTRG 1 "2026-12-08" "MTRgraph" "User Commands"
+.SH NAME
+mtrg \- per-hop latency and packet-loss monitor with a software-rendered timeline
+.SH SYNOPSIS
+.B mtrg
+[\fITARGET\fR] [\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B mtrg
+(MTRgraph) continuously traceroutes one or more hosts (up to eight concurrent
+tabs in GUI mode) using unprivileged ICMP/ICMPv6 echo probes and plots per-hop
+latency, packet loss, and route changes over time.
+.PP
+Monitoring data is strictly memory-only and is never written to disk.
+On Linux, GUI mode loads
+.B libX11.so.6
+dynamically on demand;
+.B \-\-headless
+requires no X11 libraries or display server.
+.PP
+Unprivileged probing uses Linux
+.B SOCK_DGRAM
+ICMP/ICMPv6 sockets and requires the calling user's group to be permitted by
+.BR net.ipv4.ping_group_range .
+No root privileges, setuid bit, or
+.B CAP_NET_RAW
+capability is required or used.
+.SH OPTIONS
+.TP
+.BI \-\-interval\-ms " MS"
+Sampling interval in milliseconds (100..10000; default: 1000).
+.TP
+.BI \-\-timeout\-ms " MS"
+Per-probe timeout in milliseconds (50..10000; default: min(1000, interval)).
+.TP
+.BI \-\-max\-hops " N"
+Maximum TTL to probe (1..64; default: 30).
+.TP
+.BI \-\-packet\-size " BYTES"
+ICMP echo payload size in bytes (16..1472; default: 16).
+.TP
+.BI \-\-dscp " VALUE"
+IP DSCP value encoded into IP_TOS / IPV6_TCLASS (0..63; default: 0).
+.TP
+.BI \-\-ip\-version " auto|ipv4|ipv6"
+Preferred IP protocol family (default: auto).
+.TP
+.BI \-\-retain\-hours " HOURS"
+In-memory scrollback retention in hours (1..168; default: 168), additionally
+bounded by a 128 MiB per-host ring cap.
+.TP
+.B \-\-no\-rdns
+Disable reverse-DNS (PTR) and origin-ASN DNS lookups.
+.TP
+.B \-\-headless
+Run without a GUI window and print compact status lines to stdout.
+Requires a \fITARGET\fR or \fB\-\-demo\fR.
+.TP
+.BI \-\-duration\-secs " N"
+Exit cleanly after \fIN\fR seconds.
+.TP
+.B \-\-demo
+Run a deterministic synthetic 12-hop session without network probes.
+.TP
+.BI \-\-theme " dark|light"
+Select UI color theme.
+.TP
+.BI \-\-lang " en|ptbr"
+Select UI language (English or Brazilian Portuguese).
+.TP
+.BI \-\-ui\-scale " 1|2"
+Select integer UI scaling factor.
+.TP
+.BI \-\-screenshot " PATH"
+Render one binary P6 PPM frame after \fB\-\-exit\-after\-ms\fR and exit.
+Uses create-new semantics and refuses to overwrite existing files.
+.TP
+.BI \-\-exit\-after\-ms " MS"
+GUI auto-exit or screenshot deadline in milliseconds (default: 1500 with
+\fB\-\-screenshot\fR).
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/mtrg/ui\-state.conf
+Fallback:
+.IR ~/.config/mtrg/ui\-state.conf .
+Stores UI preferences, window geometry, and live tab targets only during normal
+interactive GUI runs. Never stores probe measurements.
+.SH EXIT STATUS
+.TP
+.B 0
+Clean completion (including SIGINT/SIGTERM in headless mode).
+.TP
+.B 1
+Runtime error (e.g. ping socket permission denied or unresolved target at deadline).
+.TP
+.B 2
+CLI usage or argument validation error.
+.SH EXAMPLES
+.PP
+.nf
+mtrg
+mtrg example.com
+mtrg 192.0.2.10 \-\-interval\-ms 500 \-\-max\-hops 20
+mtrg example.com \-\-headless \-\-duration\-secs 60
+mtrg \-\-demo
+.fi
+.SH LICENSE
+Licensed under the GNU General Public License, Version 2 (GPL-2.0-only).
+Embedded font outlines (MTRgraph Mono) are licensed under the SIL Open Font
+License, Version 1.1 (OFL-1.1).
+.SH SEE ALSO
+.UR https://github.com/Railander/MTRgraph
+MTRgraph homepage
+.UE
