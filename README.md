@@ -10,6 +10,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#build)
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
+[![Donate](https://img.shields.io/badge/Donate-Stripe-635BFF?logo=stripe&logoColor=white)](https://donate.stripe.com/8x2fZi8zS0a22CicpI5Ne00)
 
 Continuously probe every hop to up to eight hosts and inspect latency, packet loss, and route changes over time — in a single ~1 MB portable binary with no runtime, no installer, no elevation, and no telemetry.
 
@@ -228,6 +229,12 @@ cargo tree --locked          # must list only mtrg
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Threading model, module map, algorithms, platform loops |
 | [docs/SECURITY.md](docs/SECURITY.md) | Trust boundaries, threat model, import-table & fuzz invariants |
 | [docs/TESTING.md](docs/TESTING.md) | Test matrix, private-display Xvfb/Wine smoke tests, benchmarks |
+
+---
+
+## Support
+
+If MTRgraph saved you time, you can [leave a voluntary tip](https://donate.stripe.com/8x2fZi8zS0a22CicpI5Ne00) (Card, Apple Pay, Google Pay, or Link — no account required).
 
 ---
 
