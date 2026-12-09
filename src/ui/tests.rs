@@ -2851,3 +2851,123 @@ fn right_click_copies_ip_ptr_asn_with_anchored_fading_popup_and_left_click_selec
     assert_eq!(copy_popup_alpha(Duration::from_millis(2_000)), None);
     assert_eq!(copy_popup_alpha(Duration::from_millis(2_500)), None);
 }
+
+#[test]
+fn host_input_supports_paste_copy_cut_and_select_all() {
+    let (factory, _created) = counting_factory(false);
+    let mut app = UiApp::empty(UiOptions::default(), Some(factory));
+    let mut canvas = Canvas::new(1280, 820);
+    app.handle(UiEvent::Resize {
+        width: 1280,
+        height: 820,
+    });
+
+    // Even after losing window focus on the empty launcher, pasting re-focuses
+    // the host field so Alt+Tab -> Ctrl+V works on the first press.
+    assert!(app.handle(UiEvent::Focus(false)));
+    assert!(!app.input_active);
+    assert!(app.accepts_paste());
+    assert!(app.paste("  2001:4860:4860::8888 \r\n"));
+    assert!(app.input_active);
+    assert_eq!(app.input, "2001:4860:4860::8888");
+    assert!(app.input_error.is_none());
+
+    // Ctrl+C copies the current field value without altering it.
+    assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
+    assert_eq!(
+        app.take_clipboard_text().as_deref(),
+        Some("2001:4860:4860::8888")
+    );
+    assert_eq!(app.input, "2001:4860:4860::8888");
+
+    // Ctrl+A selects the field; drawing with selection must succeed cleanly,
+    // and pasting replaces the selected value rather than appending.
+    assert!(app.handle(UiEvent::Key {
+        key: Key::SelectAll,
+    }));
+    assert!(app.input_selected);
+    app.draw(&mut canvas);
+    assert!(app.paste("1.1.1.1\n"));
+    assert!(!app.input_selected);
+    assert_eq!(app.input, "1.1.1.1");
+
+    // Ctrl+X copies and clears the field.
+    assert!(app.handle(UiEvent::Key { key: Key::Cut }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("1.1.1.1"));
+    assert!(app.input.is_empty());
+
+    // Ctrl+C on an empty field must not overwrite the OS clipboard.
+    assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
+    assert_eq!(app.take_clipboard_text(), None);
+
+    // Pasting empty or whitespace-only text is a no-op.
+    assert!(app.paste("example.com"));
+    assert!(!app.paste("   \r\n\t "));
+    assert_eq!(app.input, "example.com");
+
+    // Malformed / oversized pastes report an error and leave existing text intact.
+    assert!(app.paste("bad host"));
+    assert!(app.input_error.is_some());
+    assert_eq!(app.input, "example.com");
+
+    assert!(app.paste("https://example.com"));
+    assert!(app.input_error.is_some());
+    assert_eq!(app.input, "example.com");
+
+    assert!(app.paste("café.example"));
+    assert!(app.input_error.is_some());
+    assert_eq!(app.input, "example.com");
+
+    let oversized = "a".repeat(crate::config::MAX_TARGET_LEN + 1);
+    assert!(app.paste(&oversized));
+    assert!(app.input_error.is_some());
+    assert_eq!(app.input, "example.com");
+
+    // Ctrl+A then Backspace clears the whole field; replacing 253 selected chars
+    // with one pasted char is allowed.
+    app.input = "a".repeat(crate::config::MAX_TARGET_LEN);
+    assert!(app.handle(UiEvent::Key {
+        key: Key::SelectAll,
+    }));
+    assert!(app.paste("8.8.8.8"));
+    assert_eq!(app.input, "8.8.8.8");
+    assert!(app.handle(UiEvent::Key {
+        key: Key::SelectAll,
+    }));
+    assert!(app.handle(UiEvent::Key {
+        key: Key::Backspace,
+    }));
+    assert!(app.input.is_empty());
+
+    // Paste and Enter opens a tab; once a tab is open and the host box is not
+    // focused, paste is ignored until the user focuses the host box.
+    assert!(app.paste("1.1.1.1"));
+    assert!(app.handle(UiEvent::Key { key: Key::Enter }));
+    assert_eq!(app.tab_count(), 1);
+    assert!(!app.input_active);
+    assert!(!app.accepts_paste());
+    assert!(!app.paste("9.9.9.9"));
+    assert!(app.input.is_empty());
+
+    // Focus the header host box, paste, copy, and submit.
+    assert!(app.handle(UiEvent::Key { key: Key::Enter }));
+    assert!(app.input_active);
+    assert!(app.accepts_paste());
+    assert!(app.paste("9.9.9.9"));
+    assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("9.9.9.9"));
+    assert!(app.handle(UiEvent::Key { key: Key::Enter }));
+    assert_eq!(app.tab_count(), 2);
+
+    // Numeric pill inputs also support paste/copy/cut.
+    app.size_input_active = true;
+    assert!(app.accepts_paste());
+    assert!(app.paste(" 1400\n"));
+    assert_eq!(app.size_input, "1400");
+    assert!(!app.paste("not-digits"));
+    assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("1400"));
+    assert!(app.handle(UiEvent::Key { key: Key::Cut }));
+    assert_eq!(app.take_clipboard_text().as_deref(), Some("1400"));
+    assert!(app.size_input.is_empty());
+}

@@ -47,6 +47,40 @@ fn minimum_track_size((width, height): (u32, u32)) -> (i32, i32) {
     )
 }
 
+/// Translated Win32 key-down action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    /// Standard platform-neutral key event.
+    Key(Key),
+    /// Clipboard paste shortcut (`Ctrl+V`, `Ctrl+Shift+V`, or `Shift+Insert`).
+    Paste,
+}
+
+/// Map a Windows virtual-key code plus modifier state to a UI key action.
+///
+/// Modifier shortcuts require `ctrl && !alt` so AltGr combinations on
+/// international keyboard layouts (which report both Ctrl and Alt down on
+/// Windows) pass through to `WM_CHAR` untouched.
+fn vk_to_action(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<KeyAction> {
+    if ctrl && !alt {
+        return match vk {
+            0x41 => Some(KeyAction::Key(Key::SelectAll)), // Ctrl+A
+            0x43 => Some(KeyAction::Key(Key::Copy)),      // Ctrl+C
+            0x58 => Some(KeyAction::Key(Key::Cut)),       // Ctrl+X
+            0x56 => Some(KeyAction::Paste),               // Ctrl+V
+            0x2d if !shift => Some(KeyAction::Key(Key::Copy)), // Ctrl+Insert
+            _ => None,
+        };
+    }
+    if shift && !ctrl && !alt && vk == 0x2d {
+        return Some(KeyAction::Paste); // Shift+Insert
+    }
+    if alt {
+        return None;
+    }
+    vk_to_key(vk).map(KeyAction::Key)
+}
+
 /// Map a Windows virtual-key code to the platform-neutral key set.
 ///
 /// Text characters deliberately do not appear here: they arrive through
@@ -145,8 +179,8 @@ mod imp {
     use crate::ui::{MouseButton, UiApp, UiEvent, WindowCommand};
 
     use super::{
-        char_from_wparam, client_size_from_lparam, minimum_track_size, to_wide, vk_to_key,
-        wheel_delta, window_title, x_from_lparam, y_from_lparam,
+        KeyAction, char_from_wparam, client_size_from_lparam, minimum_track_size, to_wide,
+        vk_to_action, wheel_delta, window_title, x_from_lparam, y_from_lparam,
     };
 
     type Hwnd = *mut c_void;
@@ -174,6 +208,9 @@ mod imp {
     const WM_NCMOUSEMOVE: u32 = 0x00a0;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_CHAR: u32 = 0x0102;
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
     const WM_TIMER: u32 = 0x0113;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -373,20 +410,22 @@ mod imp {
         fn SetCapture(window: Hwnd) -> Hwnd;
         fn ReleaseCapture() -> i32;
         fn SetProcessDPIAware() -> i32;
+        fn GetKeyState(vkey: i32) -> i16;
         fn OpenClipboard(window: Hwnd) -> i32;
         fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
         fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void;
         fn CloseClipboard() -> i32;
     }
 
-    // SAFETY: `GetModuleHandleW` and the `Global*` allocator functions are
-    // documented kernel32 C-ABI entry points used for `CF_UNICODETEXT` clipboard
-    // transfers; every allocation is unlocked and either handed to
-    // `SetClipboardData` or freed on error.
+    // SAFETY: `GetModuleHandleW` and `Global*` are documented kernel32 C-ABI
+    // entry points for `CF_UNICODETEXT` clipboard transfers; owned handles are
+    // unlocked and handed off or freed, and clipboard-owned handles are never freed.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalSize(handle: *mut c_void) -> usize;
         fn GlobalLock(handle: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(handle: *mut c_void) -> i32;
         fn GlobalFree(handle: *mut c_void) -> *mut c_void;
@@ -679,6 +718,48 @@ mod imp {
             load_icon(IDI_APPLICATION)
         } else {
             icon
+        }
+    }
+
+    fn read_from_clipboard(hwnd: Hwnd) -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        const MAX_CLIPBOARD_UNITS: usize = 2048; // 4096 bytes of UTF-16
+        // SAFETY: `hwnd` is the live window handle owned by this thread. When
+        // `OpenClipboard` succeeds, `CloseClipboard` runs unconditionally on
+        // exit. `GetClipboardData` returns a clipboard-owned handle that we
+        // never free; reads are strictly bounded by both `GlobalSize` and
+        // `MAX_CLIPBOARD_UNITS`, and `GlobalUnlock` balances `GlobalLock`.
+        unsafe {
+            if OpenClipboard(hwnd) == 0 {
+                return None;
+            }
+            let result = (|| {
+                let hmem = GetClipboardData(CF_UNICODETEXT);
+                if hmem.is_null() {
+                    return None;
+                }
+                let byte_size = GlobalSize(hmem);
+                let max_units = (byte_size / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_UNITS);
+                if max_units == 0 {
+                    return None;
+                }
+                let ptr = GlobalLock(hmem).cast::<u16>();
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut units = Vec::new();
+                for offset in 0..max_units {
+                    let unit = ptr::read_unaligned(ptr.add(offset));
+                    if unit == 0 {
+                        break;
+                    }
+                    units.push(unit);
+                }
+                GlobalUnlock(hmem);
+                Some(String::from_utf16_lossy(&units))
+            })();
+            CloseClipboard();
+            result
         }
     }
 
@@ -1169,25 +1250,55 @@ mod imp {
                 0
             }
             WM_KEYDOWN => {
-                if let Some(key) = vk_to_key(wparam as u32) {
-                    let (redraw, wants_quit) = slot
-                        .state
-                        .try_borrow_mut()
-                        .map(|mut state| {
-                            let redraw = state.app.handle(UiEvent::Key { key });
-                            (redraw, state.app.wants_quit())
-                        })
-                        .unwrap_or((false, false));
-                    if redraw {
-                        invalidate(hwnd);
-                    }
-                    if wants_quit {
-                        // SAFETY: Thread-affine quit request from the owning
-                        // window thread.
-                        unsafe {
-                            PostQuitMessage(0);
+                // SAFETY: `GetKeyState` reads the calling thread's message-queue
+                // key state for documented virtual-key constants.
+                let (ctrl, shift, alt) = unsafe {
+                    (
+                        GetKeyState(VK_CONTROL) < 0,
+                        GetKeyState(VK_SHIFT) < 0,
+                        GetKeyState(VK_MENU) < 0,
+                    )
+                };
+                match vk_to_action(wparam as u32, ctrl, shift, alt) {
+                    Some(KeyAction::Key(key)) => {
+                        let (redraw, wants_quit) = slot
+                            .state
+                            .try_borrow_mut()
+                            .map(|mut state| {
+                                let redraw = state.app.handle(UiEvent::Key { key });
+                                (redraw, state.app.wants_quit())
+                            })
+                            .unwrap_or((false, false));
+                        apply_window_command(hwnd, slot);
+                        if redraw {
+                            invalidate(hwnd);
+                        }
+                        if wants_quit {
+                            // SAFETY: Thread-affine quit request from the owning
+                            // window thread.
+                            unsafe {
+                                PostQuitMessage(0);
+                            }
                         }
                     }
+                    Some(KeyAction::Paste) => {
+                        let accepts = slot
+                            .state
+                            .try_borrow()
+                            .is_ok_and(|state| state.app.accepts_paste());
+                        if accepts {
+                            if let Some(text) = read_from_clipboard(hwnd) {
+                                let redraw = slot
+                                    .state
+                                    .try_borrow_mut()
+                                    .is_ok_and(|mut state| state.app.paste(&text));
+                                if redraw {
+                                    invalidate(hwnd);
+                                }
+                            }
+                        }
+                    }
+                    None => {}
                 }
                 0
             }
@@ -1482,6 +1593,53 @@ mod tests {
         }
         assert_eq!(vk_to_key(0x71), None);
         assert_eq!(vk_to_key(0x00), None);
+    }
+
+    #[test]
+    fn modifier_shortcuts_map_clipboard_and_ignore_altgr() {
+        assert_eq!(
+            vk_to_action(0x56, true, false, false),
+            Some(KeyAction::Paste)
+        );
+        assert_eq!(
+            vk_to_action(0x56, true, true, false),
+            Some(KeyAction::Paste)
+        );
+        assert_eq!(
+            vk_to_action(0x2d, false, true, false),
+            Some(KeyAction::Paste)
+        );
+        assert_eq!(
+            vk_to_action(0x43, true, false, false),
+            Some(KeyAction::Key(Key::Copy))
+        );
+        assert_eq!(
+            vk_to_action(0x43, true, true, false),
+            Some(KeyAction::Key(Key::Copy))
+        );
+        assert_eq!(
+            vk_to_action(0x2d, true, false, false),
+            Some(KeyAction::Key(Key::Copy))
+        );
+        assert_eq!(
+            vk_to_action(0x58, true, false, false),
+            Some(KeyAction::Key(Key::Cut))
+        );
+        assert_eq!(
+            vk_to_action(0x41, true, false, false),
+            Some(KeyAction::Key(Key::SelectAll))
+        );
+        // AltGr on Windows reports Ctrl+Alt; never hijack it as a shortcut.
+        assert_eq!(vk_to_action(0x43, true, false, true), None);
+        assert_eq!(vk_to_action(0x56, true, false, true), None);
+        // Unmapped Ctrl+key combinations must not fall through to normal keys.
+        assert_eq!(vk_to_action(0x20, true, false, false), None);
+        assert_eq!(vk_to_action(0x57, true, false, false), None);
+        // Plain navigation/control keys still map normally.
+        assert_eq!(
+            vk_to_action(0x08, false, false, false),
+            Some(KeyAction::Key(Key::Backspace))
+        );
     }
 
     #[test]

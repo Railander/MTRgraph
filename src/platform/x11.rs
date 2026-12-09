@@ -393,6 +393,28 @@ type SetErrorHandlerFn = unsafe extern "C" fn(Option<ErrorHandlerFn>) -> Option<
 // SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
 type SetSelectionOwnerFn = unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, c_ulong) -> c_int;
 // SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type GetSelectionOwnerFn = unsafe extern "C" fn(*mut Display, c_ulong) -> c_ulong;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type ConvertSelectionFn =
+    unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type GetWindowPropertyFn = unsafe extern "C" fn(
+    *mut Display,
+    c_ulong,
+    c_ulong,
+    c_long,
+    c_long,
+    c_int,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut u8,
+) -> c_int;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+type FreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
 type ChangePropertyFn = unsafe extern "C" fn(
     *mut Display,
     c_ulong,
@@ -441,6 +463,10 @@ struct Xlib {
     flush: FlushFn,
     set_error_handler: SetErrorHandlerFn,
     set_selection_owner: SetSelectionOwnerFn,
+    get_selection_owner: GetSelectionOwnerFn,
+    convert_selection: ConvertSelectionFn,
+    get_window_property: GetWindowPropertyFn,
+    free: FreeFn,
     change_property: ChangePropertyFn,
     send_event: SendEventFn,
 }
@@ -655,6 +681,25 @@ impl Xlib {
             "int XSetSelectionOwner(Display *, Atom, Window, Time)"
         );
         symbol!(
+            get_selection_owner,
+            "XGetSelectionOwner",
+            GetSelectionOwnerFn,
+            "Window XGetSelectionOwner(Display *, Atom)"
+        );
+        symbol!(
+            convert_selection,
+            "XConvertSelection",
+            ConvertSelectionFn,
+            "int XConvertSelection(Display *, Atom, Atom, Atom, Window, Time)"
+        );
+        symbol!(
+            get_window_property,
+            "XGetWindowProperty",
+            GetWindowPropertyFn,
+            "int XGetWindowProperty(Display *, Window, Atom, long, long, Bool, Atom, Atom *, int *, unsigned long *, unsigned long *, unsigned char **)"
+        );
+        symbol!(free, "XFree", FreeFn, "int XFree(void *)");
+        symbol!(
             change_property,
             "XChangeProperty",
             ChangePropertyFn,
@@ -698,6 +743,10 @@ impl Xlib {
             flush,
             set_error_handler,
             set_selection_owner,
+            get_selection_owner,
+            convert_selection,
+            get_window_property,
+            free,
             change_property,
             send_event,
         })
@@ -805,6 +854,26 @@ const KEY_PLUS: c_ulong = 0x002b;
 const KEY_MINUS: c_ulong = 0x002d;
 const KEY_KP_ADD: c_ulong = 0xffab;
 const KEY_KP_SUBTRACT: c_ulong = 0xffad;
+const KEY_INSERT: c_ulong = 0xff63;
+
+const SHIFT_MASK: c_uint = 1 << 0;
+const CONTROL_MASK: c_uint = 1 << 2;
+const MOD1_MASK: c_uint = 1 << 3;
+
+#[derive(Clone, Copy, Debug)]
+struct ClipboardAtoms {
+    clipboard: c_ulong,
+    utf8: c_ulong,
+    targets: c_ulong,
+    paste_prop: c_ulong,
+    incr: c_ulong,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    Key(Key),
+    Paste,
+}
 
 const WINDOW_TITLE: &str = "MTRgraph";
 
@@ -996,9 +1065,13 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         (xlib.flush)(display.display);
     }
 
-    let atom_clipboard = intern_atom(&xlib, display.display, b"CLIPBOARD\0").unwrap_or(0);
-    let atom_utf8 = intern_atom(&xlib, display.display, b"UTF8_STRING\0").unwrap_or(0);
-    let atom_targets = intern_atom(&xlib, display.display, b"TARGETS\0").unwrap_or(0);
+    let clipboard_atoms = ClipboardAtoms {
+        clipboard: intern_atom(&xlib, display.display, b"CLIPBOARD\0").unwrap_or(0),
+        utf8: intern_atom(&xlib, display.display, b"UTF8_STRING\0").unwrap_or(0),
+        targets: intern_atom(&xlib, display.display, b"TARGETS\0").unwrap_or(0),
+        paste_prop: intern_atom(&xlib, display.display, b"MTRG_CLIPBOARD\0").unwrap_or(0),
+        incr: intern_atom(&xlib, display.display, b"INCR\0").unwrap_or(0),
+    };
     let mut clipboard_text = String::new();
     let mut published_minimum = (min_width, min_height);
     let mut app = app;
@@ -1070,13 +1143,21 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
                 &mut event,
                 wm_protocols,
                 wm_delete,
-                atom_clipboard,
-                atom_utf8,
-                atom_targets,
+                clipboard_atoms,
                 &clipboard_text,
                 &mut window_destroyed,
             ) {
                 dirty = true;
+            }
+            if let Some(text) = app.take_clipboard_text() {
+                publish_clipboard(
+                    &xlib,
+                    display.display,
+                    window.window,
+                    clipboard_atoms.clipboard,
+                    &mut clipboard_text,
+                    text,
+                );
             }
             processed += 1;
             if app.wants_quit() {
@@ -1094,20 +1175,14 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
             dirty = true;
         }
         if let Some(text) = app.take_clipboard_text() {
-            clipboard_text = text;
-            if atom_clipboard != 0 {
-                // SAFETY: display and window are live handles; setting the
-                // CLIPBOARD selection owner is a core X11 request.
-                unsafe {
-                    (xlib.set_selection_owner)(
-                        display.display,
-                        atom_clipboard,
-                        window.window,
-                        CURRENT_TIME,
-                    );
-                    (xlib.flush)(display.display);
-                }
-            }
+            publish_clipboard(
+                &xlib,
+                display.display,
+                window.window,
+                clipboard_atoms.clipboard,
+                &mut clipboard_text,
+                text,
+            );
         }
         if apply_window_command(&xlib, &mut app, display.display, window.window) {
             dirty = true;
@@ -1276,6 +1351,84 @@ fn apply_window_command(
     }
 }
 
+fn publish_clipboard(
+    xlib: &Xlib,
+    display: *mut Display,
+    window: c_ulong,
+    atom_clipboard: c_ulong,
+    clipboard_text: &mut String,
+    text: String,
+) {
+    *clipboard_text = text;
+    if atom_clipboard != 0 {
+        // SAFETY: display and window are live handles; setting the
+        // CLIPBOARD selection owner is a core X11 request.
+        unsafe {
+            (xlib.set_selection_owner)(display, atom_clipboard, window, CURRENT_TIME);
+            (xlib.flush)(display);
+        }
+    }
+}
+
+fn read_x11_property(
+    xlib: &Xlib,
+    display: *mut Display,
+    window: c_ulong,
+    property: c_ulong,
+    atom_incr: c_ulong,
+) -> Option<String> {
+    const MAX_CLIPBOARD_WORDS: c_long = 1024; // 4096 bytes
+    const MAX_CLIPBOARD_BYTES: usize = 4096;
+    let mut actual_type: c_ulong = 0;
+    let mut actual_format: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut u8 = ptr::null_mut();
+    // SAFETY: display and window are live handles; all output pointers refer
+    // to owned stack locals; `delete = 1` removes the temporary property on
+    // read, and any non-null Xlib buffer is freed via XFree below.
+    let status = unsafe {
+        (xlib.get_window_property)(
+            display,
+            window,
+            property,
+            0,
+            MAX_CLIPBOARD_WORDS,
+            1,
+            0,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        )
+    };
+    if prop.is_null() {
+        return None;
+    }
+    let text = if status == 0
+        && actual_format == 8
+        && (atom_incr == 0 || actual_type != atom_incr)
+        && nitems > 0
+    {
+        let len = usize::try_from(nitems)
+            .unwrap_or(MAX_CLIPBOARD_BYTES)
+            .min(MAX_CLIPBOARD_BYTES);
+        // SAFETY: XGetWindowProperty succeeded with 8-bit format and returned
+        // `nitems` bytes at `prop`; `len <= nitems` and `prop` remains valid
+        // until XFree immediately below.
+        let bytes = unsafe { std::slice::from_raw_parts(prop, len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    } else {
+        None
+    };
+    // SAFETY: `prop` is non-null and was allocated by XGetWindowProperty.
+    unsafe {
+        (xlib.free)(prop.cast());
+    }
+    text
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_event(
     xlib: &Xlib,
@@ -1285,9 +1438,7 @@ fn dispatch_event(
     event: &mut XEvent,
     wm_protocols: c_ulong,
     wm_delete: c_ulong,
-    atom_clipboard: c_ulong,
-    atom_utf8: c_ulong,
-    atom_targets: c_ulong,
+    atoms: ClipboardAtoms,
     clipboard_text: &str,
     window_destroyed: &mut bool,
 ) -> bool {
@@ -1363,6 +1514,7 @@ fn dispatch_event(
         KEY_PRESS => {
             // SAFETY: XNextEvent wrote an XKeyEvent for this type; layout
             // mirrors Xlib's documented struct.
+            let state = unsafe { (*(event as *const XEvent as *const XKeyEvent)).state };
             let mut buffer = [0_u8; 8];
             let mut keysym: c_ulong = 0;
             // SAFETY: `event` is a unique mutable reference to the owned event
@@ -1378,8 +1530,39 @@ fn dispatch_event(
                 )
             };
             let count = count.clamp(0, buffer.len() as c_int) as usize;
-            match keysym_to_key(keysym, &buffer[..count]) {
-                Some(key) => app.handle(UiEvent::Key { key }),
+            match keysym_to_action(keysym, &buffer[..count], state) {
+                Some(KeyAction::Key(key)) => app.handle(UiEvent::Key { key }),
+                Some(KeyAction::Paste) => {
+                    if app.accepts_paste() && atoms.clipboard != 0 && atoms.paste_prop != 0 {
+                        // SAFETY: display is live and `atoms.clipboard` is an
+                        // interned atom on it.
+                        let owner = unsafe { (xlib.get_selection_owner)(display, atoms.clipboard) };
+                        if owner == window {
+                            return app.paste(clipboard_text);
+                        }
+                        if owner != 0 {
+                            let target = if atoms.utf8 != 0 {
+                                atoms.utf8
+                            } else {
+                                XA_STRING
+                            };
+                            // SAFETY: display and window are live handles and
+                            // all atoms came from this display.
+                            unsafe {
+                                (xlib.convert_selection)(
+                                    display,
+                                    atoms.clipboard,
+                                    target,
+                                    atoms.paste_prop,
+                                    window,
+                                    CURRENT_TIME,
+                                );
+                                (xlib.flush)(display);
+                            }
+                        }
+                    }
+                    false
+                }
                 None => false,
             }
         }
@@ -1410,9 +1593,9 @@ fn dispatch_event(
                 req.property
             };
             let mut served_prop = 0_u64;
-            if req.selection == atom_clipboard && prop != 0 {
-                if req.target == atom_targets && atom_targets != 0 {
-                    let targets: [c_ulong; 3] = [atom_targets, atom_utf8, XA_STRING];
+            if req.selection == atoms.clipboard && prop != 0 {
+                if req.target == atoms.targets && atoms.targets != 0 {
+                    let targets: [c_ulong; 3] = [atoms.targets, atoms.utf8, XA_STRING];
                     // SAFETY: `targets` is an owned stack array of 3 Atoms;
                     // `display` and `req.requestor` come from the live X event.
                     unsafe {
@@ -1428,7 +1611,7 @@ fn dispatch_event(
                         );
                     }
                     served_prop = prop;
-                } else if (atom_utf8 != 0 && req.target == atom_utf8) || req.target == XA_STRING {
+                } else if (atoms.utf8 != 0 && req.target == atoms.utf8) || req.target == XA_STRING {
                     let bytes = clipboard_text.as_bytes();
                     let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
                     // SAFETY: `bytes` points to valid UTF-8 owned by the event
@@ -1464,6 +1647,37 @@ fn dispatch_event(
             }
             false
         }
+        SELECTION_NOTIFY => {
+            // SAFETY: XNextEvent wrote an XSelectionEvent for this type.
+            let sel = unsafe { &*(event as *const XEvent as *const XSelectionEvent) };
+            if sel.selection != atoms.clipboard {
+                return false;
+            }
+            if sel.property == 0 {
+                // If the clipboard owner does not serve UTF8_STRING, retry once
+                // with legacy XA_STRING.
+                if atoms.utf8 != 0 && sel.target == atoms.utf8 && atoms.paste_prop != 0 {
+                    // SAFETY: display and window are live handles and all atoms
+                    // were interned on this display.
+                    unsafe {
+                        (xlib.convert_selection)(
+                            display,
+                            atoms.clipboard,
+                            XA_STRING,
+                            atoms.paste_prop,
+                            window,
+                            CURRENT_TIME,
+                        );
+                        (xlib.flush)(display);
+                    }
+                }
+                return false;
+            }
+            if let Some(text) = read_x11_property(xlib, display, window, sel.property, atoms.incr) {
+                return app.paste(&text);
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -1474,6 +1688,31 @@ fn mouse_button(button: c_uint) -> MouseButton {
         2 => MouseButton::Middle,
         _ => MouseButton::Right,
     }
+}
+
+/// Translate an X keysym, `XLookupString` text, and modifier mask into a UI key
+/// action.
+fn keysym_to_action(keysym: c_ulong, text: &[u8], state: c_uint) -> Option<KeyAction> {
+    let ctrl = (state & CONTROL_MASK) != 0;
+    let shift = (state & SHIFT_MASK) != 0;
+    let alt = (state & MOD1_MASK) != 0;
+    if ctrl && !alt {
+        return match keysym {
+            0x61 | 0x41 => Some(KeyAction::Key(Key::SelectAll)), // Ctrl+A
+            0x63 | 0x43 => Some(KeyAction::Key(Key::Copy)),      // Ctrl+C
+            0x78 | 0x58 => Some(KeyAction::Key(Key::Cut)),       // Ctrl+X
+            0x76 | 0x56 => Some(KeyAction::Paste),               // Ctrl+V
+            KEY_INSERT if !shift => Some(KeyAction::Key(Key::Copy)), // Ctrl+Insert
+            _ => None,
+        };
+    }
+    if shift && !ctrl && !alt && keysym == KEY_INSERT {
+        return Some(KeyAction::Paste); // Shift+Insert
+    }
+    if alt {
+        return None;
+    }
+    keysym_to_key(keysym, text).map(KeyAction::Key)
 }
 
 /// Translate an X keysym plus `XLookupString` text into the platform-neutral
@@ -1730,6 +1969,48 @@ mod tests {
     }
 
     #[test]
+    fn modifier_shortcuts_map_clipboard_and_ignore_alt() {
+        assert_eq!(
+            keysym_to_action(0x76, b"\x16", CONTROL_MASK),
+            Some(KeyAction::Paste)
+        );
+        assert_eq!(
+            keysym_to_action(0x56, b"\x16", CONTROL_MASK | SHIFT_MASK),
+            Some(KeyAction::Paste)
+        );
+        assert_eq!(
+            keysym_to_action(KEY_INSERT, &[], SHIFT_MASK),
+            Some(KeyAction::Paste)
+        );
+        assert_eq!(
+            keysym_to_action(0x63, b"\x03", CONTROL_MASK),
+            Some(KeyAction::Key(Key::Copy))
+        );
+        assert_eq!(
+            keysym_to_action(KEY_INSERT, &[], CONTROL_MASK),
+            Some(KeyAction::Key(Key::Copy))
+        );
+        assert_eq!(
+            keysym_to_action(0x78, b"\x18", CONTROL_MASK),
+            Some(KeyAction::Key(Key::Cut))
+        );
+        assert_eq!(
+            keysym_to_action(0x61, b"\x01", CONTROL_MASK),
+            Some(KeyAction::Key(Key::SelectAll))
+        );
+        // Alt or Ctrl+Alt must not trigger clipboard shortcuts.
+        assert_eq!(keysym_to_action(0x76, &[], CONTROL_MASK | MOD1_MASK), None);
+        assert_eq!(keysym_to_action(0x61, b"a", MOD1_MASK), None);
+        // Unmapped Ctrl+key must not fall back to a printable keysym.
+        assert_eq!(keysym_to_action(0x72, &[], CONTROL_MASK), None);
+        // Normal typing passes through untouched.
+        assert_eq!(
+            keysym_to_action(0x61, b"a", 0),
+            Some(KeyAction::Key(Key::Char('a')))
+        );
+    }
+
+    #[test]
     fn window_titles_are_ascii_sanitized() {
         assert_eq!(window_title(None), "MTRgraph");
         assert_eq!(window_title(Some("")), "MTRgraph");
@@ -1752,6 +2033,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<XButtonEvent>(), 96);
         assert_eq!(std::mem::size_of::<XConfigureEvent>(), 88);
         assert_eq!(std::mem::size_of::<XClientMessageEvent>(), 96);
+        assert_eq!(std::mem::size_of::<XSelectionEvent>(), 72);
         assert_eq!(std::mem::size_of::<Visual>(), 56);
         assert_eq!(std::mem::size_of::<XImage>(), 136);
         assert_eq!(std::mem::size_of::<XAspect>(), 8);

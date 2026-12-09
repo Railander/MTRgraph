@@ -23,8 +23,9 @@ target is user-chosen; the tool does not scan).
 
 - **Windows**: `IcmpSendEcho` (IPv4) and `Icmp6CreateFile`/`Icmp6SendEcho2`
   (IPv6) from `iphlpapi.dll` require no administrator rights and create no
-  listening socket. The GUI uses `user32`/`gdi32` (including `CF_UNICODETEXT`
-  clipboard writes on explicit click/menu copy). No service, driver, firewall
+  listening socket. The GUI uses `user32`/`gdi32` (including bounded
+  `CF_UNICODETEXT` clipboard reads on explicit paste and writes on explicit
+  copy). No service, driver, firewall
   rule, registry write, or UAC prompt.
 - **Linux**: `SOCK_DGRAM` `IPPROTO_ICMP` / `IPPROTO_ICMPV6` ping sockets require
   the user's group to be inside `net.ipv4.ping_group_range`. The program never

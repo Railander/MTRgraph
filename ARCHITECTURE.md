@@ -123,7 +123,7 @@ through safe `std::fs`/`std::io`). The remaining categories are:
   `Icmp6SendEcho2`/`IcmpCloseHandle` and the single-owner `Send` declaration
   for the raw handles.
 - Win32/X11: window creation, message/event dispatch, GDI/XImage blits, input,
-  clipboard writes (`CF_UNICODETEXT` / X11 `CLIPBOARD`), and dynamic `libX11`
+  clipboard read/write (`CF_UNICODETEXT` / X11 `CLIPBOARD`), and dynamic `libX11`
   loading.
 - `sys.rs`: local-time conversion, signal/console handling, parent-console
   attachment, `BCryptGenRandom` on Windows, and `getnameinfo`.
@@ -566,6 +566,8 @@ drawn.
   digits, `.`, `-`, and `_` only, rejects spaces/control characters, caps at
   253 bytes, and on Enter runs the same `cli::validate_target` as the command
   line before calling the host factory. `Backspace`/`Delete` edit the field,
+  `Ctrl+V`/`Shift+Insert` paste bounded trimmed ASCII text from the OS
+  clipboard, `Ctrl+C`/`Ctrl+Insert` copy, `Ctrl+X` cuts, `Ctrl+A` selects all,
   `Esc` clears it, and the eighth open tab refuses another with a status-toast
   error. New tabs are live and memory-only; they reuse the CLI's parsed
   interval, timeout, max-hops, retention, and `--no-rdns` defaults. The
@@ -730,8 +732,8 @@ pub enum UiEvent { Resize{width:u32,height:u32}, MouseMove{x:i32,y:i32},
     MouseDown{x:i32,y:i32,button:MouseButton}, MouseUp{x:i32,y:i32,button:MouseButton},
     Wheel{x:i32,y:i32,delta:i32}, Key{key:Key}, Close, Focus(bool) }
 pub enum MouseButton { Left, Right, Middle }
-pub enum Key { Escape, Space, Left, Right, Up, Down, Home, End, F1,
-    Char(char), Plus, Minus, Enter, Tab, Backspace, Delete }
+pub enum Key { Escape, Space, Left, Right, Up, Down, F1,
+    Char(char), Plus, Minus, Enter, Tab, Backspace, Delete, Copy, Cut, SelectAll }
 pub enum WindowCommand { Minimize, ToggleMaximize, ResetSize(u32, u32), Close }
 
 // Crate-private, but frozen for span controls and tests.
@@ -758,6 +760,9 @@ impl UiApp {
     pub fn window_size(&self) -> (u32, u32); // current client area
     pub fn target_name(&self) -> String; // ASCII-safe window-title component
     pub fn take_title_update(&mut self) -> Option<String>;
+    pub fn take_clipboard_text(&mut self) -> Option<String>;
+    pub fn accepts_paste(&self) -> bool;
+    pub fn paste(&mut self, text: &str) -> bool;
     pub fn tab_count(&self) -> usize;
     pub fn state_error(&self) -> Option<String>; // last ui-state.conf write error
     pub fn stop_all(&self); // saves state, stops every tab concurrently

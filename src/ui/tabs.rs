@@ -1273,7 +1273,7 @@ fn centered_x(x: i32, width: i32, text_w: i32) -> i32 {
     x + (width - text_w).max(0) / 2
 }
 
-/// Paint the host-entry field, including the caret and validation tint.
+/// Paint the host-entry field, including the caret, selection, and validation tint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_input(
     canvas: &mut Canvas,
@@ -1283,6 +1283,7 @@ pub(crate) fn draw_input(
     rect: Rect,
     text: &str,
     active: bool,
+    selected: bool,
     error: bool,
     enabled: bool,
     lang: Lang,
@@ -1335,6 +1336,11 @@ pub(crate) fn draw_input(
     // ASCII only, so a future paste path cannot panic.
     let start = font::visible_tail_start(text, room as u32, scale);
     let visible = &text[start..];
+    if active && selected {
+        let text_w = (font::text_width(visible, scale) as i32).min(room);
+        let sel_h = font::line_height(scale) as i32 + 2 * s;
+        canvas.fill_rect_alpha(x, y - s, text_w, sel_h, theme.accent, 72);
+    }
     let drawn = canvas.text_fit(x, y, visible, theme.text, scale, room as u32) as i32;
     if active {
         let caret_x = (x + drawn).min(rect.right() - pad - s);
@@ -1821,6 +1827,7 @@ mod tests {
             Rect::new(0, 0, 60, 24),
             "éééééééééé",
             true,
+            false,
             false,
             true,
             Lang::En,
