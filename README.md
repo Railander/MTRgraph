@@ -79,6 +79,9 @@ mtrg --demo                                               # Deterministic 12-hop
 | `+` / `-` | Step the active tab's sampling interval |
 | `↑` / `↓` | Move selected hop in the table and focus its graph |
 | `Enter` | Focus the new-host field, or start monitoring when focused |
+| `Ctrl+A` | Select all text in the host field |
+| `Ctrl+C` / `Ctrl+X` | Copy or cut selected text (`Ctrl+C` escapes out of the host field when nothing is selected) |
+| `Ctrl+V` | Paste from clipboard into the active input field (or auto-focused launcher host field) |
 | `W` | Close the current tab |
 | `F1` | Toggle help overlay |
 | `Esc` | Clear the host field when focused, dismiss overlays, or close window |

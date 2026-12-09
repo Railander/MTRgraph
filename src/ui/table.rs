@@ -1806,6 +1806,21 @@ pub(crate) fn draw_close_button(
     canvas.aa_line(cx - arm, cy + arm, cx + arm, cy - arm, color);
 }
 
+const HELP_SHORTCUTS: [(&str, Text); 12] = [
+    ("Space", i18n::HELP_SPACE),
+    ("R", i18n::HELP_RESET),
+    ("1-6", i18n::HELP_TIMEFRAMES),
+    ("T", i18n::HELP_THEME),
+    ("W", i18n::HELP_CLOSE),
+    ("+ / -", i18n::HELP_INTERVAL),
+    ("Enter", i18n::HELP_FOCUS),
+    ("Ctrl+A", i18n::HELP_SELECT_ALL),
+    ("Ctrl+C / X", i18n::HELP_COPY_CUT),
+    ("Ctrl+V", i18n::HELP_PASTE),
+    ("Up / Down", i18n::HELP_SCROLL),
+    ("Drag / Wheel", i18n::HELP_DRAG),
+];
+
 /// Compute the Help overlay card rectangle and its top-right `×` close button.
 pub(crate) fn help_card_and_close(layout: &Layout, scale: u32, lang: Lang) -> (Rect, Rect) {
     let s = font::ui_scale(scale);
@@ -1822,7 +1837,7 @@ pub(crate) fn help_card_and_close(layout: &Layout, scale: u32, lang: Lang) -> (R
         .map(|note| wrapped_line_count(note.get(lang), note_inner_w, scale, 32))
         .sum();
     let note_h = note_lines as i32 * (line_h + 2 * s) + 2 * note_pad;
-    let shortcuts_h = 9 * row_step;
+    let shortcuts_h = HELP_SHORTCUTS.len() as i32 * row_step;
     let height = (pad + title_h + 10 * s + shortcuts_h + 4 * s + note_h + pad)
         .min((layout.height - 2 * layout.metrics.margin).max(1));
     let rect = Rect::new(
@@ -1854,17 +1869,6 @@ pub(crate) fn draw_help(
     // Subtle backdrop scrim so the help card floats cleanly above the graph.
     canvas.fill_rect_alpha(0, 0, layout.width, layout.height, 0x0000_0000, 110);
 
-    let shortcuts: [(&str, Text); 9] = [
-        ("Space", i18n::HELP_SPACE),
-        ("R", i18n::HELP_RESET),
-        ("1-6", i18n::HELP_TIMEFRAMES),
-        ("T", i18n::HELP_THEME),
-        ("W", i18n::HELP_CLOSE),
-        ("+ / -", i18n::HELP_INTERVAL),
-        ("Enter", i18n::HELP_FOCUS),
-        ("Up / Down", i18n::HELP_SCROLL),
-        ("Drag / Wheel", i18n::HELP_DRAG),
-    ];
     let notes = [i18n::HELP_UNITS, i18n::HELP_ICMP];
     let pad = 16 * s;
     let line_h = font::line_height(scale) as i32;
@@ -1908,9 +1912,14 @@ pub(crate) fn draw_help(
         theme.grid,
     );
 
-    let key_col_w = font::text_width("Drag / Wheel", scale) as i32 + 16 * s;
+    let key_col_w = HELP_SHORTCUTS
+        .iter()
+        .map(|(key, _)| font::text_width(key, scale) as i32)
+        .max()
+        .unwrap_or(0)
+        + 16 * s;
     let mut y = header_line_y + 10 * s;
-    for (key, desc) in shortcuts {
+    for (key, desc) in HELP_SHORTCUTS {
         if y + line_h > rect.bottom() - pad {
             break;
         }

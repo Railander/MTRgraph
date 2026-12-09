@@ -2998,3 +2998,34 @@ fn host_input_supports_paste_copy_cut_and_select_all() {
     assert_eq!(app.take_clipboard_text().as_deref(), Some("1400"));
     assert!(app.size_input.is_empty());
 }
+
+#[test]
+fn help_overlay_fits_all_shortcuts_at_reference_sizes_in_both_languages() {
+    for lang in [Lang::En, Lang::PtBr] {
+        for (width, height, scale) in [(900, 640, 1), (1280, 820, 1), (1280, 900, 2)] {
+            let mut app = UiApp::new(
+                Arc::new(StaticSource {
+                    snapshot: snapshot_with_hops(2),
+                }),
+                UiOptions {
+                    lang,
+                    scale,
+                    ..UiOptions::default()
+                },
+            );
+            let mut canvas = Canvas::new(width, height);
+            app.handle(UiEvent::Resize { width, height });
+            assert!(app.handle(UiEvent::Key { key: Key::F1 }));
+            let (card, close) = table::help_card_and_close(&app.layout, app.font_px, app.lang);
+            assert!(
+                card.x >= 0
+                    && card.y >= 0
+                    && card.right() <= app.layout.width
+                    && card.bottom() <= app.layout.height,
+                "help card out of bounds at {width}x{height} scale={scale} lang={lang:?}: {card:?}"
+            );
+            assert!(card.contains(close.x + close.width / 2, close.y + close.height / 2));
+            app.draw(&mut canvas);
+        }
+    }
+}
