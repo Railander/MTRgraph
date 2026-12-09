@@ -10,7 +10,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#build)
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
-[![Donate](https://img.shields.io/badge/Donate-Stripe-635BFF?logo=stripe&logoColor=white)](https://donate.stripe.com/8x2fZi8zS0a22CicpI5Ne00)
+[![Donate](https://img.shields.io/badge/Donate-Stripe-635BFF?logo=stripe&logoColor=white)](https://donate.stripe.com/00wcN6dUccWO0ua2P85Ne01)
 
 Continuously probe every hop to up to eight hosts and inspect latency, packet loss, and route changes over time — in a single ~1 MB portable binary with no runtime, no installer, no elevation, and no telemetry.
 
@@ -234,7 +234,7 @@ cargo tree --locked          # must list only mtrg
 
 ## Support
 
-If MTRgraph saved you time, you can [leave a voluntary tip](https://donate.stripe.com/8x2fZi8zS0a22CicpI5Ne00) (Card, Apple Pay, Google Pay, or Link — no account required).
+If MTRgraph saved you time, you can [leave a voluntary tip](https://donate.stripe.com/00wcN6dUccWO0ua2P85Ne01) (Card, Apple Pay, Google Pay, Link, or Pix — no account required).
 
 ---
 
