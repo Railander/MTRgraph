@@ -129,7 +129,7 @@ pub enum Key {
     Delete,
     /// Copy (`Ctrl+C` or `Ctrl+Insert`) while an input field is focused.
     Copy,
-    /// Cut (`Ctrl+X`) while an input field is focused.
+    /// Cut (`Ctrl+X` or `Shift+Delete`) while an input field is focused.
     Cut,
     /// Select all (`Ctrl+A`) while the host field is focused.
     SelectAll,
@@ -3674,14 +3674,6 @@ impl UiApp {
                     self.push_input_char('+')
                 }
                 Key::Enter if self.factory.is_some() => self.focus_input(),
-                Key::Copy if self.factory.is_some() && !self.input.is_empty() => {
-                    self.clipboard_pending = Some(self.input.clone());
-                    false
-                }
-                Key::Cut if self.factory.is_some() && !self.input.is_empty() => {
-                    self.input_active = true;
-                    self.on_input_key(Key::Cut)
-                }
                 Key::SelectAll if self.factory.is_some() && !self.input.is_empty() => {
                     self.input_active = true;
                     self.on_input_key(Key::SelectAll)
@@ -3743,20 +3735,22 @@ impl UiApp {
         }
     }
 
+    fn escape_input(&mut self) -> bool {
+        self.input.clear();
+        self.input_selected = false;
+        self.input_error = None;
+        // The launcher has nowhere to go back to, so it keeps focus.
+        if !self.tabs.is_empty() {
+            self.input_active = false;
+        }
+        self.needs_redraw = true;
+        true
+    }
+
     /// Text-entry key handling; only reached while the host field is focused.
     fn on_input_key(&mut self, key: Key) -> bool {
         match key {
-            Key::Escape => {
-                self.input.clear();
-                self.input_selected = false;
-                self.input_error = None;
-                // The launcher has nowhere to go back to, so it keeps focus.
-                if !self.tabs.is_empty() {
-                    self.input_active = false;
-                }
-                self.needs_redraw = true;
-                true
-            }
+            Key::Escape => self.escape_input(),
             Key::Enter => self.submit_input(),
             Key::Backspace | Key::Delete => {
                 if self.input_selected {
@@ -3774,21 +3768,24 @@ impl UiApp {
                 true
             }
             Key::Copy => {
-                if !self.input.is_empty() {
+                if self.input_selected && !self.input.is_empty() {
                     self.clipboard_pending = Some(self.input.clone());
+                    false
+                } else {
+                    self.escape_input()
                 }
-                false
             }
             Key::Cut => {
-                if self.input.is_empty() {
-                    return false;
+                if self.input_selected && !self.input.is_empty() {
+                    self.clipboard_pending = Some(self.input.clone());
+                    self.input.clear();
+                    self.input_selected = false;
+                    self.input_error = None;
+                    self.needs_redraw = true;
+                    true
+                } else {
+                    false
                 }
-                self.clipboard_pending = Some(self.input.clone());
-                self.input.clear();
-                self.input_selected = false;
-                self.input_error = None;
-                self.needs_redraw = true;
-                true
             }
             Key::SelectAll => {
                 if !self.input.is_empty() && !self.input_selected {

@@ -72,8 +72,12 @@ fn vk_to_action(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<KeyAction
             _ => None,
         };
     }
-    if shift && !ctrl && !alt && vk == 0x2d {
-        return Some(KeyAction::Paste); // Shift+Insert
+    if shift && !ctrl && !alt {
+        return match vk {
+            0x2d => Some(KeyAction::Paste),         // Shift+Insert
+            0x2e => Some(KeyAction::Key(Key::Cut)), // Shift+Delete
+            _ => vk_to_key(vk).map(KeyAction::Key),
+        };
     }
     if alt {
         return None;
@@ -1623,6 +1627,10 @@ mod tests {
         );
         assert_eq!(
             vk_to_action(0x58, true, false, false),
+            Some(KeyAction::Key(Key::Cut))
+        );
+        assert_eq!(
+            vk_to_action(0x2e, false, true, false),
             Some(KeyAction::Key(Key::Cut))
         );
         assert_eq!(

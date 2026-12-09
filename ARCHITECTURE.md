@@ -567,9 +567,11 @@ drawn.
   253 bytes, and on Enter runs the same `cli::validate_target` as the command
   line before calling the host factory. `Backspace`/`Delete` edit the field,
   `Ctrl+V`/`Shift+Insert` paste bounded trimmed ASCII text from the OS
-  clipboard, `Ctrl+C`/`Ctrl+Insert` copy, `Ctrl+X` cuts, `Ctrl+A` selects all,
-  `Esc` clears it, and the eighth open tab refuses another with a status-toast
-  error. New tabs are live and memory-only; they reuse the CLI's parsed
+  clipboard, `Ctrl+A` selects all, `Ctrl+C`/`Ctrl+Insert` copies selected text
+  or escapes out of the field when nothing is selected, `Ctrl+X`/`Shift+Delete`
+  cuts selected text, `Esc` clears it, and the eighth open tab refuses another
+  with a status-toast error. New tabs are live and memory-only; they reuse the
+  CLI's parsed
   interval, timeout, max-hops, retention, and `--no-rdns` defaults. The
   settings popover provides font height, UI scale, theme, and a language
   dropdown (English or Brazilian Portuguese); it dims the window behind the

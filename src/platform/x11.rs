@@ -1706,8 +1706,12 @@ fn keysym_to_action(keysym: c_ulong, text: &[u8], state: c_uint) -> Option<KeyAc
             _ => None,
         };
     }
-    if shift && !ctrl && !alt && keysym == KEY_INSERT {
-        return Some(KeyAction::Paste); // Shift+Insert
+    if shift && !ctrl && !alt {
+        return match keysym {
+            KEY_INSERT => Some(KeyAction::Paste),         // Shift+Insert
+            KEY_DELETE => Some(KeyAction::Key(Key::Cut)), // Shift+Delete
+            _ => keysym_to_key(keysym, text).map(KeyAction::Key),
+        };
     }
     if alt {
         return None;
@@ -1992,6 +1996,10 @@ mod tests {
         );
         assert_eq!(
             keysym_to_action(0x78, b"\x18", CONTROL_MASK),
+            Some(KeyAction::Key(Key::Cut))
+        );
+        assert_eq!(
+            keysym_to_action(KEY_DELETE, &[], SHIFT_MASK),
             Some(KeyAction::Key(Key::Cut))
         );
         assert_eq!(

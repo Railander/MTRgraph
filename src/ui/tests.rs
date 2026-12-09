@@ -2872,33 +2872,46 @@ fn host_input_supports_paste_copy_cut_and_select_all() {
     assert_eq!(app.input, "2001:4860:4860::8888");
     assert!(app.input_error.is_none());
 
-    // Ctrl+C copies the current field value without altering it.
+    // Ctrl+A selects the field; Ctrl+C copies selected text without clearing.
+    assert!(app.handle(UiEvent::Key {
+        key: Key::SelectAll,
+    }));
+    assert!(app.input_selected);
+    app.draw(&mut canvas);
     assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
     assert_eq!(
         app.take_clipboard_text().as_deref(),
         Some("2001:4860:4860::8888")
     );
     assert_eq!(app.input, "2001:4860:4860::8888");
-
-    // Ctrl+A selects the field; drawing with selection must succeed cleanly,
-    // and pasting replaces the selected value rather than appending.
-    assert!(app.handle(UiEvent::Key {
-        key: Key::SelectAll,
-    }));
     assert!(app.input_selected);
-    app.draw(&mut canvas);
+
+    // Pasting while selected replaces the selected value rather than appending.
     assert!(app.paste("1.1.1.1\n"));
     assert!(!app.input_selected);
     assert_eq!(app.input, "1.1.1.1");
 
-    // Ctrl+X copies and clears the field.
+    // Classic Ctrl+X without selection is a no-op (does not clear or copy).
+    assert!(!app.handle(UiEvent::Key { key: Key::Cut }));
+    assert_eq!(app.take_clipboard_text(), None);
+    assert_eq!(app.input, "1.1.1.1");
+
+    // Ctrl+A then Ctrl+X cuts (copies and clears the field).
+    assert!(app.handle(UiEvent::Key {
+        key: Key::SelectAll,
+    }));
     assert!(app.handle(UiEvent::Key { key: Key::Cut }));
     assert_eq!(app.take_clipboard_text().as_deref(), Some("1.1.1.1"));
     assert!(app.input.is_empty());
+    assert!(!app.input_selected);
 
-    // Ctrl+C on an empty field must not overwrite the OS clipboard.
-    assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
+    // Ctrl+C with no selection on the launcher clears the field without
+    // overwriting the OS clipboard (same escape semantics as Esc on launcher).
+    assert!(app.paste("1.1.1.1"));
+    assert!(app.handle(UiEvent::Key { key: Key::Copy }));
     assert_eq!(app.take_clipboard_text(), None);
+    assert!(app.input.is_empty());
+    assert!(app.input_active, "the launcher keeps focus");
 
     // Pasting empty or whitespace-only text is a no-op.
     assert!(app.paste("example.com"));
@@ -2949,13 +2962,27 @@ fn host_input_supports_paste_copy_cut_and_select_all() {
     assert!(!app.paste("9.9.9.9"));
     assert!(app.input.is_empty());
 
-    // Focus the header host box, paste, copy, and submit.
+    // Focus the header host box: Ctrl+C with no selection escapes out (clears
+    // and blurs) without touching the clipboard.
+    assert!(app.handle(UiEvent::Key { key: Key::Enter }));
+    assert!(app.input_active);
+    assert!(app.paste("partial.host"));
+    assert!(app.handle(UiEvent::Key { key: Key::Copy }));
+    assert!(!app.input_active, "unselected Ctrl+C escapes the host box");
+    assert!(app.input.is_empty());
+    assert_eq!(app.take_clipboard_text(), None);
+
+    // Refocus header host box, paste, select-all + copy, and submit.
     assert!(app.handle(UiEvent::Key { key: Key::Enter }));
     assert!(app.input_active);
     assert!(app.accepts_paste());
     assert!(app.paste("9.9.9.9"));
+    assert!(app.handle(UiEvent::Key {
+        key: Key::SelectAll,
+    }));
     assert!(!app.handle(UiEvent::Key { key: Key::Copy }));
     assert_eq!(app.take_clipboard_text().as_deref(), Some("9.9.9.9"));
+    assert!(app.input_active);
     assert!(app.handle(UiEvent::Key { key: Key::Enter }));
     assert_eq!(app.tab_count(), 2);
 
