@@ -10,7 +10,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#build)
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
-[![Donate](https://img.shields.io/badge/Donate-Stripe-635BFF?logo=stripe&logoColor=white)](https://donate.stripe.com/00wcN6dUccWO0ua2P85Ne01)
+[![Support MTRgraph](https://img.shields.io/badge/Support-Pay%20What%20You%20Want-635BFF?logo=stripe&logoColor=white)](https://buy.stripe.com/cNi4gA3fy4qidgW61k5Ne02)
 
 Continuously probe every hop to up to eight hosts and inspect latency, packet loss, and route changes over time — in a single ~1 MB portable binary with no runtime, no installer, no elevation, and no telemetry.
 
@@ -237,7 +237,7 @@ cargo tree --locked          # must list only mtrg
 
 ## Support
 
-If MTRgraph saved you time, you can [leave a voluntary tip](https://donate.stripe.com/00wcN6dUccWO0ua2P85Ne01) (Card, Apple Pay, Google Pay, Link, or Pix — no account required).
+MTRgraph is free to download and use. If you want to support ongoing development and maintenance, you can [purchase MTRgraph on a pay-what-you-want basis](https://buy.stripe.com/cNi4gA3fy4qidgW61k5Ne02) (Card, Apple Pay, Google Pay, Link, or Pix — no account required).
 
 ---
 
