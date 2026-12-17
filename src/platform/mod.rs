@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use crate::timefmt::CivilTime;
 use crate::ui::UiApp;
 
+pub mod stdio_ui;
 pub mod sys;
 
 #[cfg(target_os = "linux")]
@@ -43,6 +44,11 @@ pub fn run_gui(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         let _ = (app, width, height);
         Err(unsupported("GUI window"))
     }
+}
+
+/// Run the GUI event loop over stdin/stdout (RLE framebuffer + ASCII events).
+pub fn run_stdio_ui(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
+    stdio_ui::run(app, width, height)
 }
 
 /// Reattach a GUI-subsystem process to the console of the shell that started

@@ -888,6 +888,7 @@ mtrg [OPTIONS] [HOST]
 --retain-hours <1..168>        default 168
 --no-rdns                      disable reverse-DNS and ASN lookups
 --headless                     no GUI; requires a target; status lines on stdout
+--stdio-ui                     stream software UI framebuffer/events on stdio
 --duration-secs <N>            clean exit after N seconds
 --demo                         synthetic 12-hop session
 --theme <dark|light>           UI theme; default depends on the build (dark)
@@ -905,7 +906,7 @@ mtrg [OPTIONS] [HOST]
 
 - Manual parser only; no external crates. Unknown flags, missing values, and
   out-of-range values exit 2 with a one-line error and usage hint.
-- `--screenshot` conflicts with `--headless`.
+- `--screenshot` conflicts with `--headless` and `--stdio-ui`; `--stdio-ui` conflicts with `--headless`.
 - Target validation: the CLI trims nothing, rejects empty, leading `-`,
   >253 bytes, control characters, whitespace, `/`, `\`, `:`, `?`, `#`, `@`,
   URLs. Allows letters, digits, `.`, `-`, `_`, and a `%` zone suffix only if

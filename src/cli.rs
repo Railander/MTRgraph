@@ -46,6 +46,7 @@ OPTIONS:
   --retain-hours <1..168>        in-memory retention (default 168)
   --no-rdns                      disable reverse-DNS and ASN lookups
   --headless                     no GUI; status lines on stdout
+  --stdio-ui                     stream software UI framebuffer/events on stdio
   --duration-secs <N>            clean exit after N seconds
   --demo                         deterministic synthetic 12-hop session
   --theme <dark|light>           UI theme (default: saved, else build)
@@ -57,7 +58,7 @@ OPTIONS:
   --version                      print the version and exit 0
 
 CONFLICTS:
-  --screenshot with --headless.
+  --screenshot with --headless or --stdio-ui; --stdio-ui with --headless.
 
 EXIT CODES:
   0 clean completion, 1 runtime error, 2 usage or validation error.
@@ -88,6 +89,8 @@ pub struct Args {
     pub no_rdns: bool,
     /// Run without a window.
     pub headless: bool,
+    /// Run the software UI over stdin/stdout (RLE framebuffer + ASCII events).
+    pub stdio_ui: bool,
     /// Clean exit after this many seconds.
     pub duration_secs: Option<u64>,
     /// Use the synthetic demo engine.
@@ -126,6 +129,7 @@ impl Default for Args {
             retain_hours: config::DEFAULT_RETAIN_HOURS,
             no_rdns: false,
             headless: false,
+            stdio_ui: false,
             duration_secs: None,
             demo: false,
             theme: ThemeChoice::default(),
@@ -368,6 +372,7 @@ where
             }
             "--no-rdns" => out.no_rdns = true,
             "--headless" => out.headless = true,
+            "--stdio-ui" => out.stdio_ui = true,
             "--duration-secs" => {
                 let value = take_value(&mut it, "--duration-secs")?;
                 out.duration_secs = Some(parse_unbounded(&value, "--duration-secs")?);
@@ -420,6 +425,12 @@ where
 
     if out.screenshot.is_some() && out.headless {
         return Err(conflict("--screenshot", "--headless"));
+    }
+    if out.stdio_ui && out.headless {
+        return Err(conflict("--stdio-ui", "--headless"));
+    }
+    if out.stdio_ui && out.screenshot.is_some() {
+        return Err(conflict("--stdio-ui", "--screenshot"));
     }
 
     if out.target.is_none() {

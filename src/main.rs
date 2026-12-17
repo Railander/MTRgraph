@@ -556,7 +556,7 @@ struct PersistedUi {
 /// Headless, demo, and screenshot modes skip the file entirely so their output
 /// stays deterministic and they never overwrite a user's tabs.
 fn load_persisted_ui(args: &Args) -> PersistedUi {
-    let persist = !args.headless && args.screenshot.is_none() && !args.demo;
+    let persist = !args.headless && !args.stdio_ui && args.screenshot.is_none() && !args.demo;
     if !persist {
         return PersistedUi {
             state_path: None,
@@ -675,6 +675,10 @@ fn run_gui(
     };
     let app = UiApp::with_sources(sources, options, Some(factory));
     let (window_width, window_height) = app.window_size();
+    if args.stdio_ui {
+        return platform::run_stdio_ui(app, window_width, window_height)
+            .map_err(|error| format!("cannot run the stdio UI loop: {error}"));
+    }
     platform::run_gui(app, window_width, window_height).map_err(|error| {
         format!("cannot run the GUI window: {error}\nhint: use --headless to run without a display")
     })

@@ -189,6 +189,9 @@ enough to hand someone as a single executable.
 - `--headless` needs no display and prints a compact status line at most once per
   second (or once per interval when slower). A target or `--demo` is required;
   no target is a usage error (exit 2).
+- `--stdio-ui` runs the platform-neutral software UI over stdin/stdout (RLE
+  dirty-rect frames on stdout, ASCII input events on stdin) without X11/Win32
+  or state-file persistence, allowing remote/browser embedding.
 - `--duration-secs` exits cleanly after N seconds. Exit codes: 0 clean, 1 fatal,
   2 usage. A never-resolved target at the deadline is a runtime error;
   SIGINT/SIGTERM still exits 0.
