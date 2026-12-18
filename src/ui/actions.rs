@@ -190,6 +190,7 @@ impl UiApp {
             tab.mtr_only = false;
             tab.set_timeframe(SpanPreset::Minute5);
             tab.zoom_range = None;
+            tab.zoom_anchor_range = None;
             tab.zoom_span_ms = None;
             tab.zoom_view_cache = None;
             tab.focus_stats_cache = None;
@@ -427,16 +428,36 @@ impl UiApp {
         }
     }
 
+    pub(super) fn clear_zoom_focus(&mut self) -> bool {
+        let had_zoom = if let Some(tab) = self.active_tab_mut() {
+            let had = tab.zoom_range.is_some() || tab.zoom_anchor_range.is_some();
+            tab.zoom_range = None;
+            tab.zoom_anchor_range = None;
+            tab.zoom_span_ms = None;
+            tab.zoom_view_cache = None;
+            tab.focus_stats_cache = None;
+            had
+        } else {
+            return false;
+        };
+        if had_zoom {
+            self.recompute_layout();
+            self.clamp_scroll();
+        }
+        self.needs_redraw = true;
+        true
+    }
+
     pub(super) fn reset_zoom_graph(&mut self) -> bool {
         let Some(tab) = self.active_tab_mut() else {
             return false;
         };
-        tab.zoom_range = None;
+        if let Some(anchor) = tab.zoom_anchor_range {
+            tab.zoom_range = Some(anchor);
+        }
         tab.zoom_span_ms = None;
         tab.zoom_view_cache = None;
         tab.focus_stats_cache = None;
-        self.recompute_layout();
-        self.clamp_scroll();
         self.needs_redraw = true;
         true
     }
@@ -445,21 +466,7 @@ impl UiApp {
         if !self.reset_timeframe() {
             return false;
         }
-        let had_zoom = if let Some(tab) = self.active_tab_mut() {
-            let had = tab.zoom_range.is_some();
-            tab.zoom_range = None;
-            tab.zoom_span_ms = None;
-            tab.zoom_view_cache = None;
-            tab.focus_stats_cache = None;
-            had
-        } else {
-            false
-        };
-        if had_zoom {
-            self.recompute_layout();
-            self.clamp_scroll();
-        }
-        true
+        self.clear_zoom_focus()
     }
 
     pub(super) fn step_interval(&mut self, direction: i32) -> bool {
@@ -515,7 +522,7 @@ impl UiApp {
                 );
             }
             Control::Reset => {
-                self.reset_timeframe();
+                self.reset_graphs();
             }
             Control::Help => {
                 return self.toggle_help();

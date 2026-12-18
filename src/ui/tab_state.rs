@@ -61,6 +61,7 @@ pub(crate) struct Tab {
     pub(crate) view_end_ms: u64,
     pub(crate) view_span_ms: u64,
     pub(crate) zoom_range: Option<(u64, u64)>,
+    pub(crate) zoom_anchor_range: Option<(u64, u64)>,
     pub(crate) zoom_span_ms: Option<u64>,
     pub(crate) follow: bool,
     pub(crate) selected_preset: Option<SpanPreset>,
@@ -99,6 +100,7 @@ impl Tab {
             view_end_ms: end,
             view_span_ms: preset.span_ms(),
             zoom_range: None,
+            zoom_anchor_range: None,
             zoom_span_ms: None,
             follow: true,
             selected_preset: Some(preset),
@@ -213,21 +215,25 @@ impl Tab {
         self.selected_preset = Some(preset);
         self.follow = true;
         self.view_end_ms = clamp_end(&self.snapshot, self.snapshot.now_unix_ms);
-        if let Some((zt0, zt1)) = self.zoom_range {
-            let t1 = self.view_end_ms;
-            let t0 = t1.saturating_sub(self.view_span_ms);
+        let t1 = self.view_end_ms;
+        let t0 = t1.saturating_sub(self.view_span_ms);
+        let clamp_range = |(zt0, zt1): (u64, u64)| -> Option<(u64, u64)> {
             if zt1 <= t0 || zt0 >= t1 {
-                self.zoom_range = None;
-            } else {
-                let clamped_t0 = zt0.max(t0);
-                let clamped_t1 = zt1.min(t1);
-                if clamped_t1.saturating_sub(clamped_t0) < MIN_ZOOM_SPAN_MS {
-                    self.zoom_range = None;
-                } else {
-                    self.zoom_range = Some((clamped_t0, clamped_t1));
-                }
+                return None;
             }
-        }
+            let clamped_t0 = zt0.max(t0);
+            let clamped_t1 = zt1.min(t1);
+            (clamped_t1.saturating_sub(clamped_t0) >= MIN_ZOOM_SPAN_MS)
+                .then_some((clamped_t0, clamped_t1))
+        };
+        self.zoom_range = self.zoom_range.and_then(clamp_range);
+        self.zoom_anchor_range = if self.zoom_range.is_some() {
+            self.zoom_anchor_range
+                .and_then(clamp_range)
+                .or(self.zoom_range)
+        } else {
+            None
+        };
     }
 
     pub(crate) fn sync_selected_hop(&mut self) {

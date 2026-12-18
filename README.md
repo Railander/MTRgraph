@@ -95,8 +95,8 @@ mtrg --demo                                               # Deterministic 12-hop
 |---|---|
 | **Wheel (main graph)** | Zoom timeline (`1.25×`); live views stay pinned to now, panned views zoom around the cursor |
 | **Wheel (zoomed graph)** | Zoom around the cursor inside the active focus window |
-| **Left-drag (main graph)** | Brush-select a focus region (opens the zoom pane and updates table stats to that window); plain click or `Reset` collapses it back out |
-| **Right-click / drag (graphs)** | Right-click either graph to act as its `Reset` button (main graph resets timeframe & live follow; zoomed graph clears focus and collapses); right-drag the main graph to pan through scrollback history |
+| **Left-drag (main graph)** | Brush-select a focus region (opens the zoom pane and updates table stats to that window); plain click, main `Reset`, or `R` collapses it back out |
+| **Right-click / drag (graphs)** | Right-click either graph to act as its `Reset` button (main graph resets timeframe, live follow, and the dragged focus region; zoomed graph resets back to the dragged focus region without closing it); right-drag the main graph to pan through scrollback history |
 | **Left-click table row** | Focus a single hop's full latency scale; click again to return to all hops |
 | **Right-click IP / PTR / ASN** | Copy that value to the clipboard with a brief highlight halo and anchored fading pop-up (works in both mini-MTR and full-MTR views) |
 | **Packet size & DSCP pills** | Click to type or scroll the mouse wheel over `[16 B]` / `[DSCP 0]` left of the interval arrows |

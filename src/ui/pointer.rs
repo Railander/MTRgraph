@@ -371,6 +371,7 @@ impl UiApp {
             zt1 = zt0.saturating_add(MIN_ZOOM_SPAN_MS);
         }
         tab.zoom_range = Some((zt0, zt1));
+        tab.zoom_anchor_range = Some((zt0, zt1));
         tab.zoom_view_cache = None;
         tab.focus_stats_cache = None;
         if was_hidden {
@@ -695,7 +696,7 @@ impl UiApp {
                     }
                 }
                 if self.layout.graph.contains(x, y) {
-                    return self.reset_timeframe();
+                    return self.reset_graphs();
                 }
             }
             return false;
@@ -1063,11 +1064,11 @@ impl UiApp {
                     .active_tab()
                     .is_some_and(|tab| tab.zoom_range.is_some())
                 {
-                    self.reset_zoom_graph();
+                    self.clear_zoom_focus();
                 }
             }
             Some(DragMode::MainPan { moved: false, .. }) => {
-                self.reset_timeframe();
+                self.reset_graphs();
             }
             _ => {}
         }

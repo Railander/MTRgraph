@@ -446,15 +446,22 @@ fn reset_button_restores_the_last_integer_span() {
         "Reset must not reuse aggregations from the previous timeframe"
     );
     assert_eq!(
-        app.tabs[0].zoom_range,
-        Some((5_000, 7_000)),
-        "the header Reset only changes the main timeframe"
+        app.tabs[0].zoom_range, None,
+        "big graph Reset also clears the dragged focus region"
+    );
+    assert_eq!(app.tabs[0].zoom_anchor_range, None);
+    assert!(
+        app.layout.zoom_graph.is_empty(),
+        "big graph Reset collapses the focus panel back out"
     );
 }
 
 #[test]
-fn zoomed_graph_reset_collapses_the_focus_panel_when_clicked() {
-    let mut app = app_with_target("example.com");
+fn zoomed_graph_reset_restores_brushed_focus_without_collapsing() {
+    let mut snapshot = snapshot_with_hops(4);
+    snapshot.started_unix_ms = 1_000_000;
+    snapshot.now_unix_ms = 1_600_000;
+    let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
     app.handle(UiEvent::Resize {
         width: 1280,
         height: 820,
@@ -464,13 +471,40 @@ fn zoomed_graph_reset_collapses_the_focus_panel_when_clicked() {
         "zoom header is hidden before brushing a focus window"
     );
 
-    app.tabs[0].zoom_span_ms = Some(10_000);
-    app.tabs[0].zoom_range = Some((5_000, 7_000));
-    app.recompute_layout();
+    // Brush a focus range on the big graph.
+    let main_y = app.layout.data.y + 40;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: app.layout.data.x + 80,
+        y: main_y,
+        button: MouseButton::Left,
+    }));
+    assert!(app.handle(UiEvent::MouseMove {
+        x: app.layout.data.x + 260,
+        y: main_y,
+    }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: app.layout.data.x + 260,
+        y: main_y,
+        button: MouseButton::Left,
+    }));
+    let brushed = app.tabs[0].zoom_range.expect("brushed focus range");
+    assert_eq!(app.tabs[0].zoom_anchor_range, Some(brushed));
     assert!(
         !app.layout.zoom_reset.is_empty(),
         "zoom header exposes Reset once a focus window is active"
     );
+
+    // Zoom inside the small graph so zoom_range diverges from the brushed anchor.
+    let zx = app.layout.zoom_data.x + app.layout.zoom_data.width / 2;
+    let zy = app.layout.zoom_data.y + app.layout.zoom_data.height / 2;
+    assert!(app.handle(UiEvent::Wheel {
+        x: zx,
+        y: zy,
+        delta: 1,
+    }));
+    assert_ne!(app.tabs[0].zoom_range, Some(brushed));
+    assert_eq!(app.tabs[0].zoom_anchor_range, Some(brushed));
+
     app.tabs[0].zoom_view_cache = Some(ViewCache {
         key: ViewKey {
             generation: 0,
@@ -488,14 +522,18 @@ fn zoomed_graph_reset_collapses_the_focus_panel_when_clicked() {
         y: reset.y + reset.height / 2,
         button: MouseButton::Left,
     }));
-    assert_eq!(app.tabs[0].zoom_range, None);
+    assert_eq!(
+        app.tabs[0].zoom_range,
+        Some(brushed),
+        "small graph Reset restores the dragged focus region instead of clearing it"
+    );
+    assert_eq!(app.tabs[0].zoom_anchor_range, Some(brushed));
     assert_eq!(app.tabs[0].zoom_span_ms, None);
     assert!(app.tabs[0].zoom_view_cache.is_none());
     assert!(
-        app.layout.zoom_graph.is_empty(),
-        "Reset collapses the zoom panel back out"
+        !app.layout.zoom_graph.is_empty(),
+        "small graph Reset keeps the focus panel open"
     );
-    assert_eq!(app.layout.stats.height, app.layout.body.height);
 }
 
 #[test]
@@ -939,19 +977,53 @@ fn right_click_resets_each_graph_independently_while_right_drag_still_pans() {
         button: MouseButton::Left,
     }));
     assert!(app.handle(UiEvent::MouseMove {
-        x: app.layout.data.x + 180,
+        x: app.layout.data.x + 220,
         y: main_y,
     }));
     assert!(app.handle(UiEvent::MouseUp {
-        x: app.layout.data.x + 180,
+        x: app.layout.data.x + 220,
         y: main_y,
         button: MouseButton::Left,
     }));
     app.draw(&mut canvas);
     let brushed = app.tabs[0].zoom_range.expect("zoom range open");
+    assert_eq!(app.tabs[0].zoom_anchor_range, Some(brushed));
     assert!(!app.layout.zoom_graph.is_empty());
 
-    // Plain right-click on the main graph resets ONLY the main graph (same as Control::Reset).
+    // Zoom inside the small graph, then right-click the small graph:
+    // restores the dragged focus region without collapsing it and leaves the main graph intact.
+    let zoomed_main_span = app.tabs[0].view_span_ms;
+    assert!(zoomed_main_span < default_span);
+    let zx = app.layout.zoom_data.x + app.layout.zoom_data.width / 2;
+    let zy = app.layout.zoom_data.y + app.layout.zoom_data.height / 2;
+    assert!(app.handle(UiEvent::Wheel {
+        x: zx,
+        y: zy,
+        delta: 1,
+    }));
+    assert_ne!(app.tabs[0].zoom_range, Some(brushed));
+
+    assert!(app.handle(UiEvent::MouseDown {
+        x: zx,
+        y: zy,
+        button: MouseButton::Right,
+    }));
+    assert_eq!(
+        app.tabs[0].zoom_range,
+        Some(brushed),
+        "right-clicking small graph restores the dragged focus region"
+    );
+    assert!(
+        !app.layout.zoom_graph.is_empty(),
+        "right-clicking small graph must not collapse the dragged focus region"
+    );
+    assert_eq!(
+        app.tabs[0].view_span_ms, zoomed_main_span,
+        "right-clicking small graph must leave main graph intact"
+    );
+    assert!(!app.tabs[0].follow);
+
+    // Plain right-click on the main graph resets BOTH timeframe/follow AND the dragged focus region.
     let click_x = app.layout.data.x + 100;
     let click_y = app.layout.data.y + 30;
     assert!(app.handle(UiEvent::MouseDown {
@@ -967,38 +1039,19 @@ fn right_click_resets_each_graph_independently_while_right_drag_still_pans() {
     assert_eq!(app.tabs[0].view_span_ms, default_span);
     assert!(app.tabs[0].follow);
     assert_eq!(
-        app.tabs[0].zoom_range,
-        Some(brushed),
-        "right-clicking main graph must leave the zoomed graph intact"
+        app.tabs[0].zoom_range, None,
+        "right-clicking big graph clears the dragged focus region"
     );
+    assert_eq!(app.tabs[0].zoom_anchor_range, None);
+    assert!(app.layout.zoom_graph.is_empty());
 
-    // Zoom main graph again, then right-click the zoomed graph: resets ONLY the zoomed graph.
+    // Zoom main graph again, then right-click the main graph's X-axis strip outside `data`.
     assert!(app.handle(UiEvent::Wheel {
         x: click_x,
         y: click_y,
         delta: 1,
     }));
-    let zoomed_main_span = app.tabs[0].view_span_ms;
-    assert!(zoomed_main_span < default_span);
-
-    let zx = app.layout.zoom_data.x + app.layout.zoom_data.width / 2;
-    let zy = app.layout.zoom_data.y + app.layout.zoom_data.height / 2;
-    assert!(app.handle(UiEvent::MouseDown {
-        x: zx,
-        y: zy,
-        button: MouseButton::Right,
-    }));
-    assert!(app.tabs[0].zoom_range.is_none());
-    assert!(
-        app.layout.zoom_graph.is_empty(),
-        "zoom pane collapses on right-click"
-    );
-    assert_eq!(
-        app.tabs[0].view_span_ms, zoomed_main_span,
-        "right-clicking zoomed graph must leave main graph intact"
-    );
-
-    // Right-clicking the main graph's X-axis strip outside `data` also resets the main graph.
+    assert!(app.tabs[0].view_span_ms < default_span);
     let axis_x = app.layout.graph.x + app.layout.graph.width / 2;
     let axis_y = app.layout.graph.bottom() - 4;
     assert!(!app.layout.in_plot(axis_x, axis_y));

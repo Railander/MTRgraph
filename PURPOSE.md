@@ -113,11 +113,14 @@ enough to hand someone as a single executable.
   24 h / 7 d, and Reset to the last integer timeframe at the live edge. The
   focus/zoom pane is collapsed by default so the mini-MTR table takes full
   height; left-dragging on the main graph opens the zoom pane and recalculates
-  the table strictly over the brushed range (`FOCUS`). Clicking the zoom pane's
-  Reset button, right-clicking the zoom pane, plain-clicking the main graph, or
-  pressing `R` clears focus and collapses the zoom pane back out; right-clicking
-  the main graph (without dragging) resets its timeframe and resumes live follow
-  just like its Reset button. Wheel zoom must never freeze a live view;
+  the table strictly over the brushed range (`FOCUS`). Clicking the header
+  Reset button, right-clicking the main graph (without dragging), plain-clicking
+  the main graph, or pressing `R` clears the dragged focus region and collapses
+  the zoom pane back out (Reset and right-click on the main graph also restore
+  the last integer timeframe at the live edge). Clicking the zoom pane's Reset
+  button or right-clicking the zoom pane resets its inner zoom/pan back to the
+  dragged focus region without clearing or collapsing it. Wheel zoom must never
+  freeze a live view;
   panning back stops auto-follow and returning to the right edge resumes it.
 - Hover shows a crosshair and a tooltip with timestamp, RTT, and loss per visible
   hop. If the exact column has no sample, use the nearest sampled column within
