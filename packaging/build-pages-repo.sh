@@ -19,13 +19,21 @@ version=""
 gpg_key_id=""
 base_url="https://railander.github.io/MTRgraph"
 
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "build-pages-repo: option requires an argument: $1" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --dist-dir) dist_dir=$2; shift 2 ;;
-        --out-dir) out_dir=$2; shift 2 ;;
-        --version) version=$2; shift 2 ;;
-        --gpg-key-id) gpg_key_id=$2; shift 2 ;;
-        --base-url) base_url=$2; shift 2 ;;
+        --dist-dir) require_arg "$@"; dist_dir=$2; shift 2 ;;
+        --out-dir) require_arg "$@"; out_dir=$2; shift 2 ;;
+        --version) require_arg "$@"; version=$2; shift 2 ;;
+        --gpg-key-id) require_arg "$@"; gpg_key_id=$2; shift 2 ;;
+        --base-url) require_arg "$@"; base_url=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "build-pages-repo: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -110,6 +118,9 @@ cp "$deb_file" "$out_dir/apt/pool/main/m/mtrg/"
 
 # --- 2. RPM repository ---
 cp "$rpm_file" "$out_dir/rpm/x86_64/"
+rpm_macros=""
+trap 'rm -f "${rpm_macros:-}"' EXIT HUP INT TERM
+
 rpm_gpgcheck=0
 if command -v rpmsign >/dev/null 2>&1; then
     rpm_macros=$(mktemp)
@@ -117,7 +128,7 @@ if command -v rpmsign >/dev/null 2>&1; then
 %_signature gpg
 %_gpg_name ${gpg_key_id}
 %__gpg /usr/bin/gpg
-%__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback -u "%{_gpg_name}" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}
+%__gpg_sign_cmd %{__gpg} --batch --no-verbose --no-armor --pinentry-mode loopback -u "%{_gpg_name}" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}
 EOF
     if rpmsign --macros="/usr/lib/rpm/macros:${rpm_macros}" --addsign "$out_dir/rpm/x86_64/$(basename "$rpm_file")"; then
         rpm_gpgcheck=1
@@ -125,6 +136,7 @@ EOF
         echo "::warning::rpmsign failed; falling back to repo_gpgcheck=1 only" >&2
     fi
     rm -f "$rpm_macros"
+    rpm_macros=""
 fi
 (
     cd "$out_dir/rpm/x86_64"

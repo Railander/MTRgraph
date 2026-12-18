@@ -10,3 +10,4 @@ Terminal=false
 Categories=Network;Monitor;System;
 Keywords=mtr;traceroute;ping;latency;network;packet-loss;icmp;
 StartupNotify=false
+StartupWMClass=MTRgraph

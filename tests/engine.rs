@@ -1,44 +1,17 @@
 //! Engine behaviour: deterministic demo, live tick ingest, route changes,
 //! and pause/resume.
 
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::TempDir;
 use mtrg::config::MonitorConfig;
 use mtrg::engine::Monitor;
 use mtrg::model::{MonitorSource, RunState};
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..100 {
-            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "mtrg-engine-test-{}-{tag}-{serial}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create temp dir: {error}"),
-            }
-        }
-        panic!("cannot find a unique temp dir");
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn config(interval_ms: u64) -> MonitorConfig {
     MonitorConfig {
@@ -169,12 +142,14 @@ fn interval_changes_apply_on_the_next_tick_and_validate_bounds() {
 
 #[test]
 fn monitoring_is_memory_only_and_never_creates_state_directories() {
-    let temp = TempDir::new("memory-only");
-    let state_home = temp.0.join("state");
+    let temp = TempDir::new("engine", "memory-only");
+    let state_home = temp.join("state");
+    let config_home = temp.join("config");
 
     let output = Command::new(env!("CARGO_BIN_EXE_mtrg"))
         .args(["--demo", "--headless", "--duration-secs", "1"])
         .env("XDG_STATE_HOME", &state_home)
+        .env("XDG_CONFIG_HOME", &config_home)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .output()
@@ -187,6 +162,10 @@ fn monitoring_is_memory_only_and_never_creates_state_directories() {
     assert!(
         !state_home.exists(),
         "headless demo created a state directory"
+    );
+    assert!(
+        !config_home.exists(),
+        "headless demo created a config directory"
     );
 
     let monitor = Monitor::demo(config(100), 17).expect("demo");

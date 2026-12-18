@@ -15,11 +15,19 @@ version=""
 sha256=""
 out_dir=""
 
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "render-aur: option requires an argument: $1" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --version) version=$2; shift 2 ;;
-        --tarball-sha256) sha256=$2; shift 2 ;;
-        --out-dir) out_dir=$2; shift 2 ;;
+        --version) require_arg "$@"; version=$2; shift 2 ;;
+        --tarball-sha256) require_arg "$@"; sha256=$2; shift 2 ;;
+        --out-dir) require_arg "$@"; out_dir=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "render-aur: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -56,7 +64,7 @@ build() {
 check() {
     cd "MTRgraph-\${pkgver}"
     export RUSTUP_TOOLCHAIN=stable
-    cargo test --release --locked --offline
+    cargo test --release --locked --offline -- --skip perf_
 }
 
 package() {

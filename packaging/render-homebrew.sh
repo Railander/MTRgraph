@@ -20,12 +20,20 @@ linux_sha=""
 source_sha=""
 out_file=""
 
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "render-homebrew: option requires an argument: $1" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --version) version=$2; shift 2 ;;
-        --linux-tarball-sha256) linux_sha=$2; shift 2 ;;
-        --source-tarball-sha256) source_sha=$2; shift 2 ;;
-        --out-file) out_file=$2; shift 2 ;;
+        --version) require_arg "$@"; version=$2; shift 2 ;;
+        --linux-tarball-sha256) require_arg "$@"; linux_sha=$2; shift 2 ;;
+        --source-tarball-sha256) require_arg "$@"; source_sha=$2; shift 2 ;;
+        --out-file) require_arg "$@"; out_file=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "render-homebrew: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac

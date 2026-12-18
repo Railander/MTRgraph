@@ -4,12 +4,16 @@
 //! start the engine, send packets, or open a window. Frames are rendered into a
 //! reusable software canvas and inspected pixel by pixel.
 
+mod common;
+
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use common::TempDir;
 
 use mtrg::model::{
     HopSnapshot, MonitorSource, RouteEvent, RunState, SampleAgg, Snapshot, ViewData,
@@ -27,34 +31,6 @@ const SPAN_MS: u64 = 600_000;
 
 fn addr(value: &str) -> IpAddr {
     value.parse().expect("test IP literal")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        for _ in 0..100 {
-            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!(
-                "mtrg-render-{label}-{}-{serial}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create test directory: {error}"),
-            }
-        }
-        panic!("cannot find a unique test directory");
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn hop(
@@ -1224,8 +1200,8 @@ fn font_coverage_fit_text_and_control_sanitizing() {
 
 #[test]
 fn ppm_round_trip_matches_canvas_pixels() {
-    let temp = TempDir::new("ppm");
-    let path = temp.0.join("roundtrip.ppm");
+    let temp = TempDir::new("render", "ppm");
+    let path = temp.join("roundtrip.ppm");
     let mut canvas = Canvas::new(4, 3);
     let colors = [
         0x0011_2233,
@@ -1253,8 +1229,8 @@ fn ppm_round_trip_matches_canvas_pixels() {
 
 #[test]
 fn zero_exit_deadline_writes_one_screenshot_and_quits() {
-    let temp = TempDir::new("shot");
-    let path = temp.0.join("frame.ppm");
+    let temp = TempDir::new("render", "shot");
+    let path = temp.join("frame.ppm");
     let fixture = Arc::new(Fixture::new());
     let mut app = UiApp::new(
         Arc::clone(&fixture) as Arc<dyn MonitorSource>,
@@ -1285,8 +1261,8 @@ fn zero_exit_deadline_writes_one_screenshot_and_quits() {
 
 #[test]
 fn screenshot_refuses_to_overwrite_an_existing_file() {
-    let temp = TempDir::new("shot-existing");
-    let path = temp.0.join("existing.ppm");
+    let temp = TempDir::new("render", "shot-existing");
+    let path = temp.join("existing.ppm");
     let original = b"existing file must survive";
     fs::write(&path, original).expect("seed existing file");
     let fixture = Arc::new(Fixture::new());
@@ -1314,8 +1290,8 @@ fn screenshot_refuses_to_overwrite_an_existing_file() {
 
 #[test]
 fn screenshot_with_default_deadline_needs_the_deadline_to_elapse() {
-    let temp = TempDir::new("deadline");
-    let path = temp.0.join("later.ppm");
+    let temp = TempDir::new("render", "deadline");
+    let path = temp.join("later.ppm");
     let mut app = UiApp::new(
         Arc::new(Fixture::new()) as Arc<dyn MonitorSource>,
         UiOptions {
@@ -1332,6 +1308,7 @@ fn screenshot_with_default_deadline_needs_the_deadline_to_elapse() {
 }
 
 #[test]
+#[ignore = "manual visual PPM dump; set MTRG_RENDER_DEMO"]
 fn optional_demo_artifact_for_visual_inspection() {
     let Some(path) = std::env::var_os("MTRG_RENDER_DEMO") else {
         return;
@@ -1379,6 +1356,7 @@ fn hover_crosshair_table_highlight_and_selection_render() {
 }
 
 #[test]
+#[ignore = "manual visual PPM dump; set MTRG_RENDER_VARIANTS"]
 fn optional_render_variants_for_visual_inspection() {
     let Some(directory) = std::env::var_os("MTRG_RENDER_VARIANTS") else {
         return;
@@ -1828,10 +1806,33 @@ fn perf_frame_wide_hop_counts_release() {
         return;
     }
     for lanes in [30_usize, 64] {
-        let (fixture, mut app) = make_app(mtrg::ui::ThemeChoice::Dark);
-        // The fixture snapshot has 12 real hops; extra blank historical lanes
-        // still exercise the graph's per-lane paint cost at the budget sizes.
-        fixture.set_view_shape(lanes - 12, None);
+        let fixture = Arc::new(Fixture::new());
+        edit_snapshot(&fixture, |snapshot| {
+            snapshot.hops.clear();
+            for ttl in 1..=lanes {
+                let ip = format!("198.51.100.{}", (ttl % 250).max(1));
+                snapshot.hops.push(hop(
+                    ttl as u8,
+                    Some(&ip),
+                    Some("hop.example"),
+                    600,
+                    595,
+                    Some((ttl as u16) * 2),
+                    0,
+                ));
+            }
+            snapshot.active_hops = lanes as u8;
+            snapshot.route_len = lanes as u8;
+            snapshot.max_hops = lanes as u8;
+        });
+        let mut app = UiApp::new(
+            Arc::clone(&fixture) as Arc<dyn MonitorSource>,
+            UiOptions {
+                theme: mtrg::ui::ThemeChoice::Dark,
+                selected_hops: vec![SavedSelection::Cleared],
+                ..dark_options()
+            },
+        );
         let mut canvas = Canvas::new(1, 1);
         app.handle(UiEvent::Resize {
             width: 1280,
@@ -1850,12 +1851,67 @@ fn perf_frame_wide_hop_counts_release() {
         samples.sort_unstable();
         let p50 = samples[samples.len() / 2];
         let p95 = samples[samples.len() * 95 / 100];
-        eprintln!("render {lanes} lanes 1280x820: p50={p50:?} p95={p95:?}");
+        eprintln!("render {lanes} active all-hops lanes 1280x820: p50={p50:?} p95={p95:?}");
         assert!(
             p95 < Duration::from_millis(8),
             "P-4 budget ({lanes} lanes): {p95:?}"
         );
     }
+}
+
+#[test]
+fn ipv6_hops_and_focus_badge_render_cleanly() {
+    let fixture = Arc::new(Fixture::new());
+    edit_snapshot(&fixture, |snapshot| {
+        snapshot.target = "2001:4860:4860::8888".to_string();
+        snapshot.resolved = Some(addr("2001:4860:4860::8888"));
+        snapshot.hops = vec![
+            hop(
+                1,
+                Some("fe80::1"),
+                Some("gw.ipv6.lan"),
+                100,
+                100,
+                Some(1),
+                0,
+            ),
+            hop(
+                2,
+                Some("2001:4860:4860::8888"),
+                Some("dns.google"),
+                100,
+                99,
+                Some(12),
+                0,
+            ),
+        ];
+        snapshot.active_hops = 2;
+        snapshot.route_len = 2;
+        snapshot.route_events = Arc::from([]);
+    });
+    let mut app = UiApp::new(
+        Arc::clone(&fixture) as Arc<dyn MonitorSource>,
+        dark_options(),
+    );
+    let base = draw(&mut app, 1280, 820);
+    assert!(count_color(&base, DARK.text) > 100);
+    assert!(count_color(&base, DARK.target) > 10);
+
+    // Brush a zoom range so the FOCUS badge and stacked zoomed graph render over IPv6 hops.
+    assert!(app.handle(UiEvent::MouseDown {
+        x: 140,
+        y: 200,
+        button: MouseButton::Left,
+    }));
+    assert!(app.handle(UiEvent::MouseMove { x: 340, y: 200 }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: 340,
+        y: 200,
+        button: MouseButton::Left,
+    }));
+    let focused = draw(&mut app, 1280, 820);
+    assert_ne!(base.pixels(), focused.pixels(), "focus panel must paint");
+    assert!(count_color(&focused, DARK.accent) > count_color(&base, DARK.accent));
 }
 
 #[test]

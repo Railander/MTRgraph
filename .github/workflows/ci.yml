@@ -30,13 +30,37 @@ jobs:
           cargo test
           cargo test --all-features
 
-      - name: Release build
-        run: cargo build --release --locked
+      - name: Release build & ELF check
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          needed=$(objdump -p target/release/mtrg | awk '/NEEDED/ {print $2}' | sort -u)
+          printf 'ELF DT_NEEDED:\n%s\n' "$needed"
+          if printf '%s\n' "$needed" | grep -qi 'libX11'; then
+            echo "Linux binary must dlopen libX11, not link it via DT_NEEDED" >&2
+            exit 1
+          fi
+
+      - name: Release tests
+        run: cargo test --release --locked -- --skip perf_
 
       - name: Unsafe audit
         run: scripts/check-unsafe.sh
 
-      - name: Dependency and build-script checks
+      - name: Shell script checks
+        run: |
+          set -euo pipefail
+          for s in scripts/*.sh; do
+            sh -n "$s"
+          done
+          for s in packaging/*.sh; do
+            bash -n "$s"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/*.sh packaging/*.sh
+          fi
+
+      - name: Dependency, build-script, and package-list checks
         run: |
           set -euo pipefail
           test ! -e build.rs
@@ -48,6 +72,11 @@ jobs:
             "mtrg "*) ;;
             *) echo "cargo tree does not start with mtrg" >&2; exit 1 ;;
           esac
+          pkg_list=$(cargo package --list --locked)
+          if printf '%s\n' "$pkg_list" | grep -Eq '^(AGENTS|ARCHITECTURE|PURPOSE)\.md$|^docs/(SECURITY|TESTING)\.md$'; then
+            echo "Internal docs leaked into cargo package --list" >&2
+            exit 1
+          fi
 
   windows-cross:
     name: Windows GNU cross-build

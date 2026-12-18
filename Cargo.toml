@@ -11,6 +11,11 @@ keywords = ["traceroute", "network-monitor", "latency", "packet-loss", "icmp"]
 categories = ["network-programming", "command-line-utilities"]
 exclude = [
     ".github/",
+    "AGENTS.md",
+    "ARCHITECTURE.md",
+    "PURPOSE.md",
+    "docs/SECURITY.md",
+    "docs/TESTING.md",
     "docs/screenshot.png",
     "packaging/",
     "scripts/",

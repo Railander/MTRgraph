@@ -7,50 +7,17 @@
 //! `DISPLAY`/`WAYLAND_DISPLAY` removed, and the screenshot test is a parser
 //! conflict that exits before the platform layer.
 
+mod common;
+
 use std::ffi::OsStr;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use common::TempDir;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_mtrg")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        for _ in 0..100 {
-            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!(
-                "mtrg-cli-e2e-{label}-{}-{serial}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create test directory: {error}"),
-            }
-        }
-        panic!("cannot find a unique test directory");
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn run<I, S>(state_home: &Path, args: I) -> Output
@@ -88,7 +55,7 @@ fn assert_exit(output: &Output, expected: i32) {
 
 #[test]
 fn version_help_and_usage_errors_use_documented_exit_codes() {
-    let temp = TempDir::new("meta");
+    let temp = TempDir::new("cli-e2e", "meta");
 
     let version = run(temp.path(), ["--version"]);
     assert_exit(&version, 0);
@@ -113,18 +80,24 @@ fn version_help_and_usage_errors_use_documented_exit_codes() {
     assert_exit(&missing, 2);
     assert!(stderr(&missing).contains("expected a target host"));
 
+    let conflict_path = temp.join("frame.ppm");
     let conflict = run(
         temp.path(),
-        ["--demo", "--headless", "--screenshot", "frame.ppm"],
+        [
+            OsStr::new("--demo"),
+            OsStr::new("--headless"),
+            OsStr::new("--screenshot"),
+            conflict_path.as_os_str(),
+        ],
     );
     assert_exit(&conflict, 2);
     assert!(stderr(&conflict).contains("conflicts"));
-    assert!(!temp.join("frame.ppm").exists());
+    assert!(!conflict_path.exists());
 }
 
 #[test]
 fn headless_demo_reports_live_ticks() {
-    let temp = TempDir::new("demo");
+    let temp = TempDir::new("cli-e2e", "demo");
     let output = run(
         temp.path(),
         ["--demo", "--headless", "--duration-secs", "1"],
@@ -144,7 +117,7 @@ fn headless_demo_reports_live_ticks() {
 
 #[test]
 fn closed_stdout_pipe_exits_zero_without_panic() {
-    let temp = TempDir::new("pipe");
+    let temp = TempDir::new("cli-e2e", "pipe");
     let mut child = Command::new(bin())
         .args(["--demo", "--headless", "--duration-secs", "2"])
         .env("XDG_STATE_HOME", temp.path())
@@ -169,4 +142,134 @@ fn closed_stdout_pipe_exits_zero_without_panic() {
         !err.contains("panicked"),
         "closed pipe must not panic; stderr:\n{err}"
     );
+}
+
+fn read_u32_le<R: Read>(reader: &mut R) -> Option<u32> {
+    let mut buf = [0_u8; 4];
+    match reader.read_exact(&mut buf) {
+        Ok(()) => Some(u32::from_le_bytes(buf)),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        Err(error) => panic!("failed reading stdio-ui u32: {error}"),
+    }
+}
+
+#[test]
+fn stdio_ui_demo_streams_documented_wire_frames_and_exits_cleanly() {
+    let temp = TempDir::new("cli-e2e", "stdio-ui");
+    let mut child = Command::new(bin())
+        .args(["--demo", "--stdio-ui"])
+        .env("XDG_STATE_HOME", temp.path())
+        .env("XDG_CONFIG_HOME", temp.join("config"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mtrg --stdio-ui");
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+
+    // Drive a realistic web-bridge session: resize, pointer hover, key, clean quit.
+    let writer = std::thread::spawn(move || {
+        writeln!(stdin, "R 1024 720").expect("write resize");
+        writeln!(stdin, "M 420 260").expect("write hover");
+        writeln!(stdin, "K C:r").expect("write key");
+        stdin.flush().expect("flush commands");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        writeln!(stdin, "Q").expect("write quit");
+        stdin.flush().expect("flush quit");
+    });
+
+    let mut pixel_frames = 0_u32;
+    let mut seen_resized_frame = false;
+    let mut title_frames = 0_u32;
+    let mut close_frames = 0_u32;
+
+    loop {
+        let mut kind = [0_u8; 1];
+        match stdout.read_exact(&mut kind) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => panic!("failed reading stdio-ui frame kind: {error}"),
+        }
+        let payload_len = read_u32_le(&mut stdout).expect("payload len") as usize;
+        let mut payload = vec![0_u8; payload_len];
+        stdout.read_exact(&mut payload).expect("frame payload");
+
+        match kind[0] {
+            1 => {
+                // FRAME_KIND_PIXELS: [u16 le w, h, rx, ry, rw, rh] + RGB RLE stream.
+                assert!(payload.len() >= 12, "truncated pixel frame header");
+                let u16_at = |offset: usize| -> u16 {
+                    u16::from_le_bytes([payload[offset], payload[offset + 1]])
+                };
+                let w = u16_at(0);
+                let h = u16_at(2);
+                let rx = u16_at(4);
+                let ry = u16_at(6);
+                let rw = u16_at(8);
+                let rh = u16_at(10);
+                assert!(w > 0 && h > 0 && rw > 0 && rh > 0, "empty pixel frame");
+                assert!(rx + rw <= w && ry + rh <= h, "dirty rect out of bounds");
+
+                let mut pos = 12_usize;
+                let mut decoded_pixels = 0_u64;
+                while pos < payload.len() {
+                    let ctrl = payload[pos];
+                    pos += 1;
+                    if ctrl < 128 {
+                        let count = u64::from(ctrl) + 1;
+                        assert!(pos + 3 <= payload.len(), "truncated RLE repeat");
+                        pos += 3;
+                        decoded_pixels += count;
+                    } else {
+                        let count = usize::from(ctrl & 0x7f) + 1;
+                        assert!(pos + count * 3 <= payload.len(), "truncated RLE literal");
+                        pos += count * 3;
+                        decoded_pixels += count as u64;
+                    }
+                }
+                assert_eq!(
+                    decoded_pixels,
+                    u64::from(rw) * u64::from(rh),
+                    "RLE pixel count must match dirty rect {rw}x{rh}"
+                );
+                if w == 1024 && h == 720 {
+                    seen_resized_frame = true;
+                }
+                pixel_frames += 1;
+            }
+            2 => {
+                // FRAME_KIND_TITLE: UTF-8 window title.
+                let title = String::from_utf8(payload).expect("utf8 title");
+                assert_eq!(title, "demo", "unexpected stdio-ui title: {title}");
+                title_frames += 1;
+            }
+            3 => {
+                // FRAME_KIND_CLIPBOARD: UTF-8 text.
+                let _ = String::from_utf8(payload).expect("utf8 clipboard");
+            }
+            4 => {
+                // FRAME_KIND_CLOSE: empty payload.
+                assert!(payload.is_empty(), "close frame must have empty payload");
+                close_frames += 1;
+            }
+            other => panic!("unexpected undocumented stdio-ui frame kind: {other}"),
+        }
+    }
+
+    writer.join().expect("writer thread");
+    let output = child.wait_with_output().expect("wait mtrg --stdio-ui");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdio-ui must exit 0; stderr:\n{err}"
+    );
+    assert!(pixel_frames >= 1, "expected at least one pixel frame");
+    assert!(seen_resized_frame, "expected resized 1024x720 pixel frame");
+    assert!(title_frames >= 1, "expected at least one title frame");
+    assert_eq!(close_frames, 1, "expected exactly one close frame");
 }

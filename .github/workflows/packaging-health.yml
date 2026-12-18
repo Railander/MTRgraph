@@ -51,6 +51,8 @@ jobs:
           fi
 
           # Edge Case #3: GPG signing key expiry
+          GNUPGHOME=""
+          trap 'rm -rf "${GNUPGHOME:-}"' EXIT
           if [ -n "$GPG_KEY" ]; then
             GNUPGHOME=$(mktemp -d)
             chmod 700 "$GNUPGHOME"
@@ -72,6 +74,7 @@ jobs:
               echo "GPG key OK (no expiration)."
             fi
             rm -rf "$GNUPGHOME"
+            GNUPGHOME=""
           else
             echo "APT_RPM_GPG_PRIVATE_KEY not set; skipping GPG check."
           fi
@@ -113,13 +116,15 @@ jobs:
               fi
             fi
 
-            # GitHub Pages APT/RPM repo reachability
-            for path in gpg.asc apt/dists/stable/InRelease rpm/x86_64/repodata/repomd.xml.asc; do
-              code=$(curl -s -o /dev/null -w '%{http_code}' "https://railander.github.io/MTRgraph/${path}" || true)
-              if [ "$code" != "200" ] && [ "$code" != "404" ]; then
-                warn "GitHub Pages repo endpoint ${path} returned HTTP ${code}."
-              fi
-            done
+            # GitHub Pages APT/RPM repo reachability (enforced when signing key is configured)
+            if [ -n "$GPG_KEY" ]; then
+              for path in gpg.asc apt/dists/stable/InRelease rpm/x86_64/repodata/repomd.xml.asc; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' "https://railander.github.io/MTRgraph/${path}" || true)
+                if [ "$code" != "200" ]; then
+                  warn "GitHub Pages repo endpoint ${path} returned HTTP ${code}."
+                fi
+              done
+            fi
           fi
 
           if [ -s "$warnings_file" ]; then

@@ -210,6 +210,7 @@ impl UiApp {
     }
 
     pub(super) fn commit_font_input(&mut self) {
+        self.font_input_active = false;
         self.font_input_selected = false;
         if let Ok(parsed) = self.font_input.trim().parse::<u32>() {
             let clamped = parsed.clamp(font::MIN_FONT_PX, font::MAX_FONT_PX);

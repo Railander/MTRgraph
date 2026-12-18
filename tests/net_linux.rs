@@ -7,7 +7,7 @@
 #![cfg(target_os = "linux")]
 
 use std::env;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use mtrg::probe::{ProbeRequest, ProbeStatus, open};
@@ -77,4 +77,34 @@ fn net_linux_loopback_and_ttl_one() {
             );
         }
     }
+}
+
+#[test]
+fn net_linux_ipv6_loopback() {
+    if !enabled() {
+        eprintln!("skipped: set MTRG_NET_TESTS=1 to run Linux ICMPv6 tests");
+        return;
+    }
+    let mut probe = match open() {
+        Ok(probe) => probe,
+        Err(error) => {
+            eprintln!("skipped: cannot open a ping socket in this environment: {error}");
+            return;
+        }
+    };
+    let reply = probe.probe(ProbeRequest::new(
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        64,
+        Duration::from_millis(900),
+    ));
+    if reply.status == ProbeStatus::Timeout || reply.status == ProbeStatus::Unreachable {
+        eprintln!(
+            "skipped: IPv6 loopback probe returned {:?} (IPv6 may be disabled in this environment)",
+            reply.status
+        );
+        return;
+    }
+    assert_eq!(reply.status, ProbeStatus::Reply, "{reply:?}");
+    assert_eq!(reply.responder, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(reply.rtt_tenths.is_some(), "{reply:?}");
 }

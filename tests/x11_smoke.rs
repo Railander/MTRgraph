@@ -17,6 +17,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,26 +82,13 @@ impl MonitorSource for Fixture {
     fn stop(&self) {}
 }
 
-/// `DISPLAY` values safe to open: a non-zero local display number such as
-/// `:99` or `:99.0`. `:0`, `:0.0`, empty, and unparsable values are refused.
-fn private_display(display: &str) -> bool {
-    let Some((_, after_colon)) = display.rsplit_once(':') else {
-        return false;
-    };
-    let number = after_colon.split('.').next().unwrap_or("");
-    number
-        .parse::<u32>()
-        .map(|number| number != 0)
-        .unwrap_or(false)
-}
-
 fn smoke(width: u32, height: u32) {
     if std::env::var("MTRG_GUI_TESTS").as_deref() != Ok("1") {
         eprintln!("x11_smoke: skipped (set MTRG_GUI_TESTS=1 and DISPLAY=:NN)");
         return;
     }
     let display = std::env::var("DISPLAY").unwrap_or_default();
-    if !private_display(&display) {
+    if !common::private_display(&display) {
         eprintln!("x11_smoke: skipped (DISPLAY={display:?} is not a private non-zero display)");
         return;
     }

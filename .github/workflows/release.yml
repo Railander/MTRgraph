@@ -49,14 +49,17 @@ jobs:
       - name: Unsafe audit
         run: scripts/check-unsafe.sh
 
-      - name: Packaging script syntax & shellcheck
+      - name: Script syntax & shellcheck
         run: |
           set -euo pipefail
+          for s in scripts/*.sh; do
+            sh -n "$s"
+          done
           for s in packaging/*.sh; do
             bash -n "$s"
           done
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck packaging/*.sh
+            shellcheck scripts/*.sh packaging/*.sh
           fi
 
       - name: Dependency and build-script checks
@@ -293,8 +296,9 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$AUR_KEY" > ~/.ssh/aur
           chmod 600 ~/.ssh/aur
-          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          # Pinned official Arch AUR ED25519 host key (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4).
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 
           git clone ssh://aur@aur.archlinux.org/mtrg.git /tmp/aur-repo
           cp /tmp/aur-rendered/PKGBUILD /tmp/aur-rendered/.SRCINFO /tmp/aur-repo/
@@ -349,8 +353,9 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$TAP_KEY" > ~/.ssh/homebrew-tap
           chmod 600 ~/.ssh/homebrew-tap
-          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/homebrew-tap -o IdentitiesOnly=yes"
+          # Pinned official GitHub ED25519 host key (SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU).
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/homebrew-tap -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 
           git clone git@github.com:Railander/homebrew-tap.git /tmp/homebrew-tap
           bash packaging/render-homebrew.sh \
@@ -416,6 +421,7 @@ jobs:
         run: |
           set -euo pipefail
           GNUPGHOME=$(mktemp -d)
+          trap 'rm -rf "$GNUPGHOME"' EXIT
           chmod 700 "$GNUPGHOME"
           export GNUPGHOME
           printf '%s\n' "$GPG_KEY" | gpg --batch --import

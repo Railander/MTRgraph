@@ -18,12 +18,20 @@ out_dir=""
 max_glibc="2.36"
 skip_rpm=0
 
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "build-linux-packages: option requires an argument: $1" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --binary) binary=$2; shift 2 ;;
-        --version) version=$2; shift 2 ;;
-        --out-dir) out_dir=$2; shift 2 ;;
-        --max-glibc) max_glibc=$2; shift 2 ;;
+        --binary) require_arg "$@"; binary=$2; shift 2 ;;
+        --version) require_arg "$@"; version=$2; shift 2 ;;
+        --out-dir) require_arg "$@"; out_dir=$2; shift 2 ;;
+        --max-glibc) require_arg "$@"; max_glibc=$2; shift 2 ;;
         --skip-rpm) skip_rpm=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "build-linux-packages: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -66,6 +74,8 @@ if command -v objdump >/dev/null 2>&1; then
             exit 1
         fi
     fi
+else
+    echo "build-linux-packages: warning: objdump not found; skipping ELF DT_NEEDED and glibc checks" >&2
 fi
 
 workdir=$(mktemp -d)
@@ -113,6 +123,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     gzip -9n -c "$root/docs/mtrg.1" > "$deb_root/usr/share/man/man1/mtrg.1.gz"
     chmod 0644 "$deb_root/usr/share/man/man1/mtrg.1.gz"
     install -m 0644 "$root/NOTICE" "$deb_root/usr/share/doc/mtrg/NOTICE"
+    install -m 0644 "$root/assets/fonts/NOTICE.md" \
+        "$deb_root/usr/share/doc/mtrg/NOTICE-fonts.md"
 
     {
         cat <<'EOF'
@@ -182,7 +194,7 @@ License:        GPL-2.0-only AND OFL-1.1
 URL:            https://github.com/Railander/MTRgraph
 Source0:        MTRgraph-linux-x86_64.tar.gz
 ExclusiveArch:  x86_64
-Recommends:     libX11
+Recommends:     libX11.so.6()(64bit)
 
 %description
 MTRgraph continuously probes every hop to up to eight hosts and draws

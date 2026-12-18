@@ -15,6 +15,8 @@
 
 #![cfg(target_os = "windows")]
 
+mod common;
+
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,17 +69,6 @@ impl MonitorSource for Fixture {
     fn stop(&self) {}
 }
 
-fn private_display(display: &str) -> bool {
-    let Some((_, after_colon)) = display.rsplit_once(':') else {
-        return false;
-    };
-    let number = after_colon.split('.').next().unwrap_or("");
-    number
-        .parse::<u32>()
-        .map(|number| number != 0)
-        .unwrap_or(false)
-}
-
 #[test]
 #[ignore = "opt-in Wine smoke test; requires MTRG_GUI_TESTS=1 and a private DISPLAY"]
 fn win32_window_opens_and_exits() {
@@ -86,7 +77,7 @@ fn win32_window_opens_and_exits() {
         return;
     }
     let display = std::env::var("DISPLAY").unwrap_or_default();
-    if !private_display(&display) {
+    if !common::private_display(&display) {
         eprintln!("windows_wine_smoke: skipped (DISPLAY={display:?} is not private)");
         return;
     }

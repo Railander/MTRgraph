@@ -55,9 +55,28 @@ else
     target_dir=$root/target
 fi
 
+check_linux_elf() {
+    bin=$1
+    if command -v objdump >/dev/null 2>&1; then
+        needed=$(objdump -p "$bin" | awk '/NEEDED/ {print $2}' | sort -u)
+        if printf '%s\n' "$needed" | grep -qi 'libX11'; then
+            echo "build: Linux binary must dlopen libX11, not link it via DT_NEEDED" >&2
+            exit 1
+        fi
+    else
+        echo "build: warning: objdump not found; Linux DT_NEEDED not checked" >&2
+    fi
+}
+
 if [ "$windows_only" -eq 0 ]; then
     echo "build: native release"
-    "$CARGO" build --release --locked
+    "$CARGO" build --release --locked --target-dir "$target_dir"
+    native_bin=$target_dir/release/mtrg
+    if [ ! -f "$native_bin" ]; then
+        echo "build: expected native binary not found: $native_bin" >&2
+        exit 1
+    fi
+    check_linux_elf "$native_bin"
 fi
 
 win_target=x86_64-pc-windows-gnu
@@ -142,6 +161,10 @@ digest() {
     fi
 }
 
+if [ "$windows_only" -eq 0 ]; then
+    printf 'built: %s (%s bytes)\n' "$native_bin" "$(wc -c < "$native_bin" | tr -d ' ')"
+    printf 'sha256: %s\n' "$(digest "$native_bin")"
+fi
 printf 'built: %s (%s bytes)\n' "$win_exe" "$(wc -c < "$win_exe" | tr -d ' ')"
 printf 'sha256: %s\n' "$(digest "$win_exe")"
 printf 'portable: static GNU runtime, Windows system DLLs only\n'
