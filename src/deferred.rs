@@ -1,22 +1,19 @@
 //! Non-blocking monitor startup for GUI tabs.
 //!
 //! Opening a live tab can require creating up to 64 ICMP endpoints and worker
-//! threads. Doing that on the UI thread delays the first frame and makes a new
-//! tab feel sluggish. [`DeferredSource`] starts the real monitor on one named
-//! background thread and presents a resolving snapshot until it is ready.
-//!
-//! Headless runs never use this wrapper: they must fail fast and report a
-//! missing ping-socket permission before any status line is printed.
+//! threads. [`DeferredSource`] starts the real monitor on one named background
+//! thread and presents a resolving snapshot until it is ready. Once published,
+//! the underlying source lives in a lock-free [`OnceLock`] so polling
+//! `generation()`, `snapshot()`, and `view()` takes zero locks or `Arc` clones.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use crate::config::{
-    IpVersion, MAX_DSCP, MAX_INTERVAL_MS, MAX_PACKET_SIZE, MIN_INTERVAL_MS, MIN_PACKET_SIZE,
-    MonitorConfig,
+    IpVersion, MonitorConfig, validate_dscp, validate_interval_ms, validate_packet_size,
 };
 use crate::engine::Monitor;
 use crate::i18n::{self, Lang};
@@ -52,38 +49,32 @@ impl DeferredInfo {
     }
 }
 
-/// The monitor once the background starter has produced it, or its error.
-///
-/// Pending pause/interval/probe requests live in the same lock so a UI change
-/// made concurrently with publication can never be lost.
+/// Settings mutated by the UI before the background starter publishes the
+/// underlying monitor. Guarded by `DeferredSource::pending` so publication and
+/// concurrent UI mutations are strictly linearized with zero lost or reordered
+/// updates.
 #[derive(Default)]
-struct Ready {
-    source: Option<Arc<dyn MonitorSource>>,
-    error: Option<String>,
-    pending_paused: Option<bool>,
-    pending_interval: Option<u64>,
-    pending_packet_size: Option<u16>,
-    pending_dscp: Option<u8>,
-    pending_ip_version: Option<IpVersion>,
+struct PendingSettings {
+    paused: Option<bool>,
+    interval_ms: Option<u64>,
+    packet_size: Option<u16>,
+    dscp: Option<u8>,
+    ip_version: Option<IpVersion>,
 }
 
 /// A monitor source that becomes available after a background start.
 pub struct DeferredSource {
     info: DeferredInfo,
     lang: Lang,
-    ready: Mutex<Ready>,
-    /// 0 while starting, 1 once a source or error is published.
-    ready_generation: AtomicU64,
+    /// Set once by the starter thread: `Ok(source)` or `Err(message)`.
+    published: OnceLock<Result<Arc<dyn MonitorSource>, String>>,
+    pending: Mutex<PendingSettings>,
     stop_requested: AtomicBool,
     starter: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DeferredSource {
     /// Start a live monitor in the background.
-    ///
-    /// The caller gets a usable [`MonitorSource`] immediately. Endpoint and
-    /// thread creation happen on the starter thread; a failure is surfaced in
-    /// the tab's snapshot instead of failing tab creation.
     pub fn start_monitor(config: MonitorConfig, lang: Lang) -> Arc<Self> {
         Self::new(DeferredInfo::from_config(&config), lang, move || {
             Monitor::start(config).map(|monitor| monitor as Arc<dyn MonitorSource>)
@@ -98,8 +89,8 @@ impl DeferredSource {
         let source = Arc::new(Self {
             info,
             lang,
-            ready: Mutex::new(Ready::default()),
-            ready_generation: AtomicU64::new(0),
+            published: OnceLock::new(),
+            pending: Mutex::new(PendingSettings::default()),
             stop_requested: AtomicBool::new(false),
             starter: Mutex::new(None),
         });
@@ -137,77 +128,71 @@ impl DeferredSource {
             }
         };
 
-        let (
-            pending_paused,
-            pending_interval,
-            pending_packet_size,
-            pending_dscp,
-            pending_ip_version,
-        ) = {
-            let mut ready = lock_recover(&self.ready);
-            ready.source = Some(Arc::clone(&source));
-            ready.error = None;
-            (
-                ready.pending_paused.take(),
-                ready.pending_interval.take(),
-                ready.pending_packet_size.take(),
-                ready.pending_dscp.take(),
-                ready.pending_ip_version.take(),
-            )
-        };
-        if let Some(paused) = pending_paused {
+        // Hold `pending` while applying queued UI changes and publishing to
+        // `OnceLock`, guaranteeing no concurrent `set_*` call can be reordered
+        // ahead of a stale pending value.
+        let mut pending = lock_recover(&self.pending);
+        if let Some(paused) = pending.paused.take() {
             source.set_paused(paused);
         }
-        if let Some(interval_ms) = pending_interval {
+        if let Some(interval_ms) = pending.interval_ms.take() {
             let _ = source.set_interval(interval_ms);
         }
-        if let Some(size) = pending_packet_size {
+        if let Some(size) = pending.packet_size.take() {
             let _ = source.set_packet_size(size);
         }
-        if let Some(dscp) = pending_dscp {
+        if let Some(dscp) = pending.dscp.take() {
             let _ = source.set_dscp(dscp);
         }
-        if let Some(ip_version) = pending_ip_version {
+        if let Some(ip_version) = pending.ip_version.take() {
             source.set_ip_version(ip_version);
         }
-        // Publish after the source is visible so a reader that observes the
-        // new generation cannot miss the monitor it belongs to.
-        self.ready_generation.store(1, Ordering::SeqCst);
+        let _ = self.published.set(Ok(source));
     }
 
     fn publish_error(&self, message: String) {
-        {
-            let mut ready = lock_recover(&self.ready);
-            ready.source = None;
-            ready.error = Some(message);
+        let _guard = lock_recover(&self.pending);
+        let _ = self.published.set(Err(message));
+    }
+
+    #[inline]
+    fn ready_source(&self) -> Option<&Arc<dyn MonitorSource>> {
+        self.published.get().and_then(|res| res.as_ref().ok())
+    }
+
+    fn apply_or_queue<R>(
+        &self,
+        apply_live: impl FnOnce(&dyn MonitorSource) -> R,
+        queue_pending: impl FnOnce(&mut PendingSettings) -> R,
+    ) -> R {
+        if let Some(source) = self.ready_source() {
+            return apply_live(source.as_ref());
         }
-        self.ready_generation.store(1, Ordering::SeqCst);
-    }
-
-    fn source(&self) -> Option<Arc<dyn MonitorSource>> {
-        lock_recover(&self.ready).source.clone()
-    }
-
-    fn error(&self) -> Option<String> {
-        lock_recover(&self.ready).error.clone()
+        let mut pending = lock_recover(&self.pending);
+        if let Some(source) = self.ready_source() {
+            drop(pending);
+            return apply_live(source.as_ref());
+        }
+        queue_pending(&mut pending)
     }
 
     fn placeholder_snapshot(&self) -> Snapshot {
         let mut snapshot = Snapshot::empty();
         snapshot.target.clone_from(&self.info.target);
-        let ready = lock_recover(&self.ready);
-        snapshot.interval_ms = ready.pending_interval.unwrap_or(self.info.interval_ms);
-        snapshot.packet_size = ready.pending_packet_size.unwrap_or(self.info.packet_size);
-        snapshot.dscp = ready.pending_dscp.unwrap_or(self.info.dscp);
-        snapshot.ip_version = ready.pending_ip_version.unwrap_or(self.info.ip_version);
-        drop(ready);
+        {
+            let pending = lock_recover(&self.pending);
+            snapshot.interval_ms = pending.interval_ms.unwrap_or(self.info.interval_ms);
+            snapshot.packet_size = pending.packet_size.unwrap_or(self.info.packet_size);
+            snapshot.dscp = pending.dscp.unwrap_or(self.info.dscp);
+            snapshot.ip_version = pending.ip_version.unwrap_or(self.info.ip_version);
+        }
         snapshot.max_hops = self.info.max_hops;
         snapshot.started_unix_ms = self.info.started_unix_ms;
         snapshot.now_unix_ms = wall_ms().max(self.info.started_unix_ms);
         snapshot.generation = self.generation();
-        if let Some(error) = self.error() {
+        if let Some(Err(error)) = self.published.get() {
             snapshot.state = RunState::Stopped;
-            snapshot.resolution_error = Some(error);
+            snapshot.resolution_error = Some(error.clone());
         } else if self.stop_requested.load(Ordering::SeqCst) {
             snapshot.state = RunState::Stopped;
         } else {
@@ -219,7 +204,7 @@ impl DeferredSource {
 
 impl MonitorSource for DeferredSource {
     fn snapshot(&self) -> Snapshot {
-        match self.source() {
+        match self.ready_source() {
             Some(source) => {
                 let mut snapshot = source.snapshot();
                 snapshot.generation = 1_u64.saturating_add(snapshot.generation);
@@ -230,149 +215,94 @@ impl MonitorSource for DeferredSource {
     }
 
     fn view(&self, t0_ms: u64, t1_ms: u64, width: u32) -> ViewData {
-        match self.source() {
+        match self.ready_source() {
             Some(source) => source.view(t0_ms, t1_ms, width),
             None => ViewData::empty(t0_ms, t1_ms, width),
         }
     }
 
     fn view_reusing(&self, previous: &ViewData, t0_ms: u64, t1_ms: u64, width: u32) -> ViewData {
-        match self.source() {
+        match self.ready_source() {
             Some(source) => source.view_reusing(previous, t0_ms, t1_ms, width),
             None => ViewData::empty(t0_ms, t1_ms, width),
         }
     }
 
     fn generation(&self) -> u64 {
-        if self.ready_generation.load(Ordering::SeqCst) == 0 {
-            return 0;
-        }
-        match self.source() {
-            Some(source) => 1_u64.saturating_add(source.generation()),
-            None => 1,
+        match self.published.get() {
+            None => 0,
+            Some(Ok(source)) => 1_u64.saturating_add(source.generation()),
+            Some(Err(_)) => 1,
         }
     }
 
     fn set_paused(&self, paused: bool) {
-        let published = {
-            let mut ready = lock_recover(&self.ready);
-            match &ready.source {
-                Some(source) => Some(Arc::clone(source)),
-                None => {
-                    ready.pending_paused = Some(paused);
-                    None
-                }
-            }
-        };
-        if let Some(source) = published {
-            source.set_paused(paused);
-        }
+        self.apply_or_queue(
+            |source| source.set_paused(paused),
+            |pending| pending.paused = Some(paused),
+        );
     }
 
     fn set_interval(&self, interval_ms: u64) -> Result<(), String> {
-        if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&interval_ms) {
-            return Err(format!(
-                "interval must be within {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} ms"
-            ));
-        }
-        let published = {
-            let mut ready = lock_recover(&self.ready);
-            match &ready.source {
-                Some(source) => Some(Arc::clone(source)),
-                None => {
-                    ready.pending_interval = Some(interval_ms);
-                    None
-                }
-            }
-        };
-        match published {
-            Some(source) => source.set_interval(interval_ms),
-            None => Ok(()),
-        }
+        validate_interval_ms(interval_ms)?;
+        self.apply_or_queue(
+            |source| source.set_interval(interval_ms),
+            |pending| {
+                pending.interval_ms = Some(interval_ms);
+                Ok(())
+            },
+        )
     }
 
     fn window_stats(&self, t0_ms: u64, t1_ms: u64) -> Option<Vec<WindowHopStats>> {
-        self.source()
+        self.ready_source()
             .and_then(|source| source.window_stats(t0_ms, t1_ms))
     }
 
     fn set_packet_size(&self, packet_size: u16) -> Result<(), String> {
-        if !(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&packet_size) {
-            return Err(format!(
-                "packet size must be within {MIN_PACKET_SIZE}..={MAX_PACKET_SIZE} B"
-            ));
-        }
-        let published = {
-            let mut ready = lock_recover(&self.ready);
-            match &ready.source {
-                Some(source) => Some(Arc::clone(source)),
-                None => {
-                    ready.pending_packet_size = Some(packet_size);
-                    None
-                }
-            }
-        };
-        match published {
-            Some(source) => source.set_packet_size(packet_size),
-            None => Ok(()),
-        }
+        validate_packet_size(packet_size)?;
+        self.apply_or_queue(
+            |source| source.set_packet_size(packet_size),
+            |pending| {
+                pending.packet_size = Some(packet_size);
+                Ok(())
+            },
+        )
     }
 
     fn set_dscp(&self, dscp: u8) -> Result<(), String> {
-        if dscp > MAX_DSCP {
-            return Err(format!("DSCP must be within 0..={MAX_DSCP}"));
-        }
-        let published = {
-            let mut ready = lock_recover(&self.ready);
-            match &ready.source {
-                Some(source) => Some(Arc::clone(source)),
-                None => {
-                    ready.pending_dscp = Some(dscp);
-                    None
-                }
-            }
-        };
-        match published {
-            Some(source) => source.set_dscp(dscp),
-            None => Ok(()),
-        }
+        validate_dscp(dscp)?;
+        self.apply_or_queue(
+            |source| source.set_dscp(dscp),
+            |pending| {
+                pending.dscp = Some(dscp);
+                Ok(())
+            },
+        )
     }
 
     fn set_ip_version(&self, ip_version: IpVersion) {
-        let published = {
-            let mut ready = lock_recover(&self.ready);
-            match &ready.source {
-                Some(source) => Some(Arc::clone(source)),
-                None => {
-                    ready.pending_ip_version = Some(ip_version);
-                    None
-                }
-            }
-        };
-        if let Some(source) = published {
-            source.set_ip_version(ip_version);
-        }
+        self.apply_or_queue(
+            |source| source.set_ip_version(ip_version),
+            |pending| pending.ip_version = Some(ip_version),
+        );
     }
 
     fn stop(&self) {
         if self.stop_requested.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Stop a monitor that was already published, then wait for a starter
-        // that is still running. A starter may publish between this first read
-        // and the join, so re-check once the join proves no further publication
-        // can happen. The initial source is only stopped once: the post-join
-        // check runs only when there was nothing to stop before.
-        let published = self.source();
-        if let Some(source) = &published {
+        let stopped_early = if let Some(source) = self.ready_source() {
             source.stop();
-        }
-        let starter = lock_recover(&self.starter).take();
-        if let Some(starter) = starter {
+            true
+        } else {
+            false
+        };
+        if let Some(starter) = lock_recover(&self.starter).take() {
             let _ = starter.join();
         }
-        if published.is_none() {
-            if let Some(source) = self.source() {
+        if !stopped_early {
+            if let Some(source) = self.ready_source() {
                 source.stop();
             }
         }
@@ -381,8 +311,6 @@ impl MonitorSource for DeferredSource {
 
 impl Drop for DeferredSource {
     fn drop(&mut self) {
-        // A tab removed without an explicit stop must not leak a starting
-        // monitor or its worker threads.
         self.stop();
     }
 }
@@ -390,7 +318,7 @@ impl Drop for DeferredSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64};
     use std::time::{Duration, Instant};
 
     struct StaticSource {
@@ -399,6 +327,9 @@ mod tests {
         paused: AtomicBool,
         stopped: AtomicBool,
         interval_ms: AtomicU64,
+        packet_size: AtomicU16,
+        dscp: AtomicU8,
+        ip_version: AtomicU8,
         stops: Arc<AtomicU64>,
     }
 
@@ -414,6 +345,9 @@ mod tests {
                 paused: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 interval_ms: AtomicU64::new(1000),
+                packet_size: AtomicU16::new(crate::config::DEFAULT_PACKET_SIZE),
+                dscp: AtomicU8::new(crate::config::DEFAULT_DSCP),
+                ip_version: AtomicU8::new(crate::resolve::encode_ip_version(IpVersion::Auto)),
                 stops,
             })
         }
@@ -430,6 +364,10 @@ mod tests {
                 RunState::Live
             };
             snapshot.interval_ms = self.interval_ms.load(Ordering::Relaxed);
+            snapshot.packet_size = self.packet_size.load(Ordering::Relaxed);
+            snapshot.dscp = self.dscp.load(Ordering::Relaxed);
+            snapshot.ip_version =
+                crate::resolve::decode_ip_version(self.ip_version.load(Ordering::Relaxed));
             snapshot
         }
 
@@ -450,6 +388,32 @@ mod tests {
             Ok(())
         }
 
+        fn set_packet_size(&self, packet_size: u16) -> Result<(), String> {
+            self.packet_size.store(packet_size, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn set_dscp(&self, dscp: u8) -> Result<(), String> {
+            self.dscp.store(dscp, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn set_ip_version(&self, ip_version: IpVersion) {
+            self.ip_version.store(
+                crate::resolve::encode_ip_version(ip_version),
+                Ordering::Relaxed,
+            );
+        }
+
+        fn window_stats(&self, _t0_ms: u64, _t1_ms: u64) -> Option<Vec<WindowHopStats>> {
+            Some(vec![WindowHopStats {
+                ttl: 1,
+                sent: 5,
+                recv: 5,
+                ..WindowHopStats::default()
+            }])
+        }
+
         fn stop(&self) {
             self.stopped.store(true, Ordering::Relaxed);
             self.stops.fetch_add(1, Ordering::Relaxed);
@@ -463,14 +427,14 @@ mod tests {
             max_hops: 30,
             packet_size: crate::config::DEFAULT_PACKET_SIZE,
             dscp: crate::config::DEFAULT_DSCP,
-            ip_version: crate::config::IpVersion::Auto,
+            ip_version: IpVersion::Auto,
             started_unix_ms: 1_000,
         }
     }
 
     fn wait_ready(source: &DeferredSource) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while source.ready_generation.load(Ordering::SeqCst) == 0 {
+        while source.published.get().is_none() {
             assert!(Instant::now() < deadline, "monitor did not become ready");
             thread::sleep(Duration::from_millis(2));
         }
@@ -486,17 +450,16 @@ mod tests {
             Ok(StaticSource::new("slow.example", worker_stops) as Arc<dyn MonitorSource>)
         });
         let snapshot = deferred.snapshot();
-        assert!(
-            started.elapsed() < Duration::from_millis(60),
-            "snapshot blocked on the factory"
-        );
+        assert!(started.elapsed() < Duration::from_millis(60));
         assert_eq!(snapshot.state, RunState::Resolving);
         assert_eq!(snapshot.target, "slow.example");
         assert_eq!(deferred.generation(), 0);
+        assert!(deferred.window_stats(0, 1000).is_none());
 
         wait_ready(&deferred);
         assert_eq!(deferred.snapshot().state, RunState::Live);
         assert_eq!(deferred.generation(), 8);
+        assert_eq!(deferred.window_stats(0, 1000).map(|v| v.len()), Some(1));
         deferred.stop();
         assert_eq!(stops.load(Ordering::Relaxed), 1);
     }
@@ -530,11 +493,20 @@ mod tests {
         });
         assert!(deferred.set_interval(250).is_ok());
         assert!(deferred.set_interval(1).is_err());
+        assert!(deferred.set_packet_size(512).is_ok());
+        assert!(deferred.set_packet_size(8).is_err());
+        assert!(deferred.set_dscp(46).is_ok());
+        assert!(deferred.set_dscp(64).is_err());
+        deferred.set_ip_version(IpVersion::V6);
         deferred.set_paused(true);
+
         wait_ready(&deferred);
         let snapshot = deferred.snapshot();
         assert_eq!(snapshot.state, RunState::Paused);
         assert_eq!(snapshot.interval_ms, 250);
+        assert_eq!(snapshot.packet_size, 512);
+        assert_eq!(snapshot.dscp, 46);
+        assert_eq!(snapshot.ip_version, IpVersion::V6);
         deferred.stop();
     }
 
@@ -548,8 +520,6 @@ mod tests {
             thread::sleep(Duration::from_millis(40));
             Ok(StaticSource::new("late.example", worker_stops) as Arc<dyn MonitorSource>)
         });
-        // Wait until the factory is actually running; a stop before it starts
-        // legitimately skips monitor creation entirely.
         started_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("starter did not begin");

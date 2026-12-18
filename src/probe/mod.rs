@@ -12,12 +12,16 @@ use crate::config::{DEFAULT_DSCP, DEFAULT_PACKET_SIZE};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+mod linux_wire;
 
 // `windows` is compiled for Windows and for the crate's unit-test harness so
-// its pure status mapping can be tested on Linux; all FFI is gated inside the
-// module.
+// its ABI structs and pure status mapping can be tested on Linux; all FFI is
+// gated inside `windows.rs`.
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
+#[cfg(any(target_os = "windows", test))]
+mod windows_status;
 
 /// Result classification for one echo probe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
