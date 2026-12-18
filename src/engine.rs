@@ -440,6 +440,7 @@ struct EngineState {
     hop_stats: [HopStats; MAX_HOPS],
     paths: [HopPathState; MAX_HOPS],
     route_events: VecDeque<RouteEvent>,
+    route_events_cache: Arc<[RouteEvent]>,
 }
 
 impl EngineState {
@@ -459,6 +460,7 @@ impl EngineState {
             hop_stats: std::array::from_fn(|_| HopStats::new()),
             paths: std::array::from_fn(|_| HopPathState::default()),
             route_events: VecDeque::new(),
+            route_events_cache: Arc::from([]),
         }
     }
 
@@ -467,6 +469,7 @@ impl EngineState {
         while self.route_events.len() > ROUTE_EVENT_CAP {
             self.route_events.pop_front();
         }
+        self.route_events_cache = self.route_events.iter().cloned().collect();
     }
 
     fn note_route_change(&mut self, ttl: u8) {
@@ -633,7 +636,7 @@ impl Threads {
 struct Inner {
     mode: Mode,
     target_name: String,
-    transport: String,
+    transport: &'static str,
     max_hops: u8,
     started_unix_ms: u64,
     state: Mutex<EngineState>,
@@ -1061,10 +1064,7 @@ impl Monitor {
         } else {
             Some(AsnResolver::new(true))
         };
-        let transport = endpoints
-            .first()
-            .map_or("ICMP", |endpoint| endpoint.name())
-            .to_string();
+        let transport = endpoints.first().map_or("ICMP", |endpoint| endpoint.name());
         let inner = Arc::new(Inner {
             mode: Mode::Live,
             target_name: config.target.clone(),
@@ -1133,7 +1133,7 @@ impl Monitor {
         let inner = Arc::new(Inner {
             mode: Mode::Demo,
             target_name: config.target.clone(),
-            transport: "DEMO".to_string(),
+            transport: "DEMO",
             max_hops,
             started_unix_ms: started,
             state: Mutex::new(state),
@@ -1618,7 +1618,7 @@ impl MonitorSource for Monitor {
                 active_hops,
                 state.ticks,
                 state.last_tick_ms,
-                state.route_events.iter().cloned().collect::<Vec<_>>(),
+                Arc::clone(&state.route_events_cache),
                 hops,
                 state.target_ttl,
             )
@@ -1660,7 +1660,7 @@ impl MonitorSource for Monitor {
         Snapshot {
             target: inner.target_name.clone(),
             resolved,
-            transport: inner.transport.clone(),
+            transport: inner.transport,
             state,
             interval_ms,
             packet_size: inner.packet_size.load(Ordering::Relaxed),

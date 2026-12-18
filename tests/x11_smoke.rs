@@ -44,7 +44,7 @@ impl MonitorSource for Fixture {
         let mut snapshot = Snapshot::empty();
         snapshot.target = "smoke.example".to_string();
         snapshot.resolved = Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 80)));
-        snapshot.transport = "DEMO".to_string();
+        snapshot.transport = "DEMO";
         snapshot.state = RunState::Live;
         snapshot.interval_ms = 1_000;
         snapshot.started_unix_ms = 1_796_040_000_000;

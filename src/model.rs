@@ -1,10 +1,11 @@
-//! The frozen data model shared by the engine, history, UI, and tests.
+//! The frozen data model shared by the engine, timeline, UI, and tests.
 //!
 //! All types here are plain values: no I/O, no clocks, no locks. The engine
-//! fills them; the UI and history layers consume them.
+//! fills them; the UI and headless output consume them.
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 pub use crate::config::{IpVersion, MAX_HOPS, NO_REPLY};
 
@@ -89,11 +90,6 @@ impl Tick {
             NO_REPLY => None,
             rtt => Some(rtt),
         }
-    }
-
-    /// Whether TTL `ttl` was active and produced an RTT.
-    pub fn has_reply(&self, ttl: u8) -> bool {
-        self.rtt(ttl).is_some()
     }
 
     /// Store an RTT in tenths of a millisecond for TTL `ttl`; `None` stores [`NO_REPLY`].
@@ -241,7 +237,7 @@ pub struct HopSnapshot {
     /// Number of durable responder changes at this TTL.
     pub route_changes: u32,
     /// Other responders recently seen at this TTL (multipath/ECMP), excluding
-    /// `addr`. Bounded by the engine; empty for replay sessions.
+    /// `addr`. Bounded by the engine.
     pub alternates: Vec<IpAddr>,
 }
 
@@ -301,7 +297,7 @@ pub struct Snapshot {
     /// Current resolved IP address (IPv4 or IPv6).
     pub resolved: Option<IpAddr>,
     /// Human-readable transport, e.g. `ICMP`, `IcmpSendEcho`, or `DEMO`.
-    pub transport: String,
+    pub transport: &'static str,
     /// High-level run state.
     pub state: RunState,
     /// Current sampling interval.
@@ -333,7 +329,7 @@ pub struct Snapshot {
     /// Non-fatal resolution error shown in the header.
     pub resolution_error: Option<String>,
     /// Chronological route-change events; the engine caps the list.
-    pub route_events: Vec<RouteEvent>,
+    pub route_events: Arc<[RouteEvent]>,
     /// Monotonic data generation used by UI caches.
     pub generation: u64,
 }
@@ -343,7 +339,7 @@ impl Default for Snapshot {
         Self {
             target: String::new(),
             resolved: None,
-            transport: String::new(),
+            transport: "",
             state: RunState::Stopped,
             interval_ms: crate::config::DEFAULT_INTERVAL_MS,
             packet_size: crate::config::DEFAULT_PACKET_SIZE,
@@ -359,7 +355,7 @@ impl Default for Snapshot {
             span: 0,
             recent_loss_pct: 0.0,
             resolution_error: None,
-            route_events: Vec::new(),
+            route_events: Arc::from([]),
             generation: 0,
         }
     }
@@ -373,9 +369,9 @@ impl Snapshot {
 
     /// Zero-based index of the current target hop.
     ///
-    /// A resolving session and a recorded route with no matching row both
-    /// return `None`; the engine never reports a route length beyond the row
-    /// list, but callers may still hold a snapshot from an earlier frame.
+    /// A resolving session returns `None`; the engine never reports a route
+    /// length beyond the row list, but callers may still hold a snapshot from
+    /// an earlier frame.
     pub fn target_index(&self) -> Option<usize> {
         if self.route_len == 0 {
             return None;
@@ -435,26 +431,8 @@ impl SampleAgg {
         self.sum_tenths += u64::from(rtt);
     }
 
-    /// Merge another bucket with identical column semantics.
-    pub fn merge(&mut self, other: &Self) {
-        if other.samples == 0 {
-            return;
-        }
-        if other.replies > 0 {
-            if self.replies == 0 {
-                self.min_tenths = other.min_tenths;
-                self.max_tenths = other.max_tenths;
-            } else {
-                self.min_tenths = self.min_tenths.min(other.min_tenths);
-                self.max_tenths = self.max_tenths.max(other.max_tenths);
-            }
-            self.sum_tenths = self.sum_tenths.saturating_add(other.sum_tenths);
-        }
-        self.replies = self.replies.saturating_add(other.replies);
-        self.samples = self.samples.saturating_add(other.samples);
-    }
-
     /// Mean RTT in tenths of a millisecond (rounded), if there was at least one reply.
+    #[inline]
     pub fn avg_tenths(&self) -> Option<u64> {
         if self.replies == 0 {
             None
@@ -507,11 +485,6 @@ impl ViewData {
             y_max_ms: 10,
             lanes: Vec::new(),
         }
-    }
-
-    /// Number of hop lanes in the view.
-    pub fn hop_count(&self) -> usize {
-        self.lanes.len()
     }
 }
 

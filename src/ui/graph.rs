@@ -1927,7 +1927,7 @@ fn draw_empty_state(
 
     let mut transport = TextBuf::<96>::new();
     if !snapshot.transport.is_empty() {
-        i18n::write_transport(&mut transport, lang, &snapshot.transport);
+        i18n::write_transport(&mut transport, lang, snapshot.transport);
         draw_detail(transport.as_str(), theme.muted, &mut detail_y);
     }
     if let Some(ip) = snapshot.resolved {

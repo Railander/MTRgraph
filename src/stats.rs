@@ -13,14 +13,13 @@ use crate::model::{HopSnapshot, NO_REPLY, WindowHopStats};
 pub struct HopStats {
     sent: u64,
     recv: u64,
-    last: Option<u16>,
-    min: Option<u16>,
-    max: Option<u16>,
     sum: u64,
     sum_sq: u128,
-    prev: Option<u16>,
     jitter_ema: Option<f32>,
     route_changes: u32,
+    last: u16,
+    min: u16,
+    max: u16,
 }
 
 impl HopStats {
@@ -32,29 +31,37 @@ impl HopStats {
     /// Record one active probe result (RTT in tenths of a millisecond).
     ///
     /// `None` and `Some(NO_REPLY)` both count as a sent probe without a reply.
+    #[inline]
     pub fn record(&mut self, rtt_tenths: Option<u16>) {
+        self.record_raw(rtt_tenths.unwrap_or(NO_REPLY));
+    }
+
+    /// Sentinel form of [`Self::record`] for hot loops over packed `u16` slices.
+    #[inline]
+    pub fn record_raw(&mut self, rtt: u16) {
         self.sent = self.sent.saturating_add(1);
-        let Some(rtt) = rtt_tenths.filter(|rtt| *rtt != NO_REPLY) else {
+        if rtt == NO_REPLY {
             return;
-        };
+        }
 
-        self.recv = self.recv.saturating_add(1);
-        self.last = Some(rtt);
-        self.min = Some(self.min.map_or(rtt, |current| current.min(rtt)));
-        self.max = Some(self.max.map_or(rtt, |current| current.max(rtt)));
-        self.sum = self.sum.saturating_add(u64::from(rtt));
-        self.sum_sq = self
-            .sum_sq
-            .saturating_add(u128::from(rtt) * u128::from(rtt));
-
-        if let Some(previous) = self.prev {
-            let delta = f32::from(rtt.abs_diff(previous));
+        if self.recv == 0 {
+            self.min = rtt;
+            self.max = rtt;
+        } else {
+            let delta = f32::from(rtt.abs_diff(self.last));
             self.jitter_ema = Some(match self.jitter_ema {
                 Some(ema) => ema + (delta - ema) / 16.0,
                 None => delta,
             });
+            self.min = self.min.min(rtt);
+            self.max = self.max.max(rtt);
         }
-        self.prev = Some(rtt);
+        self.last = rtt;
+        self.recv = self.recv.saturating_add(1);
+        self.sum = self.sum.saturating_add(u64::from(rtt));
+        self.sum_sq = self
+            .sum_sq
+            .saturating_add(u128::from(rtt) * u128::from(rtt));
     }
 
     /// Increment the durable route-change count for this hop.
@@ -99,13 +106,26 @@ impl HopStats {
             lost as f32 / self.sent as f32 * 100.0
         };
 
-        let (avg_ms, stddev_ms) = if self.recv == 0 {
-            (None, None)
+        let (last_ms, min_ms, max_ms, avg_ms, stddev_ms) = if self.recv == 0 {
+            (None, None, None, None, None)
         } else {
             let count = self.recv as f64;
             let mean_tenths = self.sum as f64 / count;
-            let variance_tenths = (self.sum_sq as f64 / count - mean_tenths * mean_tenths).max(0.0);
+            // Compute `n * sum_sq - sum^2` in exact u128 arithmetic before
+            // dividing by `n^2` to avoid catastrophic cancellation at high RTT
+            // with low jitter. Fall back to f64 only if the product saturates.
+            let n = u128::from(self.recv);
+            let sum = u128::from(self.sum);
+            let variance_tenths = match (n.checked_mul(self.sum_sq), sum.checked_mul(sum)) {
+                (Some(n_sum_sq), Some(sum_squared)) => {
+                    n_sum_sq.saturating_sub(sum_squared) as f64 / (count * count)
+                }
+                _ => (self.sum_sq as f64 / count - mean_tenths * mean_tenths).max(0.0),
+            };
             (
+                Some(f32::from(self.last) / 10.0),
+                Some(f32::from(self.min) / 10.0),
+                Some(f32::from(self.max) / 10.0),
                 Some((mean_tenths / 10.0) as f32),
                 Some((variance_tenths.sqrt() / 10.0) as f32),
             )
@@ -116,9 +136,9 @@ impl HopStats {
             sent: self.sent,
             recv: self.recv,
             loss_pct,
-            last_ms: self.last.map(|v| f32::from(v) / 10.0),
-            min_ms: self.min.map(|v| f32::from(v) / 10.0),
-            max_ms: self.max.map(|v| f32::from(v) / 10.0),
+            last_ms,
+            min_ms,
+            max_ms,
             avg_ms,
             stddev_ms,
             jitter_ms: self.jitter_ema.map(|v| v / 10.0),
@@ -219,6 +239,18 @@ mod tests {
         let mut stats = HopStats::new();
         stats.note_route_change();
         assert_eq!(stats.snapshot(1, None, None, None).route_changes, 1);
+    }
+
+    #[test]
+    fn high_rtt_low_jitter_stddev_avoids_cancellation() {
+        let mut stats = HopStats::new();
+        for _ in 0..10_000 {
+            stats.record_raw(50_000);
+            stats.record_raw(50_002);
+        }
+        let win = stats.window_snapshot(1);
+        close(win.avg_ms.expect("avg"), 5000.1);
+        close(win.stddev_ms.expect("stddev"), 0.1);
     }
 
     #[test]

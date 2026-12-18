@@ -65,11 +65,9 @@ fn main() -> ExitCode {
     // parent console (when there is one) before any argument errors or
     // `--headless` output are written.
     platform::attach_parent_console();
-    let arguments = std::env::args_os()
-        .skip(1)
-        .map(|argument| argument.to_string_lossy().into_owned());
+    let arguments = std::env::args_os().skip(1);
 
-    match cli::parse(arguments) {
+    match cli::parse_os(arguments) {
         Ok(Action::Help) => finish_stdout(cli::usage()),
         Ok(Action::Version) => finish_stdout(&format!("{}\n", cli::version_line())),
         Ok(Action::Run(args)) => match run(args) {
@@ -238,22 +236,16 @@ fn run(args: Args) -> Result<(), RunFailure> {
     let stop = platform::install_stop_flag();
     let has_initial_monitor = args.target.is_some();
     let persisted = load_persisted_ui(&args);
+    let saved_settings = persisted.saved.as_ref();
     let effective_lang = if args.lang_explicit {
         args.lang
     } else {
-        persisted
-            .saved
-            .as_ref()
-            .map_or(Lang::default(), |saved| saved.lang)
+        saved_settings.map_or(Lang::default(), |saved| saved.lang)
     };
-
     let effective_ip_version = if args.ip_version_explicit {
         args.ip_version
     } else {
-        persisted
-            .saved
-            .as_ref()
-            .map_or(IpVersion::Auto, |saved| saved.ip_version)
+        saved_settings.map_or(IpVersion::Auto, |saved| saved.ip_version)
     };
 
     // Headless and demo runs need a real monitor before the first status line
@@ -316,23 +308,31 @@ fn run(args: Args) -> Result<(), RunFailure> {
             }
         }
     } else {
-        run_gui(gui_source.as_ref(), &args, &persisted)
-            .map(Some)
-            .map_err(RunFailure::Runtime)
+        run_gui(
+            gui_source.as_ref(),
+            &args,
+            &persisted,
+            effective_lang,
+            effective_ip_version,
+        )
+        .map(Some)
+        .map_err(RunFailure::Runtime)
     };
 
     // A GUI loop error still owns whatever tabs were created inside `UiApp`;
     // `UiApp::drop` stops them, and the explicit path below stops every tab on
     // a clean return.
+    let stop_initial = || {
+        if let Some(source) = gui_source.as_ref() {
+            source.stop();
+        } else if let Some(monitor) = monitor.as_ref() {
+            monitor.stop();
+        }
+    };
     let gui_app = match outcome {
         Ok(app) => app,
         Err(failure) => {
-            if let Some(source) = gui_source.as_ref() {
-                source.stop();
-            }
-            if let Some(monitor) = monitor.as_ref() {
-                monitor.stop();
-            }
+            stop_initial();
             return Err(failure);
         }
     };
@@ -345,12 +345,7 @@ fn run(args: Args) -> Result<(), RunFailure> {
             ));
         }
     }
-    if let Some(source) = gui_source.as_ref() {
-        source.stop();
-    }
-    if let Some(monitor) = monitor.as_ref() {
-        monitor.stop();
-    }
+    stop_initial();
 
     let final_snapshot = if args.headless {
         monitor.as_ref().map(|monitor| monitor.snapshot())
@@ -470,13 +465,23 @@ fn run_headless(
                     other => Err(other),
                 };
             }
-            let cadence_ms = snapshot.interval_ms.max(1000);
-            next_status = elapsed + Duration::from_millis(cadence_ms);
+            let cadence = Duration::from_millis(snapshot.interval_ms.max(1000));
+            next_status = next_status.saturating_add(cadence);
+            if next_status <= elapsed {
+                next_status = elapsed.saturating_add(cadence);
+            }
         }
-        let remaining = deadline
-            .map(|limit| limit.saturating_sub(started.elapsed()))
+        let now_elapsed = started.elapsed();
+        let until_status = next_status.saturating_sub(now_elapsed);
+        let until_deadline = deadline
+            .map(|limit| limit.saturating_sub(now_elapsed))
             .unwrap_or(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(100).min(remaining));
+        let sleep_for = Duration::from_millis(100)
+            .min(until_status)
+            .min(until_deadline);
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
     }
 }
 
@@ -592,6 +597,8 @@ fn run_gui(
     initial_source: Option<&Arc<dyn MonitorSource>>,
     args: &Args,
     persisted: &PersistedUi,
+    lang: Lang,
+    ip_version: IpVersion,
 ) -> Result<UiApp, String> {
     // A screenshot always has a deadline. A plain GUI exits only when the user
     // supplied --exit-after-ms explicitly or chose --duration-secs; the
@@ -610,16 +617,6 @@ fn run_gui(
         args.theme
     } else {
         saved_settings.theme
-    };
-    let lang = if args.lang_explicit {
-        args.lang
-    } else {
-        saved_settings.lang
-    };
-    let ip_version = if args.ip_version_explicit {
-        args.ip_version
-    } else {
-        saved_settings.ip_version
     };
     let (font_px, zoom_pct) = if args.ui_scale_explicit {
         if args.ui_scale == 2 {
@@ -686,18 +683,7 @@ fn run_gui(
 
 /// Keep status/error text on one line with control and bidi characters replaced.
 fn one_line(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len().min(200));
-    for character in text.chars() {
-        if clean.len() >= 200 {
-            break;
-        }
-        clean.push(if mtrg::util::is_disallowed_target_char(character) {
-            '?'
-        } else {
-            character
-        });
-    }
-    clean
+    mtrg::util::sanitize_one_line(text, 200)
 }
 
 #[cfg(test)]

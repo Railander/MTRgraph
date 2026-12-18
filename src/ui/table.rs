@@ -533,7 +533,7 @@ fn draw_empty_table(
     let mut detail = TextBuf::<192>::new();
     if !snapshot.transport.is_empty() {
         detail.clear();
-        i18n::write_transport(&mut detail, lang, &snapshot.transport);
+        i18n::write_transport(&mut detail, lang, snapshot.transport);
         canvas.text_fit(
             inner_x,
             line_y,

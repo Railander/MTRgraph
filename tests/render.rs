@@ -166,7 +166,7 @@ fn fixture_snapshot() -> Snapshot {
     Snapshot {
         target: "demo.example".to_string(),
         resolved: Some(addr("203.0.113.12")),
-        transport: "DEMO".to_string(),
+        transport: "DEMO",
         state: RunState::Live,
         interval_ms: 1000,
         max_hops: 30,
@@ -182,12 +182,12 @@ fn fixture_snapshot() -> Snapshot {
         span: SPAN_MS,
         recent_loss_pct: 6.5,
         resolution_error: None,
-        route_events: vec![RouteEvent {
+        route_events: Arc::from([RouteEvent {
             unix_ms: BASE_MS + 480_000,
             ttl: 7,
             old: Some(addr("10.0.0.7")),
             new: Some(addr("10.0.0.9")),
-        }],
+        }]),
         generation: 0,
     }
 }
@@ -602,14 +602,14 @@ fn resolution_error_and_transport_are_visible_while_resolving() {
         snapshot.active_hops = 0;
         snapshot.route_len = 0;
         snapshot.hops.clear();
-        snapshot.route_events.clear();
+        snapshot.route_events = Arc::from([]);
         snapshot.recent_loss_pct = 0.0;
-        snapshot.transport = "ICMP".to_string();
+        snapshot.transport = "ICMP";
         snapshot.resolution_error = None;
     });
     let with_transport = draw(&mut app, 900, 600);
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.transport.clear();
+        snapshot.transport = "";
     });
     let without_transport = draw(&mut app, 900, 600);
     assert_ne!(
@@ -619,7 +619,7 @@ fn resolution_error_and_transport_are_visible_while_resolving() {
     );
 
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.transport = "ICMP".to_string();
+        snapshot.transport = "ICMP";
         snapshot.resolution_error = Some("temporary failure in name resolution".to_string());
     });
     let failed = draw(&mut app, 900, 600);
@@ -642,7 +642,7 @@ fn one_hop_snapshot_ignores_a_thirty_lane_historical_view() {
         snapshot.route_len = 1;
         snapshot.resolved = snapshot.hops[0].addr;
         snapshot.recent_loss_pct = 0.0;
-        snapshot.route_events.clear();
+        snapshot.route_events = Arc::from([]);
     };
 
     let (fixture, mut app) = make_app(mtrg::ui::ThemeChoice::Dark);
@@ -739,12 +739,14 @@ fn route_events_beyond_the_target_are_ignored() {
     let (fixture, mut app) = make_app(mtrg::ui::ThemeChoice::Dark);
     let base = draw(&mut app, 1280, 820);
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.route_events.push(RouteEvent {
+        let mut events = snapshot.route_events.to_vec();
+        events.push(RouteEvent {
             unix_ms: BASE_MS + 500_000,
             ttl: 15,
             old: Some(addr("10.9.0.1")),
             new: Some(addr("10.9.0.2")),
         });
+        snapshot.route_events = events.into();
     });
     let beyond = draw(&mut app, 1280, 820);
     assert_eq!(
@@ -754,12 +756,14 @@ fn route_events_beyond_the_target_are_ignored() {
     );
 
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.route_events.push(RouteEvent {
+        let mut events = snapshot.route_events.to_vec();
+        events.push(RouteEvent {
             unix_ms: BASE_MS + 510_000,
             ttl: 12,
             old: Some(addr("203.0.113.12")),
             new: Some(addr("203.0.113.99")),
         });
+        snapshot.route_events = events.into();
     });
     let inside = draw(&mut app, 1280, 820);
     assert_ne!(
@@ -773,17 +777,19 @@ fn route_events_beyond_the_target_are_ignored() {
 fn starter_route_events_are_not_drawn_and_changes_use_hop_color() {
     let (fixture, mut app) = make_app(mtrg::ui::ThemeChoice::Dark);
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.route_events.clear();
+        snapshot.route_events = Arc::from([]);
     });
     let clean = draw(&mut app, 1280, 820);
 
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.route_events.push(RouteEvent {
+        let mut events = snapshot.route_events.to_vec();
+        events.push(RouteEvent {
             unix_ms: BASE_MS,
             ttl: 3,
             old: None,
             new: Some(addr("10.0.0.3")),
         });
+        snapshot.route_events = events.into();
     });
     let with_starter = draw(&mut app, 1280, 820);
     assert_eq!(
@@ -793,12 +799,14 @@ fn starter_route_events_are_not_drawn_and_changes_use_hop_color() {
     );
 
     edit_snapshot(&fixture, |snapshot| {
-        snapshot.route_events.push(RouteEvent {
+        let mut events = snapshot.route_events.to_vec();
+        events.push(RouteEvent {
             unix_ms: BASE_MS + 480_000,
             ttl: 4,
             old: Some(addr("10.0.0.4")),
             new: Some(addr("10.0.0.44")),
         });
+        snapshot.route_events = events.into();
     });
     let with_change = draw(&mut app, 1280, 820);
     let hop_color = DARK.hop_color(4);
@@ -1446,8 +1454,8 @@ fn optional_render_variants_for_visual_inspection() {
         snapshot.active_hops = 0;
         snapshot.route_len = 0;
         snapshot.hops.clear();
-        snapshot.route_events.clear();
-        snapshot.transport = "ICMP".to_string();
+        snapshot.route_events = Arc::from([]);
+        snapshot.transport = "ICMP";
         snapshot.resolution_error = Some("temporary failure in name resolution".to_string());
     });
     let canvas = draw(&mut app, 900, 600);
@@ -1757,7 +1765,7 @@ fn resolving_state_renders_without_data() {
         guard.snapshot.ticks = 0;
         guard.snapshot.hops.clear();
         guard.snapshot.resolved = None;
-        guard.snapshot.route_events.clear();
+        guard.snapshot.route_events = Arc::from([]);
         guard.snapshot.recent_loss_pct = 0.0;
     }
     fixture.bump();

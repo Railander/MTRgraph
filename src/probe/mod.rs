@@ -1,8 +1,8 @@
 //! Probe transports.
 //!
-//! The transport contract is frozen in [`Probe`]. Linux ping sockets, Windows
-//! `IcmpSendEcho`, and the deterministic demo probe each provide one instance
-//! per worker thread.
+//! The transport contract is frozen in [`Probe`]. Linux ping sockets and
+//! Windows `IcmpSendEcho`/`Icmp6SendEcho2` each provide one instance per
+//! worker thread.
 
 use std::io;
 use std::net::IpAddr;
@@ -19,8 +19,6 @@ pub mod linux;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
 
-pub mod demo;
-
 /// Result classification for one echo probe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProbeStatus {
@@ -33,18 +31,6 @@ pub enum ProbeStatus {
     /// No usable reply before the deadline.
     #[default]
     Timeout,
-}
-
-impl ProbeStatus {
-    /// Short machine-readable label.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Reply => "reply",
-            Self::TimeExceeded => "time-exceeded",
-            Self::Unreachable => "unreachable",
-            Self::Timeout => "timeout",
-        }
-    }
 }
 
 /// Parameters for a single echo probe.
@@ -102,7 +88,7 @@ pub trait Probe: Send {
     /// Send one echo request and wait at most `request.timeout`.
     fn probe(&mut self, request: ProbeRequest) -> ProbeOutcome;
 
-    /// Stable transport name for headers and history metadata.
+    /// Stable transport name for headers and UI status.
     fn name(&self) -> &'static str;
 }
 

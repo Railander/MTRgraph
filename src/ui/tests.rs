@@ -2337,7 +2337,7 @@ fn perf_source(width: u32) -> PerfSource {
     let mut snapshot = Snapshot::empty();
     snapshot.target = "perf.example".to_string();
     snapshot.resolved = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)));
-    snapshot.transport = "ICMP".to_string();
+    snapshot.transport = "ICMP";
     snapshot.state = RunState::Live;
     snapshot.interval_ms = 1_000;
     snapshot.max_hops = 30;

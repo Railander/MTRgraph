@@ -54,11 +54,21 @@ impl IpVersion {
 
     /// Parse a CLI or config value (case-insensitive).
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "ipv4" | "v4" | "4" => Some(Self::V4),
-            "ipv6" | "v6" | "6" => Some(Self::V6),
-            _ => None,
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("ipv4")
+            || trimmed.eq_ignore_ascii_case("v4")
+            || trimmed == "4"
+        {
+            Some(Self::V4)
+        } else if trimmed.eq_ignore_ascii_case("ipv6")
+            || trimmed.eq_ignore_ascii_case("v6")
+            || trimmed == "6"
+        {
+            Some(Self::V6)
+        } else {
+            None
         }
     }
 }
@@ -137,11 +147,39 @@ pub const MIN_WINDOW_WIDTH: u32 = 900;
 /// Minimum supported window height.
 pub const MIN_WINDOW_HEIGHT: u32 = 600;
 
-/// UI frame pacing target (about 30 Hz).
-pub const UI_FRAME_MS: u64 = 33;
-
 /// Longest target string accepted by the CLI and file format (ASCII bytes).
 pub const MAX_TARGET_LEN: usize = 253;
+
+/// Validate a sampling interval against `MIN_INTERVAL_MS..=MAX_INTERVAL_MS`.
+pub fn validate_interval_ms(interval_ms: u64) -> Result<(), String> {
+    if (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&interval_ms) {
+        Ok(())
+    } else {
+        Err(format!(
+            "interval must be in {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} ms"
+        ))
+    }
+}
+
+/// Validate an ICMP echo payload size against `MIN_PACKET_SIZE..=MAX_PACKET_SIZE`.
+pub fn validate_packet_size(packet_size: u16) -> Result<(), String> {
+    if (MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&packet_size) {
+        Ok(())
+    } else {
+        Err(format!(
+            "packet size must be in {MIN_PACKET_SIZE}..={MAX_PACKET_SIZE} bytes"
+        ))
+    }
+}
+
+/// Validate a 6-bit DSCP value against `0..=MAX_DSCP`.
+pub fn validate_dscp(dscp: u8) -> Result<(), String> {
+    if dscp <= MAX_DSCP {
+        Ok(())
+    } else {
+        Err(format!("DSCP must be in 0..={MAX_DSCP}"))
+    }
+}
 
 /// Runtime configuration of one monitor.
 ///
@@ -183,6 +221,29 @@ impl MonitorConfig {
     /// changes that have not been written back to the config.
     pub fn effective_timeout_ms(&self) -> u64 {
         effective_timeout_ms(self.timeout_ms, self.interval_ms)
+    }
+
+    /// Validate all numeric bounds on this configuration before starting a monitor.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_interval_ms(self.interval_ms)?;
+        if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(format!(
+                "timeout must be in {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS} ms"
+            ));
+        }
+        if !(MIN_MAX_HOPS..=MAX_MAX_HOPS).contains(&self.max_hops) {
+            return Err(format!(
+                "max_hops must be in {MIN_MAX_HOPS}..={MAX_MAX_HOPS}"
+            ));
+        }
+        validate_packet_size(self.packet_size)?;
+        validate_dscp(self.dscp)?;
+        if !(MIN_RETAIN_HOURS..=MAX_RETAIN_HOURS).contains(&self.retain_hours) {
+            return Err(format!(
+                "retain_hours must be in {MIN_RETAIN_HOURS}..={MAX_RETAIN_HOURS}"
+            ));
+        }
+        Ok(())
     }
 }
 

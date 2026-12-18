@@ -31,13 +31,15 @@ pub fn write_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 ///
 /// `u16::MAX` is reserved as the [`crate::model::NO_REPLY`] sentinel, so a
 /// real RTT never uses it.
+#[inline]
 pub fn u16_tenths(duration: Duration) -> u16 {
-    let max = u128::from(u16::MAX - 1);
-    duration
-        .as_micros()
-        .saturating_add(50)
-        .div_euclid(100)
-        .min(max) as u16
+    const MAX_TENTHS: u32 = (u16::MAX - 1) as u32;
+    let secs = duration.as_secs();
+    if secs >= 7 {
+        return MAX_TENTHS as u16;
+    }
+    let micros = (secs as u32) * 1_000_000 + duration.subsec_micros();
+    ((micros + 50) / 100).min(MAX_TENTHS) as u16
 }
 
 /// Whether a character is disallowed in target/host display strings.
@@ -45,6 +47,7 @@ pub fn u16_tenths(duration: Duration) -> u16 {
 /// Rejects terminal controls, Unicode bidi embedding/override/isolate controls,
 /// and line/paragraph separators so untrusted names cannot reorder or forge
 /// output.
+#[inline]
 pub fn is_disallowed_target_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
@@ -57,6 +60,24 @@ pub fn is_disallowed_target_char(ch: char) -> bool {
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
         )
+}
+
+/// Sanitize untrusted text onto a single bounded UTF-8 line, replacing control
+/// and bidi characters with `?`.
+pub fn sanitize_one_line(text: &str, max_bytes: usize) -> String {
+    let mut clean = String::with_capacity(text.len().min(max_bytes));
+    for character in text.chars() {
+        let mapped = if is_disallowed_target_char(character) {
+            '?'
+        } else {
+            character
+        };
+        if clean.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        clean.push(mapped);
+    }
+    clean
 }
 
 #[cfg(test)]
