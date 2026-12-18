@@ -84,8 +84,6 @@ pub struct Theme {
     pub loss: u32,
     /// Recording stopped and other warning banners.
     pub warning: u32,
-    /// Healthy status text.
-    pub success: u32,
     /// Route-change marker and badge.
     pub route: u32,
     /// Target lane line and label.
@@ -110,11 +108,6 @@ impl Theme {
         let index = usize::from(ttl.saturating_sub(1)) % self.hop_colors.len();
         self.hop_colors[index]
     }
-
-    /// Alias for [`Self::muted`].
-    pub const fn dim_text(&self) -> u32 {
-        self.muted
-    }
 }
 
 /// Dark theme palette (cool-slate neutrals).
@@ -128,7 +121,6 @@ pub const DARK: Theme = Theme {
     accent: 0x0058_A6FF,
     loss: 0x00F8_5149,
     warning: 0x00D2_9922,
-    success: 0x003F_B950,
     route: 0x00E3_B341,
     target: 0x0039_C5CF,
     target_bg: 0x0011_2A30,
@@ -163,7 +155,6 @@ pub const LIGHT: Theme = Theme {
     accent: 0x0009_69DA,
     loss: 0x00CF_222E,
     warning: 0x009A_6700,
-    success: 0x001A_7F37,
     route: 0x009A_6700,
     target: 0x000E_7490,
     target_bg: 0x00E6_F5F7,
@@ -192,14 +183,8 @@ pub const LIGHT: Theme = Theme {
 /// All values are physical pixels; the UI never uses fractional scaling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
-    /// Header height (title line plus one control row).
+    /// Header height (control bar).
     pub header_h: i32,
-    /// Footer height.
-    pub footer_h: i32,
-    /// Left hop-label gutter width.
-    pub gutter_w: i32,
-    /// Statistics panel width.
-    pub stats_w: i32,
     /// Time-axis height below the graph.
     pub axis_h: i32,
     /// General outer margin.
@@ -210,18 +195,12 @@ pub struct Metrics {
     pub button_h: i32,
     /// Gap between controls.
     pub button_gap: i32,
-    /// Horizontal button padding.
-    pub button_pad_x: i32,
     /// Statistics header row height.
     pub table_header_h: i32,
     /// Statistics data row height.
     pub table_row_h: i32,
     /// Minimum graph band height before vertical scrolling.
     pub min_band_h: i32,
-    /// Width of the shared Y-scale label strip inside the graph.
-    pub y_axis_w: i32,
-    /// Help overlay line spacing.
-    pub help_line_h: i32,
 }
 
 impl Metrics {
@@ -230,20 +209,14 @@ impl Metrics {
         let s: i32 = if scale == 2 { 2 } else { 1 };
         Self {
             header_h: 40 * s,
-            footer_h: 40 * s,
-            gutter_w: 200 * s,
-            stats_w: 500 * s,
             axis_h: 24 * s,
             margin: 8 * s,
             padding: 4 * s,
             button_h: 30 * s,
             button_gap: 6 * s,
-            button_pad_x: 10 * s,
             table_header_h: 24 * s,
             table_row_h: 48 * s,
             min_band_h: 12 * s,
-            y_axis_w: 38 * s,
-            help_line_h: 15 * s,
         }
     }
 
@@ -272,30 +245,20 @@ impl Metrics {
         let padding = scale_pct(4, z);
         let button_h = max_i32(scale_pct(30, z), line_h + 10 * fs);
         let header_h = max_i32(scale_pct(40, z), button_h + 8 * fs);
-        let footer_h = max_i32(scale_pct(40, z), 2 * line_h + 2 * margin);
         let axis_h = max_i32(scale_pct(24, z), line_h + 8 * fs);
         let table_header_h = max_i32(scale_pct(24, z), line_h + 8 * fs);
         let table_row_h = max_i32(scale_pct(48, z), 3 * line_h + 8 * fs);
         let min_band_h = max_i32(scale_pct(12, z), 12 * fs);
-        let adv = crate::ui::font::cell_advance(font_scale) as i32;
-        let y_axis_w = max_i32(4 * adv + 6 * fs, 36 * fs);
-        let help_line_h = max_i32(scale_pct(15, z), line_h + 2 * fs);
         Self {
             header_h,
-            footer_h,
-            gutter_w: scale_pct(200, z),
-            stats_w: scale_pct(500, z),
             axis_h,
             margin,
             padding,
             button_h,
             button_gap: scale_pct(6, z),
-            button_pad_x: scale_pct(8, z),
             table_header_h,
             table_row_h,
             min_band_h,
-            y_axis_w,
-            help_line_h,
         }
     }
 }
@@ -367,7 +330,6 @@ mod tests {
             DARK.grid,
             DARK.route,
             DARK.warning,
-            DARK.success,
             DARK.target,
             DARK.target_bg,
             DARK.row_hover,
@@ -384,7 +346,6 @@ mod tests {
             LIGHT.grid,
             LIGHT.route,
             LIGHT.warning,
-            LIGHT.success,
             LIGHT.target,
             LIGHT.target_bg,
             LIGHT.row_hover,
@@ -394,7 +355,6 @@ mod tests {
         ] {
             assert_eq!(color & 0xFF00_0000, 0);
         }
-        assert_eq!(DARK.dim_text(), DARK.muted);
     }
 
     #[test]
@@ -419,21 +379,17 @@ mod tests {
         let two = Metrics::for_scale(2);
         for (a, b) in [
             (one.header_h, two.header_h),
-            (one.footer_h, two.footer_h),
-            (one.gutter_w, two.gutter_w),
-            (one.stats_w, two.stats_w),
             (one.axis_h, two.axis_h),
             (one.button_h, two.button_h),
             (one.table_row_h, two.table_row_h),
+            (one.table_header_h, two.table_header_h),
+            (one.min_band_h, two.min_band_h),
         ] {
             assert_eq!(b, a * 2);
         }
         assert_eq!(Metrics::for_scale(0), one);
         assert_eq!(Metrics::for_scale(99), one);
         assert_eq!(one.header_h, 40);
-        assert_eq!(one.footer_h, 40);
-        assert_eq!(one.gutter_w, 200);
-        assert_eq!(one.stats_w, 500);
         assert_eq!(one.axis_h, 24);
     }
 

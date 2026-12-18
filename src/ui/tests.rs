@@ -1,4 +1,11 @@
 use super::*;
+use crate::model::{RunState, Snapshot, ViewData};
+use crate::state::{self, SavedTab};
+use crate::ui::canvas::{Canvas, MAX_DIMENSION, MAX_PIXELS, Rect};
+use crate::ui::header::{CONTROL_COUNT, Control, StatusKind};
+use crate::ui::tab_state::{
+    ViewCache, ViewKey, clamp_end, clamp_zoom_to_view, column_aligned_span, snapped_view_end_bounds,
+};
 
 #[test]
 fn long_views_snap_to_pixel_columns_and_short_views_stay_exact() {
@@ -47,7 +54,7 @@ fn reference_layout_has_documented_metrics() {
     assert_eq!(layout.header.height, 40);
     assert_eq!(layout.body.y, 80);
     assert_eq!(layout.body.height, 740);
-    assert!(layout.footer.is_empty());
+    assert_eq!(layout.body.bottom(), 820);
     assert_eq!(layout.graph.x, 0);
     assert_eq!(layout.graph.width, 640);
     assert_eq!(layout.stats.x, 640);
@@ -80,7 +87,6 @@ fn minimum_layout_and_scale_two_remain_usable() {
     assert_eq!(small.buttons.iter().flatten().count(), CONTROL_COUNT);
     assert!(small.graph.y >= small.stats.bottom());
     assert!(small.zoom_graph.y >= small.stats.bottom());
-    assert!(small.footer.is_empty());
     assert_eq!(small.graph.bottom(), 600);
 
     let scaled = Layout::compute(1280, 900, 2, Metrics::for_scale(2), 0.5, 0.5);
@@ -98,7 +104,6 @@ fn minimum_layout_and_scale_two_remain_usable() {
 
     let tiny = Layout::compute(900, 600, 2, Metrics::for_scale(2), 0.5, 0.5);
     assert!(tiny.zoom_graph.y >= tiny.stats.bottom());
-    assert!(tiny.footer.is_empty());
     assert_eq!(tiny.zoom_graph.bottom(), 600);
 }
 
@@ -207,7 +212,6 @@ fn minimum_window_size_is_scale_aware_and_clamps_resizes() {
 fn footer_is_removed_and_reclaimed_by_body() {
     for scale in [1, 2] {
         let layout = Layout::compute(1280, 820, scale, Metrics::for_scale(scale), 0.5, 0.5);
-        assert!(layout.footer.is_empty());
         assert_eq!(layout.body.bottom(), 820);
     }
 }
@@ -2781,7 +2785,7 @@ fn right_click_copies_ip_ptr_asn_with_anchored_fading_popup_and_left_click_selec
     assert_eq!(alpha, 255);
     assert_eq!((popup.x, popup.y), (click_x, click_y));
     assert!(popup.text.contains("192.0.2.1"));
-    let rect = table::copy_popup_rect(&app.layout, app.font_px, popup);
+    let rect = overlays::copy_popup_rect(&app.layout, app.font_px, popup);
     assert!(
         rect.bottom() <= click_y,
         "popup must sit directly above the click point: rect={rect:?}, click_y={click_y}"
@@ -3016,7 +3020,7 @@ fn help_overlay_fits_all_shortcuts_at_reference_sizes_in_both_languages() {
             let mut canvas = Canvas::new(width, height);
             app.handle(UiEvent::Resize { width, height });
             assert!(app.handle(UiEvent::Key { key: Key::F1 }));
-            let (card, close) = table::help_card_and_close(&app.layout, app.font_px, app.lang);
+            let (card, close) = overlays::help_card_and_close(&app.layout, app.font_px, app.lang);
             assert!(
                 card.x >= 0
                     && card.y >= 0
