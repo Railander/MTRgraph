@@ -1,4 +1,4 @@
-.TH MTRG 1 "2026-12-08" "MTRgraph" "User Commands"
+.TH MTRG 1 "2026-12-17" "MTRgraph" "User Commands"
 .SH NAME
 mtrg \- per-hop latency and packet-loss monitor with a software-rendered timeline
 .SH SYNOPSIS
@@ -54,6 +54,12 @@ Disable reverse-DNS (PTR) and origin-ASN DNS lookups.
 .B \-\-headless
 Run without a GUI window and print compact status lines to stdout.
 Requires a \fITARGET\fR or \fB\-\-demo\fR.
+.TP
+.B \-\-stdio\-ui
+Run the software-rendered UI over stdin/stdout (RLE dirty-rectangle frames on
+stdout, newline-delimited ASCII input events on stdin) without X11 or Win32.
+Never reads or writes \fIui\-state.conf\fR. Conflicts with \fB\-\-headless\fR
+and \fB\-\-screenshot\fR.
 .TP
 .BI \-\-duration\-secs " N"
 Exit cleanly after \fIN\fR seconds.

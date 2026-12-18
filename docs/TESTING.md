@@ -18,35 +18,30 @@ only a smoke-test environment, not proof of native Windows behavior.
 
 ## 2. Everyday checks
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo test --test cli_e2e       # binary-level dispatch and headless checks
-cargo build --release --locked
+Use the single verification wrapper:
 
-# dependency and unsafe audits
-cargo tree                       # must print only mtrg
-test ! -e build.rs
-scripts/check-unsafe.sh
+```sh
+./scripts/verify.sh --fast   # inner loop: fmt, Linux clippy, lib tests, unsafe audit
+./scripts/verify.sh          # default: + Windows clippy, all-features tests, cargo tree, shellcheck
+./scripts/verify.sh --ci     # CI parity: + release build, ELF DT_NEEDED, release tests, package list, actionlint
 ```
 
-Expected: zero warnings, all tests pass, `cargo tree` has one line. CI runs
-the same Linux gates plus the Windows cross-build and import-table check; run
-them locally before a release claim.
+Expected: zero warnings, all tests pass, `cargo tree --locked` prints only
+`mtrg`, and no internal docs leak into `cargo package --list`.
 
 ## 3. Network-dependent tests (opt-in)
 
 The default suite is hermetic: it uses the demo transport, synthetic ticks,
-and temporary files. Real ICMP tests are opt-in:
+and temporary files. Real ICMP/ICMPv6 tests are opt-in:
 
 ```sh
 MTRG_NET_TESTS=1 cargo test -- --nocapture net_
 ```
 
-They probe `127.0.0.1` (always answers) and `1.1.1.1` (may be blocked by the
-local network/NAT; the test reports skip rather than failing when the first
-probe times out). Do not add a test that depends on a public host responding.
+They probe IPv4 loopback (`127.0.0.1`), IPv6 loopback (`::1`, skipped if IPv6
+is unavailable), and TTL=1 toward `1.1.1.1` (reports skip rather than failing
+if local network policy drops TTL expiry). Do not add a test that depends on a
+public host responding.
 
 ## 4. Headless smoke tests
 
@@ -126,7 +121,7 @@ test ! -e "$XDG_CONFIG_HOME/mtrg/ui-state.conf"
 # A normal live run writes the file on exit; use a host the local machine can
 # reach without public DNS, then launch normally to confirm tab restoration.
 ./target/release/mtrg 127.0.0.1 --exit-after-ms 1500
-grep -E '^(theme|lang|font_px|zoom_pct|window_w|window_h|timeframe_ms|tab|tab_selected|tab_interval|tab_mtr)=' \
+grep -E '^(theme|ip_version|lang|font_px|zoom_pct|window_w|window_h|timeframe_ms|tab|tab_selected|tab_interval|tab_packet_size|tab_dscp|tab_mtr)=' \
     "$XDG_CONFIG_HOME/mtrg/ui-state.conf"
 ./target/release/mtrg --exit-after-ms 1500   # restores the 127.0.0.1 tab
 rm -rf "$XDG_CONFIG_HOME"
@@ -240,17 +235,19 @@ desktop interaction are verified directly on native Windows.
 
 | Suite | Location | Covers |
 |---|---|---|
-| Timeline | `src/timeline.rs`, `tests/timeline.rs` | packed-ring eviction, active mask, 7-day aggregation, capacity at 1 s/250 ms/100 ms (including worst-case >= 24 h at 64 hops/100 ms), bucket math, focus window stats |
-| Stats | `src/stats.rs` | loss, min/max/avg/stddev/jitter, empty/one-sample series |
-| ICMP parsing | `src/probe/*` (test modules) | echo/reply/time-exceeded/unreachable (IPv4 & IPv6), truncated/wrong id/seq/token, fuzz loop |
-| CLI | `src/cli.rs` | every flag, conflicts, bounds, host validation, no-target launcher rules |
-| CLI end-to-end | `tests/cli_e2e.rs` | binary exit codes/text, headless demo, headless leaves no state, no-target usage errors, closed stdout pipe |
-| State | `src/state.rs`, `src/ui/tests.rs` | ui-state.conf round-trip, window/settings/tab restore, per-tab hop selection (index/cleared/default), deferred-route selection, per-tab sampling intervals, packet size, DSCP, per-tab MTR view, tab reorder order/active index, legacy global MTR fallback, caps, invalid values/hosts, temp-file replace, reset-to-defaults, no measured data written |
-| Time | `src/timefmt.rs` | leap years, UTC/local, backward clock, formatting |
-| Render | `src/ui/*`, `tests/render.rs` | 1280×820 frames at scale 1 and 2, 900×640 at scale 1, 1280×900 at scale 2, empty launcher/host entry, tab add/switch/reorder/close, `W` close hotkey, restored settings/tabs/window size, reset-to-defaults, dimmed settings/help overlays, compact help note box with version, collapsible zoom/focus pane, right-click IP/PTR/ASN copy with highlight halo and anchored fading pop-up, MTR full-window table with separate IP/PTR/ASN columns and ECMP grouping, per-tab MTR switching, divider/crosshair precedence, matching vertical/horizontal crosshair guides, input blur, settings click-away, Enter host-focus, always-visible zoom Reset, reset/timeframe hotkeys, arrow-key hop focus with scrolling, interval/size/DSCP stepping, parallel stop, colors, loss fills, table alignment, resize/key storms |
-| Demo engine | `src/engine.rs` | deterministic ticks, route change, multipath primary/alternate handling, loss bursts, memory-only operation |
-| Network | `tests/net_linux.rs` | loopback ICMP, TTL behavior, permissions error path |
-| Perf | `tests/perf_core.rs`, `src/ui/tests.rs` + `tests/render.rs` (ignored render tests) | 30-hop/7-day frame p95 at 1x and 2x text in dark and light themes, 12-hop smoke frame, 30/64-lane frame, 7-day aggregation (30/64 hops), column-aligned pan reuse at 1600 and 602 pixels, late-window aggregation, packed-ring capacity at 1 s/250 ms/100 ms (release-only, generous) |
+| Timeline | `src/timeline/*`, `tests/timeline.rs` | packed-ring eviction, active mask, 7-day aggregation, capacity at 1 s/250 ms/100 ms (≥ 24 h at 64 hops/100 ms), bucket math, focus window stats |
+| Stats | `src/stats.rs` | loss, min/max/avg/stddev/jitter, O(1) recent-loss ring, empty/one-sample series |
+| ICMP parsing | `src/probe/{linux_wire,windows_status}.rs` | echo/reply/time-exceeded/unreachable (IPv4 & IPv6), truncated/wrong id/seq/token, status mapping, fuzz loop |
+| Resolve / ASN | `src/resolve/*` | dual-stack resolution, `AsyncIpCache`, IPv4/IPv6 Team Cymru TXT parsing & non-global filtering |
+| CLI | `src/cli/*` | every flag (`--stdio-ui`, `--headless`, etc.), conflicts, bounds, ASCII/IPv4/IPv6 target validation |
+| CLI & stdio-ui E2E | `tests/cli_e2e.rs` | binary exit codes/text, headless demo, closed stdout pipe, `--stdio-ui` RLE/title/close wire protocol contract |
+| State | `src/state/*`, `src/ui/tests/state_persistence.rs` | `ui-state.conf` round-trip, window/settings/tab restore, per-tab selection/interval/size/DSCP/MTR, tab order, caps, atomic replace, no measured data written |
+| Time | `src/timefmt.rs`, `tests/platform_sys.rs` | leap years, UTC/local, backward clock, formatting |
+| Platform common & stdio | `src/platform/{common,stdio_ui}.rs` | title sanitization, dirty-rect bounds, RLE codec, bounded stdin parser, X11/Win32 key & time decoders |
+| UI & Render | `src/ui/tests/*`, `src/ui/{graph,table}/tests.rs`, `tests/render.rs` | 1280×820 (1×/2×), 900×640 (1× min), 1280×900 (2× min), launcher, caret & numeric pill editing, tabs (drag/middle-click/W/parallel stop), settings/help overlays, collapsible zoom/focus pane, IPv6 + FOCUS badge, right-click copy popup, split & full MTR tables + scrollbar, hover snap & redraw skip, `CursorShape`, `MouseLeave`, event storms |
+| Engine | `src/engine/tests.rs`, `tests/engine.rs` | deterministic demo ticks, route discovery, ECMP hysteresis, loss bursts, memory-only operation |
+| Network | `tests/net_linux.rs` | IPv4 & IPv6 loopback ICMP, TTL=1 behavior, permissions error path (`MTRG_NET_TESTS=1`) |
+| Perf | `tests/perf_core.rs`, `src/ui/tests/perf.rs`, `tests/render.rs` | 30-hop/7d frame p95 (1×/2×), 12-hop dark/light, 30/64 active all-hops lanes, 7d aggregation (30/64 hops), pan reuse (1600/602 px), packed-ring capacity (release-only) |
 
 `MTRG_NET_TESTS` gates only the network tests. Everything else must run in a
 container with no external network.
@@ -305,10 +302,9 @@ active, and compare voluntary context switches:
     --duration-secs 20 --no-rdns --interval-ms 1000 --max-hops 30
 ```
 
-The engine waits on condition variables, so a 20 s run should stay near the
-per-tick worker/collector wakes (about 2,000 voluntary switches at 1 s, down
-from the old 50 ms polling's ~6,000). The unresolved-target 200 ms poll is the
-only remaining engine poll.
+The engine and DNS resolver use condition-variable notifications, so a 20 s run
+stays near the per-tick worker/collector wakes (about 2,000 voluntary switches
+at 1 s, down from the old 50 ms polling's ~6,000).
 
 Record the numbers in the PR/commit message when a change touches the engine,
 renderer, or storage. A regression beyond a budget needs either a fix or an

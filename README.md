@@ -78,13 +78,16 @@ mtrg --demo                                               # Deterministic 12-hop
 | `T` | Toggle dark / light theme |
 | `+` / `-` | Step the active tab's sampling interval |
 | `↑` / `↓` | Move selected hop in the table and focus its graph |
+| `Tab` | Cycle to the next hop in the statistics table |
+| `←` / `→` | Pan timeline left / right (or move the caret while editing the host field) |
+| `Home` / `End` | Jump to the start or end of the host field while editing |
 | `Enter` | Focus the new-host field, or start monitoring when focused |
-| `Ctrl+A` | Select all text in the host field |
+| `Ctrl+A` | Select all text in the active input field |
 | `Ctrl+C` / `Ctrl+X` | Copy or cut selected text (`Ctrl+C` escapes out of the host field when nothing is selected) |
 | `Ctrl+V` | Paste from clipboard into the active input field (or auto-focused launcher host field) |
 | `W` | Close the current tab |
 | `F1` | Toggle help overlay |
-| `Esc` | Clear the host field when focused, dismiss overlays, or close window |
+| `Esc` | Cancel/clear the active input field, dismiss overlays, or close window |
 
 ### Mouse
 
@@ -99,6 +102,7 @@ mtrg --demo                                               # Deterministic 12-hop
 | **Packet size & DSCP pills** | Click to type or scroll the mouse wheel over `[16 B]` / `[DSCP 0]` left of the interval arrows |
 | **Drag pane dividers** | Resize graph/table splits (intersection drags both axes at once) |
 | **Drag tab** | Reorder tabs in the strip |
+| **Middle-click tab** | Close the clicked tab |
 | **MTR button** | Toggle full-window classic MTR table for the active tab |
 | **Sliders icon** | Open settings (font size `8–32 px`, UI scale, dark/light theme, IP protocol `Auto/IPv4/IPv6`, language, restore defaults) |
 
@@ -117,6 +121,7 @@ mtrg --demo                                               # Deterministic 12-hop
 | `--retain-hours <1..168>` | In-memory scrollback retention in hours (default `168` / 7 days) |
 | `--no-rdns` | Disable reverse-DNS (PTR) and origin-ASN lookups |
 | `--headless` | Run without a GUI window and print compact status lines to stdout |
+| `--stdio-ui` | Stream the software-rendered UI over stdin/stdout (no X11/Win32; skips `ui-state.conf`) |
 | `--duration-secs <N>` | Exit cleanly after `N` seconds |
 | `--demo` | Run a deterministic synthetic 12-hop session |
 | `--theme <dark\|light>` | UI theme (default: saved setting, else `dark`, or `light` with `default-light`) |
@@ -124,7 +129,8 @@ mtrg --demo                                               # Deterministic 12-hop
 | `--ui-scale <1\|2>` | Integer UI scale (default: saved setting, else `1`) |
 | `--screenshot <PATH>` | Render one binary P6 PPM frame after `--exit-after-ms` and exit (create-new) |
 | `--exit-after-ms <N>` | GUI auto-exit / screenshot deadline in ms (default `1500` with `--screenshot`) |
-| `--help`, `--version` | Print usage or version and exit |
+| `-h`, `--help` | Print usage and exit |
+| `-V`, `--version` | Print version and exit |
 
 **Exit codes:** `0` clean completion · `1` runtime error · `2` usage or validation error.
 
@@ -192,7 +198,7 @@ Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` a
 
 | File | When created | Contents |
 |---|---|---|
-| `ui-state.conf` | Normal interactive GUI runs only | UI preferences, window size, and open tab hostnames/intervals/MTR view (`%APPDATA%\MTRgraph\ui-state.conf` on Windows; `$XDG_CONFIG_HOME/mtrg/ui-state.conf` or `~/.config/mtrg/ui-state.conf` on Linux). **Never** contains ticks, RTTs, loss, or routes. Skipped in `--demo`, `--screenshot`, and `--headless`. Delete to reset. |
+| `ui-state.conf` | Normal interactive GUI runs only | UI preferences, window size, and open tab hostnames/intervals/MTR view (`%APPDATA%\MTRgraph\ui-state.conf` on Windows; `$XDG_CONFIG_HOME/mtrg/ui-state.conf` or `~/.config/mtrg/ui-state.conf` on Linux). **Never** contains ticks, RTTs, loss, or routes. Skipped in `--demo`, `--screenshot`, `--stdio-ui`, and `--headless`. Delete to reset. |
 | `<path>.ppm` | Only with explicit `--screenshot <path>` | Single P6 PPM frame. Opened with `create_new` (never overwrites). |
 
 ---
@@ -218,12 +224,8 @@ Each retained tick uses `16 + 2 × max_hops` bytes (`76 B` at 30 hops, `144 B` a
 ## Development & Documentation
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-cargo test --all-features
-scripts/check-unsafe.sh
-cargo tree --locked          # must list only mtrg
+./scripts/verify.sh          # fmt, clippy (Linux + Windows), tests, unsafe audit, cargo tree, shellcheck
+./scripts/verify.sh --ci     # full CI-parity checks including release build & tests
 ```
 
 | Document | Contents |

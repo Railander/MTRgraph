@@ -246,8 +246,8 @@ desktop session.
   Embedded fonts/constants carry provenance and licenses in `assets/`/`NOTICE`.
   Stable Rust only; no nightly features or unstable APIs.
 - **One binary, up to eight independent tabs.** One process, one monitor per
-  GUI tab, no shared monitoring state; the cap is a safety bound. Headless and
-  replay run one target/session. No daemon, database, service, or lock files.
+  GUI tab, no shared monitoring state; the cap is a safety bound. Headless runs
+  one target per invocation. No daemon, database, service, or lock files.
 - **ICMP only.** Echo requests plus DNS/PTR/ASN lookups; no TCP/UDP probes,
   capture, ARP scanning, SNMP, or speed tests. Windows uses the OS ICMP helper;
   Linux uses unprivileged ping sockets. Neither uses raw sockets.
@@ -385,29 +385,30 @@ relevant checks to pass with raw output reported, never summary-only claims.
 
 ## 14. Non-goals (v1)
 
-- IPv6, ICMP extensions, MPLS, AS-path or geo-IP enrichment.
+- ICMP extensions, MPLS, AS-path, or geo-IP enrichment.
 - TCP/UDP/HTTP probes, speed tests, jitter buffers, DNS monitoring, SNMP.
 - Alerting, system tray, background service, autostart.
-- Packet capture, payload inspection, PCAP files.
-- Installer, code signing, auto-update, cloud sync, mobile/web UI.
+- Packet capture, payload inspection, PCAP files, or disk-backed probe history.
+- Installer, code signing, auto-update, cloud sync, standalone mobile/web app.
 - Plugins, scripting, configuration database.
-- macOS, BSD, 32-bit Windows, or ARM builds (the design should not preclude
-  them).
+- macOS, BSD, 32-bit Windows, or ARM Windows builds (the design should not
+  preclude them).
 
 ## 15. Success criteria
 
 A release is successful when:
 
 1. On Windows, a non-admin user double-clicks the executable, sees the empty
-   launcher without a console flash, types a hostname/IPv4, presses Enter, and
-   sees a live per-hop graph within two seconds. Eight independent tabs work,
-   and a 7-day/1-second session stays within budget. No monitoring file or
-   screenshot is created unless requested; settings/tab state is the only
-   automatic output.
+   launcher without a console flash, types a hostname, IPv4, or IPv6 address,
+   presses Enter, and sees a live per-hop graph within two seconds. Eight
+   independent tabs work, and a 7-day/1-second session stays within budget. No
+   monitoring file or screenshot is created unless requested; settings/tab state
+   is the only automatic output.
 2. On Linux, the same binary (rebuilt natively) does the same under X11, and
-   `--headless` works with no display.
-3. A file recorded with explicit `--history` reopens later with the same loss
-   window at the same timestamp, and graph and table agree.
+   `--headless` and `--stdio-ui` work with no display or X11 library.
+3. In-memory scrollback, zoom brushing (`ZOOM` / `FOCUS`), and hover inspection
+   keep graph and statistics table in exact agreement across the full retained
+   window.
 4. The tool never requires elevation, installs nothing, phones home, and keeps
    an empty dependency graph.
 5. All quality gates and platform smoke tests pass inside the budgets in
@@ -417,13 +418,12 @@ A release is successful when:
 
 - A combined multi-host overview that overlays data from several tabs.
 - More than eight tabs (the v1 cap is a safety bound).
-- IME/non-ASCII host entry and window drag-and-drop for `.mtrg` files.
+- IME/non-ASCII host entry and window drag-and-drop.
 - Disk-backed scrollback beyond the in-memory window.
-- IPv6 via the platform ICMPv6 facilities.
 - Alert rules with desktop notifications and threshold markers.
 - TCP SYN / UDP probes for paths that filter ICMP.
 - Signed Windows builds, version-info resource, and an installer.
-- PNG/SVG snapshots and session merging.
+- PNG/SVG snapshots.
 
 Any of these must preserve the constraints above: zero crates, no elevation,
 bounded resources, and an auditable unsafe surface.

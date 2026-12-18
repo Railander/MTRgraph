@@ -4,9 +4,8 @@
 *.exe
 *.pdb
 
-# Generated data, recordings, and test artifacts
+# Generated screenshots, local state, and test artifacts
 *.ppm
-*.mtrg
 ui-state.conf
 test-artifacts/
 /wine-prefix/

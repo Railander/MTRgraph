@@ -14,6 +14,7 @@ review checklist item where practical.
 | Win32 / X11 API surface | trusted OS | validated pointers/lengths, owned buffers, `#[repr(C)]` types |
 | Kernel ICMP sockets | trusted OS | no raw sockets, no elevation, capability-free |
 | UI state file | automatic, user-owned | fixed roaming-config path; 64 KiB and eight-tab caps; hosts revalidated; no measurements; temp-file replace |
+| `--stdio-ui` stdin stream | host bridge | bounded 256-byte line reader, strict token validation, bounded input queue (256), never reads/writes `ui-state.conf` |
 
 Out of scope: compromised kernel, admin/root attacker, physical access,
 malicious Rust toolchain, and ICMP being used to attack someone else (the
@@ -131,8 +132,8 @@ Windows path:
 - No shell, no `Command`, no temp executables, no environment dumping.
 - The process reads no configuration files other than its own `ui-state.conf`
   and requires no secrets. It writes the settings/tab state file on normal GUI
-  runs, plus an explicitly chosen screenshot. Headless, demo, and screenshot
-  runs never touch `ui-state.conf`.
+  runs, plus an explicitly chosen screenshot. Headless, `--stdio-ui`, demo, and
+  screenshot runs never touch `ui-state.conf`.
 - Explicit screenshot paths are honored only for the user's own invocation;
   files inherit the user's permissions. The automatic state file lives under the
   roaming per-user configuration directory and contains only interface settings,
@@ -166,12 +167,15 @@ Windows path:
 - Linux `ldd` must not list libX11; GUI mode loads it with `dlopen` and
   headless mode never touches it.
 - CI (`.github/workflows/ci.yml`) runs the documented gates: format, clippy,
-  tests, release build, the unsafe audit, `cargo tree` and `build.rs` checks on
-  Linux, plus the clippy/build and import-table checks for the Windows GNU
-  cross-build. CI jobs use read-only repository permissions and no secrets.
-  Tag pushes (`v*`) trigger `.github/workflows/release.yml`, which reruns the
-  same gates before publishing the portable Windows `.exe` assets and
-  `SHA256SUMS.txt` using the job-scoped `GITHUB_TOKEN` (`contents: write`).
+  tests (debug and release), release build with Linux `DT_NEEDED` check, the
+  unsafe audit, `shellcheck`, `cargo tree`, `cargo package --list`, and
+  `build.rs` checks on Linux, plus the clippy/build and import-table checks for
+  the Windows GNU cross-build. CI jobs use read-only repository permissions and
+  no secrets. Tag pushes (`v*`) trigger `.github/workflows/release.yml`, which
+  reruns the gates before publishing GitHub Release assets (`MTRgraph-windows-x86_64.exe`,
+  `MTRgraph-linux-x86_64.tar.gz`, `.deb`, `.rpm`, `SHA256SUMS.txt`), `crates.io`
+  via OIDC, signed GitHub Pages APT/RPM repositories, AUR, and the Homebrew tap
+  (using pinned ED25519 SSH host keys).
 
 ## 8. Review checklist (every PR touching OS/file/UI code)
 
@@ -207,8 +211,8 @@ Windows path:
   disables both. Each monitor has one bounded PTR worker and one bounded ASN
   worker; a hostile resolver can stall names but not grow threads, and
   monitoring/UI continue. Private, loopback, link-local, CGNAT, documentation,
-  benchmark, multicast, and reserved IPv4 responders are never sent to Team
-  Cymru; monitoring and PTR lookups still cover those hops.
+  benchmark, multicast, ULA, and reserved IPv4/IPv6 responders are never sent to
+  Team Cymru; monitoring and PTR lookups still cover those hops.
 - Multiple tabs multiply resource use: each host can hold up to 128 MiB of
   packed tick data (at 1 s, 7 days takes ~44 MiB at 30 hops or ~83 MiB at 64
   hops; worst-case 64 hops at 100 ms caps at 128 MiB per tab). Eight is the hard
