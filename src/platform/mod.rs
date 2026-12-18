@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use crate::timefmt::CivilTime;
 use crate::ui::UiApp;
 
+pub(crate) mod common;
 pub mod stdio_ui;
 pub mod sys;
 

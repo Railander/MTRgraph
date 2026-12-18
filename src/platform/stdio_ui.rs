@@ -13,9 +13,9 @@
 //! - `D <x> <y> <btn>` — mouse down (`0` = Left, `1` = Middle, `2` = Right)
 //! - `U <x> <y> <btn>` — mouse up
 //! - `W <x> <y> <delta>` — scroll wheel (signed delta)
-//! - `K <name>` — key (`Esc`, `Space`, `Left`, `Right`, `Up`, `Down`, `F1`,
-//!   `Plus`, `Minus`, `Enter`, `Tab`, `Backspace`, `Delete`, `Copy`, `Cut`,
-//!   `SelectAll`, or `C:<single-char>`)
+//! - `K <name>` — key (`Esc`, `Space`, `Left`, `Right`, `Up`, `Down`, `Home`,
+//!   `End`, `F1`, `Plus`, `Minus`, `Enter`, `Tab`, `Backspace`, `Delete`,
+//!   `Copy`, `Cut`, `SelectAll`, or `C:<single-char>`)
 //! - `F <0|1>` — window focus
 //! - `Q` — close
 //!
@@ -29,12 +29,13 @@
 //! - `3` (Clipboard): UTF-8 text copied to clipboard.
 //! - `4` (Close): empty payload; the UI requested window closure.
 
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::platform::common::{ANIM_TICK_MS, LIVE_TICK_MS, copy_rect_pixels, dirty_bounds};
 use crate::platform::sys;
 use crate::ui::canvas::{Canvas, MAX_DIMENSION};
 use crate::ui::{Key, MouseButton, UiApp, UiEvent, WindowCommand};
@@ -46,8 +47,8 @@ const FRAME_KIND_CLOSE: u8 = 4;
 
 const MAX_INPUT_LINE_BYTES: usize = 256;
 const INPUT_QUEUE_CAP: usize = 256;
-const ACTIVE_TICK: Duration = Duration::from_millis(16);
-const IDLE_TICK: Duration = Duration::from_millis(33);
+const ACTIVE_TICK: Duration = Duration::from_millis(ANIM_TICK_MS as u64);
+const IDLE_TICK: Duration = Duration::from_millis(LIVE_TICK_MS as u64);
 
 /// Run the platform-neutral [`UiApp`] over stdin/stdout until closed.
 pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
@@ -75,6 +76,8 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
     let mut payload_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut dirty = true;
     let mut last_activity = Instant::now();
+    let mut close_sent = false;
+    let mut published_minimum = min_size;
 
     if let Some(title) = app.take_title_update() {
         if write_frame(&mut writer, FRAME_KIND_TITLE, title.as_bytes()).is_err() {
@@ -85,26 +88,50 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
     while !stop.load(Ordering::Relaxed) && !app.wants_quit() {
         let wait = if dirty || app.needs_redraw() {
             Duration::ZERO
-        } else if last_activity.elapsed() < Duration::from_secs(2) {
+        } else if app.has_active_animation() || last_activity.elapsed() < Duration::from_secs(2) {
             ACTIVE_TICK
         } else {
             IDLE_TICK
         };
 
         match rx.recv_timeout(wait) {
-            Ok(event) => {
+            Ok(first) => {
                 last_activity = Instant::now();
-                apply_event(&mut app, &mut canvas, event, &mut dirty);
-                // Drain burst pointer/wheel events in one frame to avoid queue lag.
+                // Drain burst pointer/resize events in one frame while coalescing
+                // redundant MouseMove / Resize events to eliminate input lag.
+                let mut pending_move: Option<(i32, i32)> = None;
+                let mut pending_resize: Option<(u32, u32)> = None;
+                dispatch_or_coalesce(
+                    &mut app,
+                    &mut canvas,
+                    first,
+                    &mut pending_move,
+                    &mut pending_resize,
+                    &mut dirty,
+                );
                 for _ in 0..128 {
-                    match rx.try_recv() {
-                        Ok(next) => apply_event(&mut app, &mut canvas, next, &mut dirty),
-                        Err(_) => break,
-                    }
                     if app.wants_quit() {
                         break;
                     }
+                    match rx.try_recv() {
+                        Ok(next) => dispatch_or_coalesce(
+                            &mut app,
+                            &mut canvas,
+                            next,
+                            &mut pending_move,
+                            &mut pending_resize,
+                            &mut dirty,
+                        ),
+                        Err(_) => break,
+                    }
                 }
+                flush_coalesced(
+                    &mut app,
+                    &mut canvas,
+                    &mut pending_move,
+                    &mut pending_resize,
+                    &mut dirty,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -131,6 +158,7 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
             match cmd {
                 WindowCommand::Close => {
                     let _ = write_frame(&mut writer, FRAME_KIND_CLOSE, &[]);
+                    close_sent = true;
                     break;
                 }
                 WindowCommand::ResetSize(w, h) => {
@@ -148,6 +176,21 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
             }
         }
 
+        let current_minimum = app.minimum_window_size();
+        if current_minimum != published_minimum {
+            published_minimum = current_minimum;
+            let nw = canvas.width().max(current_minimum.0).min(MAX_DIMENSION);
+            let nh = canvas.height().max(current_minimum.1).min(MAX_DIMENSION);
+            if (nw, nh) != (canvas.width(), canvas.height()) {
+                canvas.resize(nw, nh);
+                let _ = app.handle(UiEvent::Resize {
+                    width: nw,
+                    height: nh,
+                });
+                dirty = true;
+            }
+        }
+
         if let Some(title) = app.take_title_update() {
             if write_frame(&mut writer, FRAME_KIND_TITLE, title.as_bytes()).is_err() {
                 break;
@@ -160,7 +203,8 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
             let h = canvas.height();
             let pixels = canvas.pixels();
 
-            let rect = if prev_size != (w, h) || prev_pixels.len() != pixels.len() {
+            let full_frame = prev_size != (w, h) || prev_pixels.len() != pixels.len();
+            let rect = if full_frame {
                 Some((0, 0, w, h))
             } else {
                 dirty_bounds(&prev_pixels, pixels, w, h)
@@ -171,9 +215,13 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
                 if write_frame(&mut writer, FRAME_KIND_PIXELS, &payload_buf).is_err() {
                     break;
                 }
-                prev_pixels.clear();
-                prev_pixels.extend_from_slice(pixels);
-                prev_size = (w, h);
+                if full_frame {
+                    prev_pixels.clear();
+                    prev_pixels.extend_from_slice(pixels);
+                    prev_size = (w, h);
+                } else {
+                    copy_rect_pixels(&mut prev_pixels, pixels, w, dirty_rect);
+                }
             }
 
             app.after_draw(&canvas);
@@ -183,8 +231,47 @@ pub fn run(mut app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         }
     }
 
-    let _ = write_frame(&mut writer, FRAME_KIND_CLOSE, &[]);
+    if !close_sent {
+        let _ = write_frame(&mut writer, FRAME_KIND_CLOSE, &[]);
+    }
     Ok(app)
+}
+
+fn dispatch_or_coalesce(
+    app: &mut UiApp,
+    canvas: &mut Canvas,
+    event: UiEvent,
+    pending_move: &mut Option<(i32, i32)>,
+    pending_resize: &mut Option<(u32, u32)>,
+    dirty: &mut bool,
+) {
+    match event {
+        UiEvent::MouseMove { x, y } => {
+            *pending_move = Some((x, y));
+        }
+        UiEvent::Resize { width, height } => {
+            *pending_resize = Some((width, height));
+        }
+        other => {
+            flush_coalesced(app, canvas, pending_move, pending_resize, dirty);
+            apply_event(app, canvas, other, dirty);
+        }
+    }
+}
+
+fn flush_coalesced(
+    app: &mut UiApp,
+    canvas: &mut Canvas,
+    pending_move: &mut Option<(i32, i32)>,
+    pending_resize: &mut Option<(u32, u32)>,
+    dirty: &mut bool,
+) {
+    if let Some((width, height)) = pending_resize.take() {
+        apply_event(app, canvas, UiEvent::Resize { width, height }, dirty);
+    }
+    if let Some((x, y)) = pending_move.take() {
+        apply_event(app, canvas, UiEvent::MouseMove { x, y }, dirty);
+    }
 }
 
 fn apply_event(app: &mut UiApp, canvas: &mut Canvas, event: UiEvent, dirty: &mut bool) {
@@ -210,28 +297,66 @@ fn apply_event(app: &mut UiApp, canvas: &mut Canvas, event: UiEvent, dirty: &mut
     }
 }
 
+/// Read one `\n`-terminated line without ever allocating more than `max_bytes + 1`
+/// bytes. Returns `Ok(None)` on EOF, `Ok(Some(false))` if the line exceeded
+/// `max_bytes` (its tail has been drained), or `Ok(Some(true))` when `buf` holds
+/// a valid bounded line.
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let limit = (max_bytes + 1) as u64;
+    let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() <= max_bytes {
+        return Ok(Some(true));
+    }
+    // Overlong line: drain any remaining bytes up to the next newline without storing them.
+    if buf.last() != Some(&b'\n') {
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = available.len();
+            reader.consume(len);
+        }
+    }
+    buf.clear();
+    Ok(Some(false))
+}
+
 fn read_stdin_loop(tx: mpsc::SyncSender<UiEvent>) {
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
-    let mut line = String::new();
+    let mut buf = Vec::with_capacity(MAX_INPUT_LINE_BYTES + 1);
     loop {
-        line.clear();
-        let read = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if read == 0 {
-            let _ = tx.send(UiEvent::Close);
-            break;
-        }
-        if line.len() > MAX_INPUT_LINE_BYTES {
-            continue;
-        }
-        if let Some(event) = parse_input_line(&line) {
-            let is_close = matches!(event, UiEvent::Close);
-            if tx.send(event).is_err() || is_close {
+        match read_bounded_line(&mut reader, &mut buf, MAX_INPUT_LINE_BYTES) {
+            Ok(None) => {
+                let _ = tx.send(UiEvent::Close);
                 break;
             }
+            Ok(Some(false)) => continue,
+            Ok(Some(true)) => {
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                if let Some(event) = parse_input_line(line) {
+                    let is_close = matches!(event, UiEvent::Close);
+                    if tx.send(event).is_err() || is_close {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
         }
     }
 }
@@ -242,18 +367,25 @@ pub(crate) fn parse_input_line(line: &str) -> Option<UiEvent> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut parts = trimmed.splitn(4, ' ');
+    let mut parts = trimmed.split(' ');
     let op = parts.next()?;
     match op {
-        "Q" => Some(UiEvent::Close),
+        "Q" => parts.next().is_none().then_some(UiEvent::Close),
         "F" => {
             let flag = parts.next()?;
-            Some(UiEvent::Focus(flag != "0"))
+            if parts.next().is_some() {
+                return None;
+            }
+            match flag {
+                "0" => Some(UiEvent::Focus(false)),
+                "1" => Some(UiEvent::Focus(true)),
+                _ => None,
+            }
         }
         "R" => {
             let w: u32 = parts.next()?.parse().ok()?;
             let h: u32 = parts.next()?.parse().ok()?;
-            if w == 0 || h == 0 {
+            if parts.next().is_some() || w == 0 || h == 0 {
                 return None;
             }
             Some(UiEvent::Resize {
@@ -264,6 +396,9 @@ pub(crate) fn parse_input_line(line: &str) -> Option<UiEvent> {
         "M" => {
             let x: i32 = parts.next()?.parse().ok()?;
             let y: i32 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
             Some(UiEvent::MouseMove { x, y })
         }
         "D" | "U" => {
@@ -275,6 +410,9 @@ pub(crate) fn parse_input_line(line: &str) -> Option<UiEvent> {
                 "2" => MouseButton::Right,
                 _ => return None,
             };
+            if parts.next().is_some() {
+                return None;
+            }
             if op == "D" {
                 Some(UiEvent::MouseDown { x, y, button: btn })
             } else {
@@ -285,6 +423,9 @@ pub(crate) fn parse_input_line(line: &str) -> Option<UiEvent> {
             let x: i32 = parts.next()?.parse().ok()?;
             let y: i32 = parts.next()?.parse().ok()?;
             let delta: i32 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
             Some(UiEvent::Wheel { x, y, delta })
         }
         "K" => {
@@ -312,6 +453,8 @@ fn parse_key_token(token: &str) -> Option<Key> {
         "Right" => Some(Key::Right),
         "Up" => Some(Key::Up),
         "Down" => Some(Key::Down),
+        "Home" => Some(Key::Home),
+        "End" => Some(Key::End),
         "F1" => Some(Key::F1),
         "Plus" => Some(Key::Plus),
         "Minus" => Some(Key::Minus),
@@ -324,62 +467,6 @@ fn parse_key_token(token: &str) -> Option<Key> {
         "SelectAll" => Some(Key::SelectAll),
         _ => None,
     }
-}
-
-/// Find the minimal bounding box `(x, y, w, h)` containing all changed pixels.
-pub(crate) fn dirty_bounds(
-    prev: &[u32],
-    curr: &[u32],
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    let w = width as usize;
-    let h = height as usize;
-    if prev.len() != w * h || curr.len() != w * h || w == 0 || h == 0 {
-        return None;
-    }
-
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-
-    for y in 0..h {
-        let row = y * w;
-        let p_row = &prev[row..row + w];
-        let c_row = &curr[row..row + w];
-        if p_row == c_row {
-            continue;
-        }
-        if y < min_y {
-            min_y = y;
-        }
-        max_y = y;
-        let mut x = 0;
-        while x < w && p_row[x] == c_row[x] {
-            x += 1;
-        }
-        if x < min_x {
-            min_x = x;
-        }
-        let mut rx = w - 1;
-        while rx > max_x && p_row[rx] == c_row[rx] {
-            rx -= 1;
-        }
-        if rx > max_x {
-            max_x = rx;
-        }
-    }
-
-    if min_x >= w || min_y >= h {
-        return None;
-    }
-    Some((
-        min_x as u32,
-        min_y as u32,
-        (max_x - min_x + 1) as u32,
-        (max_y - min_y + 1) as u32,
-    ))
 }
 
 /// Encode dirty rectangle `(rx, ry, rw, rh)` from `0x00RRGGBB` pixels into RGB RLE.
@@ -404,19 +491,20 @@ pub(crate) fn encode_rle_rect(
     let y0 = ry as usize;
     let w = rw as usize;
     let h = rh as usize;
-    let mut lit_buf: Vec<u32> = Vec::with_capacity(128);
+    let mut lit_buf = [0_u32; 128];
+    let mut lit_len = 0_usize;
 
-    let flush_literals = |lits: &mut Vec<u32>, dst: &mut Vec<u8>| {
-        if lits.is_empty() {
+    let flush_literals = |lits: &[u32], len: &mut usize, dst: &mut Vec<u8>| {
+        if *len == 0 {
             return;
         }
-        dst.push(0x80 | ((lits.len() - 1) as u8));
-        for &px in lits.iter() {
+        dst.push(0x80 | ((*len - 1) as u8));
+        for &px in &lits[..*len] {
             dst.push(((px >> 16) & 0xff) as u8);
             dst.push(((px >> 8) & 0xff) as u8);
             dst.push((px & 0xff) as u8);
         }
-        lits.clear();
+        *len = 0;
     };
 
     for row in y0..y0 + h {
@@ -430,21 +518,22 @@ pub(crate) fn encode_rle_rect(
                 run += 1;
             }
             if run >= 2 {
-                flush_literals(&mut lit_buf, out);
+                flush_literals(&lit_buf, &mut lit_len, out);
                 out.push((run - 1) as u8);
                 out.push(((px >> 16) & 0xff) as u8);
                 out.push(((px >> 8) & 0xff) as u8);
                 out.push((px & 0xff) as u8);
                 i += run;
             } else {
-                lit_buf.push(px);
-                if lit_buf.len() == 128 {
-                    flush_literals(&mut lit_buf, out);
+                lit_buf[lit_len] = px;
+                lit_len += 1;
+                if lit_len == 128 {
+                    flush_literals(&lit_buf, &mut lit_len, out);
                 }
                 i += 1;
             }
         }
-        flush_literals(&mut lit_buf, out);
+        flush_literals(&lit_buf, &mut lit_len, out);
     }
 }
 
@@ -523,21 +612,45 @@ mod tests {
             parse_input_line("K Space\n"),
             Some(UiEvent::Key { key: Key::Space })
         );
+        assert_eq!(
+            parse_input_line("K Home\n"),
+            Some(UiEvent::Key { key: Key::Home })
+        );
+        assert_eq!(
+            parse_input_line("K End\n"),
+            Some(UiEvent::Key { key: Key::End })
+        );
+        assert_eq!(parse_input_line("F 0\n"), Some(UiEvent::Focus(false)));
+        assert_eq!(parse_input_line("F 1\n"), Some(UiEvent::Focus(true)));
+        assert_eq!(parse_input_line("F 2\n"), None);
         assert_eq!(parse_input_line("Q\n"), Some(UiEvent::Close));
+        assert_eq!(parse_input_line("Q extra\n"), None);
         assert_eq!(parse_input_line("R 0 100\n"), None);
+        assert_eq!(parse_input_line("R 100 100 extra\n"), None);
         assert_eq!(parse_input_line("D 1 2 9\n"), None);
         assert_eq!(parse_input_line("K C:ab\n"), None);
         assert_eq!(parse_input_line("NOPE\n"), None);
     }
 
     #[test]
-    fn dirty_bounds_returns_minimal_changed_rect() {
-        let prev = vec![0x112233u32; 16];
-        let mut curr = prev.clone();
-        assert_eq!(dirty_bounds(&prev, &curr, 4, 4), None);
-        curr[5] = 0x445566; // (1, 1)
-        curr[14] = 0x778899; // (2, 3)
-        assert_eq!(dirty_bounds(&prev, &curr, 4, 4), Some((1, 1, 2, 3)));
+    fn read_bounded_line_caps_overlong_input_and_resyncs() {
+        let mut stream = Vec::new();
+        stream.extend(std::iter::repeat_n(b'A', 1024));
+        stream.push(b'\n');
+        stream.extend_from_slice(b"Q\n");
+        let mut cursor = io::Cursor::new(stream);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut cursor, &mut buf, 64).unwrap(),
+            Some(false)
+        );
+        assert!(buf.capacity() <= 128);
+        assert_eq!(
+            read_bounded_line(&mut cursor, &mut buf, 64).unwrap(),
+            Some(true)
+        );
+        assert_eq!(&buf, b"Q\n");
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 64).unwrap(), None);
     }
 
     #[test]

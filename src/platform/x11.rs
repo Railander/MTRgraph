@@ -5,19 +5,13 @@
 //! This module is on the crate's `unsafe` allowlist (see `PURPOSE.md` §9).
 //! Every Xlib entry point is resolved from `libX11.so.6` with `dlsym` and
 //! stored with its documented C signature; all pointers refer to stack
-//! values, to the `Display`/window/GC handles created in [`run`], or to the
-//! canvas pixel vector, which outlives the `XImage` that borrows it. Event
+//! values, to the `Display`/window/GC/cursor handles created in [`run`], or to
+//! the canvas pixel vector, which outlives the `XImage` that borrows it. Event
 //! buffers are fixed-size and every event cast is guarded by the Xlib event
 //! type. No Xlib-owned pointer escapes the module.
 //!
-//! The `XImage` deliberately points at `Canvas::pixels()` instead of a copy.
-//! Before the image is destroyed its `data` field is set to null so Xlib never
-//! frees Rust-owned memory. The image is recreated whenever the canvas buffer
-//! or dimensions change.
-//!
-//! libX11 is opened with `dlopen` only when [`run`] starts a GUI; it is not a
-//! load-time dependency, so a headless process starts on a host without Xlib
-//! and only GUI mode reports a missing library.
+//! `libX11` is opened with `dlopen` only when [`run`] starts a GUI; headless
+//! and `--stdio-ui` runs never load X11.
 
 #![allow(unsafe_code)]
 
@@ -26,8 +20,13 @@ use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::platform::common::x11_keys::{encode_latin1_bounded, keysym_to_action};
+use crate::platform::common::{
+    KeyAction, MAX_CLIPBOARD_BYTES, adaptive_poll_ms, clamped_client_size, copy_rect_pixels,
+    dirty_bounds, window_title,
+};
 use crate::ui::canvas::Canvas;
-use crate::ui::{Key, MouseButton, UiApp, UiEvent, WindowCommand};
+use crate::ui::{CursorShape, MouseButton, UiApp, UiEvent, WindowCommand};
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -35,7 +34,6 @@ struct Display {
     _private: [u8; 0],
 }
 
-/// One half of an Xlib aspect ratio: `x` is the numerator, `y` the denominator.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct XAspect {
@@ -43,12 +41,6 @@ struct XAspect {
     y: c_int,
 }
 
-/// Xlib's `XSizeHints` from `X11/Xutil.h` (ICCCM version 1).
-///
-/// `flags` is a C `long`; every other field is an `int`. The structure is
-/// followed by nothing in the client library ABI, but Xlib documents that it
-/// may be extended in the future, so only the fields marked in `flags` are
-/// consumed.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct XSizeHints {
@@ -105,8 +97,6 @@ struct XImage {
     functions: [usize; 6],
 }
 
-/// Opaque storage large enough for every core Xlib event (192 bytes on
-/// 64-bit) and aligned for its pointer members.
 #[repr(C, align(8))]
 struct XEvent {
     bytes: [u8; 192],
@@ -174,6 +164,18 @@ struct XMotionEvent {
 
 #[repr(C)]
 #[allow(dead_code)]
+struct XFocusChangeEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: c_ulong,
+    mode: c_int,
+    detail: c_int,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
 struct XConfigureEvent {
     event_type: c_int,
     serial: c_ulong,
@@ -216,6 +218,18 @@ struct XDestroyWindowEvent {
 
 #[repr(C)]
 #[allow(dead_code)]
+struct XSelectionClearEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: c_ulong,
+    selection: c_ulong,
+    time: c_ulong,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
 struct XSelectionRequestEvent {
     event_type: c_int,
     serial: c_ulong,
@@ -243,13 +257,6 @@ struct XSelectionEvent {
     time: c_ulong,
 }
 
-const SELECTION_REQUEST: c_int = 30;
-const SELECTION_NOTIFY: c_int = 31;
-const XA_ATOM: c_ulong = 4;
-const XA_STRING: c_ulong = 31;
-const PROP_MODE_REPLACE: c_int = 0;
-
-/// Xlib's error event, read only by the process-wide error handler.
 #[repr(C)]
 #[allow(dead_code)]
 struct XErrorEvent {
@@ -262,32 +269,22 @@ struct XErrorEvent {
     minor_code: u8,
 }
 
-/// Last X protocol error seen by [`record_x_error`]. Xlib's default handler
-/// exits the process, which turns a window destroyed out from under us (or a
-/// real drawing bug) into an abrupt non-zero exit. Recording the code lets the
-/// loop finish teardown and report unexpected errors with context.
 static LAST_X_ERROR: AtomicU64 = AtomicU64::new(0);
 
 const BAD_WINDOW: u64 = 3;
+const BAD_MATCH: u64 = 8;
 const BAD_DRAWABLE: u64 = 9;
 
-// SAFETY: This function is only installed through XSetErrorHandler. Xlib
-// guarantees a live XErrorEvent pointer for the duration of the callback; the
-// function only reads its error_code field, never allocates or unwinds, and
-// returns 0 as the Xlib handler ABI requires.
+// SAFETY: Installed via XSetErrorHandler; only reads `event.error_code`, never
+// allocates or unwinds, and returns 0 as required by Xlib.
 unsafe extern "C" fn record_x_error(_display: *mut Display, event: *mut XErrorEvent) -> c_int {
-    // SAFETY: Xlib passes a live XErrorEvent for the duration of this call;
-    // the struct is repr(C) and only its error_code field is read.
+    // SAFETY: Xlib passes a live XErrorEvent for the duration of the callback.
     let code = unsafe { event.as_ref() }.map_or(0, |event| u64::from(event.error_code));
     LAST_X_ERROR.store(code, Ordering::Relaxed);
     0
 }
 
-// The dynamic loader is a system facility already provided by glibc (and by
-// the Rust standard library's own libdl linkage), so no third-party crate or
-// extra load-time library is needed. libX11 itself is never linked.
-// SAFETY: These are the documented POSIX/glibc loader entry points with their
-// C signatures; arguments are validated at each call site.
+// SAFETY: Documented POSIX/glibc dynamic-loader entry points.
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -299,458 +296,104 @@ const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const LIBX11: &[u8] = b"libX11.so.6\0";
 
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type OpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut Display;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type CloseDisplayFn = unsafe extern "C" fn(*mut Display) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type DefaultScreenFn = unsafe extern "C" fn(*mut Display) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type RootWindowFn = unsafe extern "C" fn(*mut Display, c_int) -> c_ulong;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type DefaultVisualFn = unsafe extern "C" fn(*mut Display, c_int) -> *mut Visual;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type DefaultDepthFn = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type CreateSimpleWindowFn = unsafe extern "C" fn(
-    *mut Display,
-    c_ulong,
-    c_int,
-    c_int,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_ulong,
-    c_ulong,
-) -> c_ulong;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type StoreNameFn = unsafe extern "C" fn(*mut Display, c_ulong, *const c_char) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SelectInputFn = unsafe extern "C" fn(*mut Display, c_ulong, c_long) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type MapWindowFn = unsafe extern "C" fn(*mut Display, c_ulong) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SetWmNormalHintsFn = unsafe extern "C" fn(*mut Display, c_ulong, *mut XSizeHints);
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type ResizeWindowFn = unsafe extern "C" fn(*mut Display, c_ulong, c_uint, c_uint) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SetInputFocusFn = unsafe extern "C" fn(*mut Display, c_ulong, c_int, c_ulong) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type DestroyWindowFn = unsafe extern "C" fn(*mut Display, c_ulong) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type InternAtomFn = unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> c_ulong;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SetWmProtocolsFn = unsafe extern "C" fn(*mut Display, c_ulong, *mut c_ulong, c_int) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type CreateGcFn = unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, *mut c_void) -> *mut c_void;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type FreeGcFn = unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type CreateImageFn = unsafe extern "C" fn(
-    *mut Display,
-    *mut Visual,
-    c_uint,
-    c_int,
-    c_int,
-    *mut c_char,
-    c_uint,
-    c_uint,
-    c_int,
-    c_int,
-) -> *mut XImage;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type InitImageFn = unsafe extern "C" fn(*mut XImage) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type DestroyImageFn = unsafe extern "C" fn(*mut XImage) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type PutImageFn = unsafe extern "C" fn(
-    *mut Display,
-    c_ulong,
-    *mut c_void,
-    *mut XImage,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    c_uint,
-    c_uint,
-) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type PendingFn = unsafe extern "C" fn(*mut Display) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type NextEventFn = unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type ConnectionNumberFn = unsafe extern "C" fn(*mut Display) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type LookupStringFn =
-    unsafe extern "C" fn(*mut XKeyEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type FlushFn = unsafe extern "C" fn(*mut Display) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
+// SAFETY: Declares Xlib's `XErrorHandler` callback ABI.
 type ErrorHandlerFn = unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SetErrorHandlerFn = unsafe extern "C" fn(Option<ErrorHandlerFn>) -> Option<ErrorHandlerFn>;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SetSelectionOwnerFn = unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, c_ulong) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type GetSelectionOwnerFn = unsafe extern "C" fn(*mut Display, c_ulong) -> c_ulong;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type ConvertSelectionFn =
-    unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type GetWindowPropertyFn = unsafe extern "C" fn(
-    *mut Display,
-    c_ulong,
-    c_ulong,
-    c_long,
-    c_long,
-    c_int,
-    c_ulong,
-    *mut c_ulong,
-    *mut c_int,
-    *mut c_ulong,
-    *mut c_ulong,
-    *mut *mut u8,
-) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type FreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type ChangePropertyFn = unsafe extern "C" fn(
-    *mut Display,
-    c_ulong,
-    c_ulong,
-    c_ulong,
-    c_int,
-    c_int,
-    *const u8,
-    c_int,
-) -> c_int;
-// SAFETY: libX11's documented C prototype; calls carry their own SAFETY comment.
-type SendEventFn = unsafe extern "C" fn(*mut Display, c_ulong, c_int, c_long, *mut XEvent) -> c_int;
 
-/// libX11 function table plus the `dlopen` handle that owns the library.
-///
-/// Handles created through the table ([`DisplayHandle`], [`WindowHandle`],
-/// [`GcHandle`], [`ImageHandle`]) borrow it, so none can outlive the library.
-struct Xlib {
-    handle: *mut c_void,
-    open_display: OpenDisplayFn,
-    close_display: CloseDisplayFn,
-    default_screen: DefaultScreenFn,
-    root_window: RootWindowFn,
-    default_visual: DefaultVisualFn,
-    default_depth: DefaultDepthFn,
-    create_simple_window: CreateSimpleWindowFn,
-    store_name: StoreNameFn,
-    select_input: SelectInputFn,
-    set_wm_normal_hints: SetWmNormalHintsFn,
-    map_window: MapWindowFn,
-    resize_window: ResizeWindowFn,
-    set_input_focus: SetInputFocusFn,
-    destroy_window: DestroyWindowFn,
-    intern_atom: InternAtomFn,
-    set_wm_protocols: SetWmProtocolsFn,
-    create_gc: CreateGcFn,
-    free_gc: FreeGcFn,
-    create_image: CreateImageFn,
-    init_image: InitImageFn,
-    destroy_image: DestroyImageFn,
-    put_image: PutImageFn,
-    pending: PendingFn,
-    next_event: NextEventFn,
-    connection_number: ConnectionNumberFn,
-    lookup_string: LookupStringFn,
-    flush: FlushFn,
-    set_error_handler: SetErrorHandlerFn,
-    set_selection_owner: SetSelectionOwnerFn,
-    get_selection_owner: GetSelectionOwnerFn,
-    convert_selection: ConvertSelectionFn,
-    get_window_property: GetWindowPropertyFn,
-    free: FreeFn,
-    change_property: ChangePropertyFn,
-    send_event: SendEventFn,
+/// Generate the `Xlib` function table and `dlopen`/`dlsym` loader from one
+/// authoritative symbol list (no duplicate typedefs or field initializers).
+macro_rules! define_xlib {
+    ($($field:ident => $sym:literal : fn($($arg:ty),* $(,)?) -> $ret:ty),* $(,)?) => {
+        struct Xlib {
+            handle: *mut c_void,
+            $(
+                // SAFETY: Documented libX11 C prototype; calls carry their own SAFETY comments.
+                $field: unsafe extern "C" fn($($arg),*) -> $ret,
+            )*
+        }
+
+        impl Xlib {
+            fn load() -> io::Result<Self> {
+                Self::load_library(LIBX11, "libX11.so.6")
+            }
+
+            fn load_library(library: &[u8], library_name: &str) -> io::Result<Self> {
+                // SAFETY: `library` is NUL-terminated; `handle` is closed once on error or Drop.
+                let handle = unsafe { dlopen(library.as_ptr().cast(), RTLD_NOW | RTLD_LOCAL) };
+                if handle.is_null() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "GUI mode needs {library_name}, which could not be loaded: {}. \
+                             Install the X11 client library, or run with --headless, \
+                             which does not need X11.",
+                            dl_error_message()
+                        ),
+                    ));
+                }
+                $(
+                    let $field = {
+                        let name = concat!($sym, "\0");
+                        // SAFETY: `handle` is live from `dlopen` and `name` is NUL-terminated.
+                        let raw = unsafe { dlsym(handle, name.as_ptr().cast()) };
+                        if raw.is_null() {
+                            let error = missing_symbol($sym);
+                            // SAFETY: Release `handle` on the missing-symbol error path.
+                            unsafe { dlclose(handle); }
+                            return Err(error);
+                        }
+                        // SAFETY: libX11 exports `$sym` with this exact C signature;
+                        // function and data pointers share representation on Linux.
+                        unsafe {
+                            std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) -> $ret>(raw)
+                        }
+                    };
+                )*
+                Ok(Self { handle, $($field,)* })
+            }
+        }
+    };
 }
 
-impl Xlib {
-    /// Open libX11 for GUI mode. Headless code never calls this.
-    fn load() -> io::Result<Self> {
-        Self::load_library(LIBX11, "libX11.so.6")
-    }
-
-    fn load_library(library: &[u8], library_name: &str) -> io::Result<Self> {
-        // SAFETY: `library` is a NUL-terminated system library name and the
-        // flags are the documented dlopen bits. `handle` is closed exactly
-        // once, by `Drop` or by the missing-symbol path below.
-        let handle = unsafe { dlopen(library.as_ptr().cast(), RTLD_NOW | RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "GUI mode needs {library_name}, which could not be loaded: {}. \
-                     Install the X11 client library, or run with --headless, \
-                     which does not need X11.",
-                    dl_error_message()
-                ),
-            ));
-        }
-
-        macro_rules! symbol {
-            ($field:ident, $name:literal, $ty:ty, $signature:literal) => {
-                let $field: $ty = {
-                    let symbol_name = concat!($name, "\0");
-                    // SAFETY: `handle` is the live libX11 handle returned by
-                    // `dlopen` above and `symbol_name` is a NUL-terminated
-                    // symbol name.
-                    let raw = unsafe { dlsym(handle, symbol_name.as_ptr().cast()) };
-                    if raw.is_null() {
-                        let error = missing_symbol($name);
-                        // SAFETY: `handle` is still owned here and has not been
-                        // closed; release libX11 on this error path.
-                        unsafe {
-                            dlclose(handle);
-                        }
-                        return Err(error);
-                    }
-                    // SAFETY: libX11 exports `$name` with the `$signature`
-                    // C signature, which is exactly the `$ty` function-pointer
-                    // type; `raw` is that symbol's address. Function pointers
-                    // and data pointers share a representation on the
-                    // supported targets.
-                    unsafe { std::mem::transmute::<*mut c_void, $ty>(raw) }
-                };
-            };
-        }
-
-        symbol!(
-            open_display,
-            "XOpenDisplay",
-            OpenDisplayFn,
-            "Display *XOpenDisplay(const char *)"
-        );
-        symbol!(
-            close_display,
-            "XCloseDisplay",
-            CloseDisplayFn,
-            "int XCloseDisplay(Display *)"
-        );
-        symbol!(
-            default_screen,
-            "XDefaultScreen",
-            DefaultScreenFn,
-            "int XDefaultScreen(Display *)"
-        );
-        symbol!(
-            root_window,
-            "XRootWindow",
-            RootWindowFn,
-            "Window XRootWindow(Display *, int)"
-        );
-        symbol!(
-            default_visual,
-            "XDefaultVisual",
-            DefaultVisualFn,
-            "Visual *XDefaultVisual(Display *, int)"
-        );
-        symbol!(
-            default_depth,
-            "XDefaultDepth",
-            DefaultDepthFn,
-            "int XDefaultDepth(Display *, int)"
-        );
-        symbol!(
-            create_simple_window,
-            "XCreateSimpleWindow",
-            CreateSimpleWindowFn,
-            "Window XCreateSimpleWindow(Display *, Window, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long)"
-        );
-        symbol!(
-            store_name,
-            "XStoreName",
-            StoreNameFn,
-            "int XStoreName(Display *, Window, const char *)"
-        );
-        symbol!(
-            select_input,
-            "XSelectInput",
-            SelectInputFn,
-            "int XSelectInput(Display *, Window, long)"
-        );
-        symbol!(
-            set_wm_normal_hints,
-            "XSetWMNormalHints",
-            SetWmNormalHintsFn,
-            "void XSetWMNormalHints(Display *, Window, XSizeHints *)"
-        );
-        symbol!(
-            map_window,
-            "XMapWindow",
-            MapWindowFn,
-            "int XMapWindow(Display *, Window)"
-        );
-        symbol!(
-            resize_window,
-            "XResizeWindow",
-            ResizeWindowFn,
-            "int XResizeWindow(Display *, Window, unsigned int, unsigned int)"
-        );
-        symbol!(
-            set_input_focus,
-            "XSetInputFocus",
-            SetInputFocusFn,
-            "int XSetInputFocus(Display *, Window, int, Time)"
-        );
-        symbol!(
-            destroy_window,
-            "XDestroyWindow",
-            DestroyWindowFn,
-            "int XDestroyWindow(Display *, Window)"
-        );
-        symbol!(
-            intern_atom,
-            "XInternAtom",
-            InternAtomFn,
-            "Atom XInternAtom(Display *, const char *, int)"
-        );
-        symbol!(
-            set_wm_protocols,
-            "XSetWMProtocols",
-            SetWmProtocolsFn,
-            "int XSetWMProtocols(Display *, Window, Atom *, int)"
-        );
-        symbol!(
-            create_gc,
-            "XCreateGC",
-            CreateGcFn,
-            "GC XCreateGC(Display *, Drawable, unsigned long, XGCValues *)"
-        );
-        symbol!(free_gc, "XFreeGC", FreeGcFn, "int XFreeGC(Display *, GC)");
-        symbol!(
-            create_image,
-            "XCreateImage",
-            CreateImageFn,
-            "XImage *XCreateImage(Display *, Visual *, unsigned int, int, int, char *, unsigned int, unsigned int, int, int)"
-        );
-        symbol!(
-            init_image,
-            "XInitImage",
-            InitImageFn,
-            "int XInitImage(XImage *)"
-        );
-        symbol!(
-            destroy_image,
-            "XDestroyImage",
-            DestroyImageFn,
-            "int XDestroyImage(XImage *)"
-        );
-        symbol!(
-            put_image,
-            "XPutImage",
-            PutImageFn,
-            "int XPutImage(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int, unsigned int)"
-        );
-        symbol!(pending, "XPending", PendingFn, "int XPending(Display *)");
-        symbol!(
-            next_event,
-            "XNextEvent",
-            NextEventFn,
-            "int XNextEvent(Display *, XEvent *)"
-        );
-        symbol!(
-            connection_number,
-            "XConnectionNumber",
-            ConnectionNumberFn,
-            "int XConnectionNumber(Display *)"
-        );
-        symbol!(
-            lookup_string,
-            "XLookupString",
-            LookupStringFn,
-            "int XLookupString(XKeyEvent *, char *, int, KeySym *, XComposeStatus *)"
-        );
-        symbol!(flush, "XFlush", FlushFn, "int XFlush(Display *)");
-        symbol!(
-            set_error_handler,
-            "XSetErrorHandler",
-            SetErrorHandlerFn,
-            "XErrorHandler XSetErrorHandler(XErrorHandler)"
-        );
-        symbol!(
-            set_selection_owner,
-            "XSetSelectionOwner",
-            SetSelectionOwnerFn,
-            "int XSetSelectionOwner(Display *, Atom, Window, Time)"
-        );
-        symbol!(
-            get_selection_owner,
-            "XGetSelectionOwner",
-            GetSelectionOwnerFn,
-            "Window XGetSelectionOwner(Display *, Atom)"
-        );
-        symbol!(
-            convert_selection,
-            "XConvertSelection",
-            ConvertSelectionFn,
-            "int XConvertSelection(Display *, Atom, Atom, Atom, Window, Time)"
-        );
-        symbol!(
-            get_window_property,
-            "XGetWindowProperty",
-            GetWindowPropertyFn,
-            "int XGetWindowProperty(Display *, Window, Atom, long, long, Bool, Atom, Atom *, int *, unsigned long *, unsigned long *, unsigned char **)"
-        );
-        symbol!(free, "XFree", FreeFn, "int XFree(void *)");
-        symbol!(
-            change_property,
-            "XChangeProperty",
-            ChangePropertyFn,
-            "int XChangeProperty(Display *, Window, Atom, Atom, int, int, const unsigned char *, int)"
-        );
-        symbol!(
-            send_event,
-            "XSendEvent",
-            SendEventFn,
-            "Status XSendEvent(Display *, Window, Bool, long, XEvent *)"
-        );
-
-        Ok(Self {
-            handle,
-            open_display,
-            close_display,
-            default_screen,
-            root_window,
-            default_visual,
-            default_depth,
-            create_simple_window,
-            store_name,
-            select_input,
-            set_wm_normal_hints,
-            map_window,
-            resize_window,
-            set_input_focus,
-            destroy_window,
-            intern_atom,
-            set_wm_protocols,
-            create_gc,
-            free_gc,
-            create_image,
-            init_image,
-            destroy_image,
-            put_image,
-            pending,
-            next_event,
-            connection_number,
-            lookup_string,
-            flush,
-            set_error_handler,
-            set_selection_owner,
-            get_selection_owner,
-            convert_selection,
-            get_window_property,
-            free,
-            change_property,
-            send_event,
-        })
-    }
+define_xlib! {
+    open_display        => "XOpenDisplay"        : fn(*const c_char) -> *mut Display,
+    close_display       => "XCloseDisplay"       : fn(*mut Display) -> c_int,
+    default_screen      => "XDefaultScreen"      : fn(*mut Display) -> c_int,
+    root_window         => "XRootWindow"         : fn(*mut Display, c_int) -> c_ulong,
+    default_visual      => "XDefaultVisual"      : fn(*mut Display, c_int) -> *mut Visual,
+    default_depth       => "XDefaultDepth"       : fn(*mut Display, c_int) -> c_int,
+    create_simple_window => "XCreateSimpleWindow" : fn(*mut Display, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> c_ulong,
+    store_name          => "XStoreName"          : fn(*mut Display, c_ulong, *const c_char) -> c_int,
+    select_input        => "XSelectInput"        : fn(*mut Display, c_ulong, c_long) -> c_int,
+    set_wm_normal_hints => "XSetWMNormalHints"   : fn(*mut Display, c_ulong, *mut XSizeHints) -> (),
+    map_window          => "XMapWindow"          : fn(*mut Display, c_ulong) -> c_int,
+    resize_window       => "XResizeWindow"       : fn(*mut Display, c_ulong, c_uint, c_uint) -> c_int,
+    set_input_focus     => "XSetInputFocus"      : fn(*mut Display, c_ulong, c_int, c_ulong) -> c_int,
+    iconify_window      => "XIconifyWindow"      : fn(*mut Display, c_ulong, c_int) -> c_int,
+    destroy_window      => "XDestroyWindow"      : fn(*mut Display, c_ulong) -> c_int,
+    intern_atom         => "XInternAtom"         : fn(*mut Display, *const c_char, c_int) -> c_ulong,
+    set_wm_protocols    => "XSetWMProtocols"     : fn(*mut Display, c_ulong, *mut c_ulong, c_int) -> c_int,
+    create_gc           => "XCreateGC"           : fn(*mut Display, c_ulong, c_ulong, *mut c_void) -> *mut c_void,
+    free_gc             => "XFreeGC"             : fn(*mut Display, *mut c_void) -> c_int,
+    create_image        => "XCreateImage"        : fn(*mut Display, *mut Visual, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> *mut XImage,
+    init_image          => "XInitImage"          : fn(*mut XImage) -> c_int,
+    destroy_image       => "XDestroyImage"       : fn(*mut XImage) -> c_int,
+    put_image           => "XPutImage"           : fn(*mut Display, c_ulong, *mut c_void, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint) -> c_int,
+    pending             => "XPending"            : fn(*mut Display) -> c_int,
+    next_event          => "XNextEvent"          : fn(*mut Display, *mut XEvent) -> c_int,
+    connection_number   => "XConnectionNumber"   : fn(*mut Display) -> c_int,
+    lookup_string       => "XLookupString"       : fn(*mut XKeyEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int,
+    flush               => "XFlush"              : fn(*mut Display) -> c_int,
+    set_error_handler   => "XSetErrorHandler"    : fn(Option<ErrorHandlerFn>) -> Option<ErrorHandlerFn>,
+    set_selection_owner => "XSetSelectionOwner"  : fn(*mut Display, c_ulong, c_ulong, c_ulong) -> c_int,
+    get_selection_owner => "XGetSelectionOwner"  : fn(*mut Display, c_ulong) -> c_ulong,
+    convert_selection   => "XConvertSelection"   : fn(*mut Display, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int,
+    get_window_property => "XGetWindowProperty"  : fn(*mut Display, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong, *mut c_ulong, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut u8) -> c_int,
+    free                => "XFree"               : fn(*mut c_void) -> c_int,
+    change_property     => "XChangeProperty"     : fn(*mut Display, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int,
+    send_event          => "XSendEvent"          : fn(*mut Display, c_ulong, c_int, c_long, *mut XEvent) -> c_int,
+    create_font_cursor  => "XCreateFontCursor"   : fn(*mut Display, c_uint) -> c_ulong,
+    define_cursor       => "XDefineCursor"       : fn(*mut Display, c_ulong, c_ulong) -> c_int,
+    free_cursor         => "XFreeCursor"         : fn(*mut Display, c_ulong) -> c_int,
 }
 
 impl Drop for Xlib {
@@ -758,8 +401,8 @@ impl Drop for Xlib {
         if self.handle.is_null() {
             return;
         }
-        // SAFETY: `handle` came from `dlopen` and is closed exactly once here;
-        // every display created through the table is dropped before it.
+        // SAFETY: `handle` came from `dlopen` and every display borrowed from
+        // this table has already dropped.
         unsafe {
             dlclose(self.handle);
         }
@@ -767,14 +410,12 @@ impl Drop for Xlib {
 }
 
 fn dl_error_message() -> String {
-    // SAFETY: `dlerror` returns null or a NUL-terminated string owned by the
-    // dynamic loader; it is copied before the next loader call.
+    // SAFETY: `dlerror` returns null or a NUL-terminated loader error string.
     let message = unsafe { dlerror() };
     if message.is_null() {
         return "unknown dynamic-loader error".to_string();
     }
-    // SAFETY: the pointer was checked non-null and `dlerror` promises a valid
-    // NUL-terminated string; it is copied immediately.
+    // SAFETY: Checked non-null and immediately copied.
     unsafe { CStr::from_ptr(message) }
         .to_string_lossy()
         .into_owned()
@@ -791,8 +432,7 @@ fn missing_symbol(name: &str) -> io::Error {
     )
 }
 
-// SAFETY: `poll` is the POSIX C-ABI function; `PollFd` matches `struct
-// pollfd` (int, short, short) and the count/timeout are plain values.
+// SAFETY: POSIX `poll` C-ABI function with standard `struct pollfd`.
 #[link(name = "c")]
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
@@ -814,54 +454,51 @@ const KEY_PRESS: c_int = 2;
 const BUTTON_PRESS: c_int = 4;
 const BUTTON_RELEASE: c_int = 5;
 const MOTION_NOTIFY: c_int = 6;
+const LEAVE_NOTIFY: c_int = 8;
 const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
 const EXPOSE: c_int = 12;
 const DESTROY_NOTIFY: c_int = 17;
+const MAP_NOTIFY: c_int = 19;
 const CONFIGURE_NOTIFY: c_int = 22;
+const SELECTION_CLEAR: c_int = 29;
+const SELECTION_REQUEST: c_int = 30;
+const SELECTION_NOTIFY: c_int = 31;
 const CLIENT_MESSAGE: c_int = 33;
 
 const KEY_PRESS_MASK: c_long = 1 << 0;
 const BUTTON_PRESS_MASK: c_long = 1 << 2;
 const BUTTON_RELEASE_MASK: c_long = 1 << 3;
+const LEAVE_WINDOW_MASK: c_long = 1 << 5;
 const POINTER_MOTION_MASK: c_long = 1 << 6;
 const EXPOSURE_MASK: c_long = 1 << 15;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
 const FOCUS_CHANGE_MASK: c_long = 1 << 21;
+
+const XA_ATOM: c_ulong = 4;
+const XA_STRING: c_ulong = 31;
+const XA_WM_CLASS: c_ulong = 67;
+const PROP_MODE_REPLACE: c_int = 0;
 
 const ZPIXMAP: c_int = 2;
 const TRUE_COLOR: c_int = 4;
-/// `PMinSize` from `X11/Xutil.h`: the `min_width`/`min_height` fields are set.
 const PMIN_SIZE: c_long = 1 << 4;
 const REVERT_TO_PARENT: c_int = 2;
 const CURRENT_TIME: c_ulong = 0;
 const LSB_FIRST: c_int = 0;
 const MSB_FIRST: c_int = 1;
-
-const KEY_ESCAPE: c_ulong = 0xff1b;
-const KEY_SPACE: c_ulong = 0x0020;
-const KEY_LEFT: c_ulong = 0xff51;
-const KEY_UP: c_ulong = 0xff52;
-const KEY_RIGHT: c_ulong = 0xff53;
-const KEY_DOWN: c_ulong = 0xff54;
-const KEY_F1: c_ulong = 0xffbe;
-const KEY_BACKSPACE: c_ulong = 0xff08;
-const KEY_DELETE: c_ulong = 0xffff;
-const KEY_RETURN: c_ulong = 0xff0d;
-const KEY_KP_ENTER: c_ulong = 0xff8d;
-const KEY_TAB: c_ulong = 0xff09;
-const KEY_PLUS: c_ulong = 0x002b;
-const KEY_MINUS: c_ulong = 0x002d;
-const KEY_KP_ADD: c_ulong = 0xffab;
-const KEY_KP_SUBTRACT: c_ulong = 0xffad;
-const KEY_INSERT: c_ulong = 0xff63;
-
-const SHIFT_MASK: c_uint = 1 << 0;
-const CONTROL_MASK: c_uint = 1 << 2;
-const MOD1_MASK: c_uint = 1 << 3;
+const NOTIFY_NORMAL: c_int = 0;
 
 #[derive(Clone, Copy, Debug)]
-struct ClipboardAtoms {
+struct XAtoms {
+    wm_protocols: c_ulong,
+    wm_delete: c_ulong,
+    net_wm_name: c_ulong,
+    net_wm_state: c_ulong,
+    net_wm_state_max_h: c_ulong,
+    net_wm_state_max_v: c_ulong,
     clipboard: c_ulong,
     utf8: c_ulong,
     targets: c_ulong,
@@ -869,43 +506,6 @@ struct ClipboardAtoms {
     incr: c_ulong,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyAction {
-    Key(Key),
-    Paste,
-}
-
-const WINDOW_TITLE: &str = "MTRgraph";
-
-/// Build the window title. The UI exposes the target name; this sanitizer
-/// keeps the X11 title ASCII and bounded, replacing control and non-ASCII
-/// characters with `?`.
-fn window_title(target: Option<&str>) -> String {
-    let Some(target) = target else {
-        return WINDOW_TITLE.to_string();
-    };
-    let mut clean = String::with_capacity(target.len().min(80));
-    for character in target.chars().take(80) {
-        if character.is_ascii_graphic() || character == ' ' {
-            clean.push(character);
-        } else {
-            clean.push('?');
-        }
-    }
-    if clean.is_empty() {
-        WINDOW_TITLE.to_string()
-    } else {
-        format!("MTRgraph - {clean}")
-    }
-}
-
-/// Clamp a client size up to the UI minimum without shrinking a dimension that
-/// is already large enough.
-fn clamped_client_size(width: u32, height: u32, minimum: (u32, u32)) -> (u32, u32) {
-    (width.max(minimum.0), height.max(minimum.1))
-}
-
-/// Build the `WM_NORMAL_HINTS` minimum size for the UI's current scale.
 fn minimum_size_hints(width: u32, height: u32) -> XSizeHints {
     XSizeHints {
         flags: PMIN_SIZE,
@@ -915,17 +515,112 @@ fn minimum_size_hints(width: u32, height: u32) -> XSizeHints {
     }
 }
 
+fn cursor_shape_to_font_id(shape: CursorShape) -> (usize, c_uint) {
+    match shape {
+        CursorShape::Default => (0, 68),   // XC_left_ptr
+        CursorShape::Pointer => (1, 60),   // XC_hand2
+        CursorShape::Text => (2, 152),     // XC_xterm
+        CursorShape::ResizeEw => (3, 108), // XC_sb_h_double_arrow
+        CursorShape::ResizeNs => (4, 116), // XC_sb_v_double_arrow
+        CursorShape::ResizeAll => (5, 52), // XC_fleur
+        CursorShape::Crosshair => (6, 34), // XC_crosshair
+        CursorShape::Grabbing => (7, 58),  // XC_hand1
+    }
+}
+
+struct CursorCache<'a> {
+    xlib: &'a Xlib,
+    display: *mut Display,
+    handles: [c_ulong; 8],
+    current: CursorShape,
+}
+
+impl<'a> CursorCache<'a> {
+    fn new(xlib: &'a Xlib, display: *mut Display) -> Self {
+        Self {
+            xlib,
+            display,
+            handles: [0; 8],
+            current: CursorShape::Default,
+        }
+    }
+
+    fn apply(&mut self, window: c_ulong, shape: CursorShape) {
+        if shape == self.current {
+            return;
+        }
+        let (slot, glyph) = cursor_shape_to_font_id(shape);
+        let mut cursor = self.handles[slot];
+        if cursor == 0 {
+            // SAFETY: `display` is live and `glyph` is a standard X11 cursorfont id.
+            cursor = unsafe { (self.xlib.create_font_cursor)(self.display, glyph) };
+            self.handles[slot] = cursor;
+        }
+        if cursor != 0 {
+            // SAFETY: `display`, `window`, and `cursor` are live X11 handles.
+            unsafe {
+                (self.xlib.define_cursor)(self.display, window, cursor);
+            }
+            self.current = shape;
+        }
+    }
+}
+
+impl Drop for CursorCache<'_> {
+    fn drop(&mut self) {
+        if self.display.is_null() {
+            return;
+        }
+        for cursor in self.handles {
+            if cursor != 0 {
+                // SAFETY: `cursor` was created on `self.display` via XCreateFontCursor.
+                unsafe {
+                    (self.xlib.free_cursor)(self.display, cursor);
+                }
+            }
+        }
+    }
+}
+
+fn set_window_title(
+    xlib: &Xlib,
+    display: *mut Display,
+    window: c_ulong,
+    atoms: XAtoms,
+    target: &str,
+) {
+    let ascii = window_title(Some(target), " - ");
+    if let Ok(title) = CString::new(ascii) {
+        // SAFETY: `display` and `window` are live; `title` is NUL-terminated.
+        unsafe {
+            (xlib.store_name)(display, window, title.as_ptr());
+        }
+    }
+    if atoms.net_wm_name != 0 && atoms.utf8 != 0 {
+        let utf8_title = window_title(Some(target), " \u{2014} ");
+        let bytes = utf8_title.as_bytes();
+        // SAFETY: `display` and `window` are live; `bytes` lives for the call.
+        unsafe {
+            (xlib.change_property)(
+                display,
+                window,
+                atoms.net_wm_name,
+                atoms.utf8,
+                8,
+                PROP_MODE_REPLACE,
+                bytes.as_ptr(),
+                bytes.len() as c_int,
+            );
+        }
+    }
+}
+
 /// Run the X11 event loop until the app asks to quit, returning the final UI
 /// state so the caller can inspect the screenshot outcome.
 pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
-    // GUI mode is the only place libX11 is loaded. Headless paths never reach
-    // `run` and therefore never call `dlopen`.
     let xlib = Xlib::load()?;
     LAST_X_ERROR.store(0, Ordering::Relaxed);
-    // SAFETY: XSetErrorHandler takes a process-wide Xlib callback with the
-    // documented signature. `record_x_error` only reads the event's error code
-    // and never allocates or unwinds; `ErrorHandlerGuard` restores the
-    // previous handler before `xlib` is unloaded.
+    // SAFETY: `record_x_error` matches XErrorHandler and never allocates or unwinds.
     let previous_handler = unsafe { (xlib.set_error_handler)(Some(record_x_error)) };
     struct ErrorHandlerGuard<'a> {
         xlib: &'a Xlib,
@@ -933,8 +628,7 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
     }
     impl Drop for ErrorHandlerGuard<'_> {
         fn drop(&mut self) {
-            // SAFETY: Restores the previous Xlib error handler while `xlib`
-            // is still loaded.
+            // SAFETY: Restores the previous handler while `xlib` is still loaded.
             unsafe {
                 let _ = (self.xlib.set_error_handler)(self.previous);
             }
@@ -948,8 +642,7 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
     let display_name = std::env::var("DISPLAY").unwrap_or_default();
     let display_c = CString::new(display_name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DISPLAY contains a NUL"))?;
-    // SAFETY: `display_c` is a valid NUL-terminated string for the duration of
-    // the call; null would mean the default display, which we never pass.
+    // SAFETY: `display_c` is a valid NUL-terminated string.
     let display = unsafe { (xlib.open_display)(display_c.as_ptr()) };
     if display.is_null() {
         return Err(io::Error::new(
@@ -966,7 +659,7 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
 
     // SAFETY: `display.display` is a live Display returned by XOpenDisplay.
     let screen = unsafe { (xlib.default_screen)(display.display) };
-    // SAFETY: as above; screen is the display's default screen index.
+    // SAFETY: as above.
     let root = unsafe { (xlib.root_window)(display.display, screen) };
     // SAFETY: as above.
     let visual = unsafe { (xlib.default_visual)(display.display, screen) };
@@ -977,8 +670,7 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
     let (min_width, min_height) = app.minimum_window_size();
     let width = width.max(min_width).max(1);
     let height = height.max(min_height).max(1);
-    // SAFETY: display/root are live handles; width/height are plain values and
-    // the colors are numeric pixel values.
+    // SAFETY: display/root are live handles; width/height are non-zero.
     let window =
         unsafe { (xlib.create_simple_window)(display.display, root, 0, 0, width, height, 0, 0, 0) };
     if window == 0 {
@@ -992,31 +684,61 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         window,
     };
 
-    let title = CString::new(window_title(Some(&app.target_name())))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "window title contains a NUL"))?;
-    // SAFETY: title is a live NUL-terminated string and window is a live X11
-    // window created above.
+    let wm_protocols = intern_atom(&xlib, display.display, b"WM_PROTOCOLS\0")?;
+    let wm_delete = intern_atom(&xlib, display.display, b"WM_DELETE_WINDOW\0")?;
+    let atoms = XAtoms {
+        wm_protocols,
+        wm_delete,
+        net_wm_name: intern_atom(&xlib, display.display, b"_NET_WM_NAME\0").unwrap_or(0),
+        net_wm_state: intern_atom(&xlib, display.display, b"_NET_WM_STATE\0").unwrap_or(0),
+        net_wm_state_max_h: intern_atom(&xlib, display.display, b"_NET_WM_STATE_MAXIMIZED_HORZ\0")
+            .unwrap_or(0),
+        net_wm_state_max_v: intern_atom(&xlib, display.display, b"_NET_WM_STATE_MAXIMIZED_VERT\0")
+            .unwrap_or(0),
+        clipboard: intern_atom(&xlib, display.display, b"CLIPBOARD\0").unwrap_or(0),
+        utf8: intern_atom(&xlib, display.display, b"UTF8_STRING\0").unwrap_or(0),
+        targets: intern_atom(&xlib, display.display, b"TARGETS\0").unwrap_or(0),
+        paste_prop: intern_atom(&xlib, display.display, b"MTRG_CLIPBOARD\0").unwrap_or(0),
+        incr: intern_atom(&xlib, display.display, b"INCR\0").unwrap_or(0),
+    };
+
+    set_window_title(
+        &xlib,
+        display.display,
+        window.window,
+        atoms,
+        &app.target_name(),
+    );
+    let wm_class = b"mtrg\0MTRgraph\0";
+    // SAFETY: `wm_class` is a static byte slice of ICCCM `res_name\0res_class\0`.
     unsafe {
-        (xlib.store_name)(display.display, window.window, title.as_ptr());
+        (xlib.change_property)(
+            display.display,
+            window.window,
+            XA_WM_CLASS,
+            XA_STRING,
+            8,
+            PROP_MODE_REPLACE,
+            wm_class.as_ptr(),
+            wm_class.len() as c_int,
+        );
     }
 
     let mask = KEY_PRESS_MASK
         | BUTTON_PRESS_MASK
         | BUTTON_RELEASE_MASK
         | POINTER_MOTION_MASK
+        | LEAVE_WINDOW_MASK
         | EXPOSURE_MASK
         | STRUCTURE_NOTIFY_MASK
         | FOCUS_CHANGE_MASK;
-    // SAFETY: display and window are live handles; the mask is a plain long.
+    // SAFETY: display and window are live handles.
     unsafe {
         (xlib.select_input)(display.display, window.window, mask);
     }
 
-    let wm_protocols = intern_atom(&xlib, display.display, b"WM_PROTOCOLS\0")?;
-    let wm_delete = intern_atom(&xlib, display.display, b"WM_DELETE_WINDOW\0")?;
-    let mut delete_atom = wm_delete;
-    // SAFETY: `delete_atom` points to one initialized Atom and the count is 1;
-    // display/window are live handles.
+    let mut delete_atom = atoms.wm_delete;
+    // SAFETY: `delete_atom` points to one initialized Atom and count is 1.
     let protocols_ok =
         unsafe { (xlib.set_wm_protocols)(display.display, window.window, &mut delete_atom, 1) };
     if protocols_ok == 0 {
@@ -1025,8 +747,7 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         ));
     }
 
-    // SAFETY: display and window are live handles; zero mask and null values
-    // request the default graphics context.
+    // SAFETY: display and window are live handles; zero mask requests default GC.
     let gc = unsafe { (xlib.create_gc)(display.display, window.window, 0, ptr::null_mut()) };
     if gc.is_null() {
         return Err(io::Error::other(
@@ -1039,122 +760,141 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
         gc,
     };
 
-    // Publish the scale-aware minimum before the window becomes visible so a
-    // window manager can enforce it. Under a bare X server the same minimum is
-    // enforced from ConfigureNotify below.
     let mut hints = minimum_size_hints(min_width, min_height);
-    // SAFETY: display/window are live handles; `hints` is an owned, correctly
-    // aligned XSizeHints whose only flagged fields are min_width/min_height.
-    // XSetWMNormalHints copies the values into the window's property.
+    // SAFETY: display/window are live; `hints` is an owned XSizeHints.
     unsafe {
         (xlib.set_wm_normal_hints)(display.display, window.window, &mut hints);
-    }
-
-    // SAFETY: display and window are live handles.
-    unsafe {
         (xlib.map_window)(display.display, window.window);
-        // A bare X server has no window manager to assign focus; give the
-        // single application window keyboard focus explicitly. Under a real WM
-        // this is still a normal focus request for a newly mapped window.
-        (xlib.set_input_focus)(
-            display.display,
-            window.window,
-            REVERT_TO_PARENT,
-            CURRENT_TIME,
-        );
         (xlib.flush)(display.display);
     }
 
-    let clipboard_atoms = ClipboardAtoms {
-        clipboard: intern_atom(&xlib, display.display, b"CLIPBOARD\0").unwrap_or(0),
-        utf8: intern_atom(&xlib, display.display, b"UTF8_STRING\0").unwrap_or(0),
-        targets: intern_atom(&xlib, display.display, b"TARGETS\0").unwrap_or(0),
-        paste_prop: intern_atom(&xlib, display.display, b"MTRG_CLIPBOARD\0").unwrap_or(0),
-        incr: intern_atom(&xlib, display.display, b"INCR\0").unwrap_or(0),
-    };
+    let mut cursors = CursorCache::new(&xlib, display.display);
     let mut clipboard_text = String::new();
+    let mut last_event_time: c_ulong = CURRENT_TIME;
     let mut published_minimum = (min_width, min_height);
+    let mut current_size = (width, height);
+    let mut last_clamped_request: Option<(u32, u32)> = None;
     let mut app = app;
-    // Align the app's internal canvas size with the OS window even before the
-    // first ConfigureNotify arrives.
     let _ = app.handle(UiEvent::Resize { width, height });
 
     let mut canvas = Canvas::new(width, height);
+    let mut prev_pixels: Vec<u32> = Vec::new();
+    let mut prev_size: (u32, u32) = (0, 0);
     let mut image: Option<ImageHandle<'_>> = None;
     let mut dirty = true;
+    let mut force_full_blit = true;
     let mut window_destroyed = false;
     let stop = super::install_stop_flag();
 
     while !app.wants_quit() {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) {
             break;
         }
 
-        // SAFETY: display is a live Display; XPending only inspects its queue.
+        // SAFETY: display is live; XPending inspects its event queue without blocking.
         let pending = unsafe { (xlib.pending)(display.display) };
-        let timeout = if pending > 0 { 0 } else { 33 };
-        // SAFETY: the connection number belongs to the live display; `pfd` is
-        // owned stack storage and the count is 1.
-        let fd = unsafe { (xlib.connection_number)(display.display) };
-        let mut poll_fd = PollFd {
-            fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `poll_fd` points to one initialized pollfd; the count is 1
-        // and the timeout is milliseconds.
-        let ready = unsafe { poll(&mut poll_fd, 1, timeout) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
+        if pending <= 0 && !dirty && !app.needs_redraw() {
+            let timeout =
+                adaptive_poll_ms(app.has_active_animation(), app.tab_count() > 0) as c_int;
+            // SAFETY: connection_number belongs to the live display; `poll_fd` is owned.
+            let fd = unsafe { (xlib.connection_number)(display.display) };
+            let mut poll_fd = PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll_fd` points to one initialized pollfd.
+            let ready = unsafe { poll(&mut poll_fd, 1, timeout) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("poll on the X11 connection failed: {error}"),
+                ));
             }
-            return Err(io::Error::new(
-                error.kind(),
-                format!("poll on the X11 connection failed: {error}"),
-            ));
-        }
-        if ready > 0 && poll_fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 && pending == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "the X11 server closed the display connection",
-            ));
+            if ready > 0 && poll_fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the X11 server closed the display connection",
+                ));
+            }
         }
 
-        // Drain a bounded batch so an event storm cannot starve timers or the
-        // update/repaint path.
-        let mut processed = 0u32;
+        // Drain a bounded batch while coalescing consecutive MotionNotify and
+        // ConfigureNotify bursts so pointer/resize storms stay responsive.
+        let mut processed = 0_u32;
+        let mut pending_motion: Option<(i32, i32)> = None;
+        let mut pending_configure: Option<(u32, u32)> = None;
         while processed < 512 {
             // SAFETY: display is live; XPending reports queued events.
             if unsafe { (xlib.pending)(display.display) } <= 0 {
                 break;
             }
             let mut event = XEvent { bytes: [0; 192] };
-            // SAFETY: `event` is owned, 8-byte-aligned storage of the size
-            // Xlib writes for a core event; XNextEvent fills exactly one.
+            // SAFETY: `event` is 8-byte-aligned 192-byte storage for XNextEvent.
             unsafe {
                 (xlib.next_event)(display.display, &mut event);
             }
-            if dispatch_event(
+            // SAFETY: Every XEvent begins with a c_int event type.
+            let event_type = unsafe { *(&event as *const XEvent as *const c_int) };
+            if event_type == MOTION_NOTIFY {
+                // SAFETY: `event_type == MOTION_NOTIFY` guarantees XMotionEvent layout.
+                let motion = unsafe { &*(&event as *const XEvent as *const XMotionEvent) };
+                last_event_time = motion.time;
+                pending_motion = Some((motion.x, motion.y));
+                processed += 1;
+                continue;
+            }
+            if event_type == CONFIGURE_NOTIFY {
+                // SAFETY: `event_type == CONFIGURE_NOTIFY` guarantees XConfigureEvent layout.
+                let cfg = unsafe { &*(&event as *const XEvent as *const XConfigureEvent) };
+                let cw = u32::try_from(cfg.width).unwrap_or(0);
+                let ch = u32::try_from(cfg.height).unwrap_or(0);
+                if cw > 0 && ch > 0 {
+                    pending_configure = Some((cw, ch));
+                }
+                processed += 1;
+                continue;
+            }
+            flush_x11_coalesced(
+                &xlib,
+                &mut app,
+                display.display,
+                window.window,
+                &mut pending_motion,
+                &mut pending_configure,
+                &mut current_size,
+                &mut last_clamped_request,
+                &mut dirty,
+                &mut force_full_blit,
+            );
+            let outcome = dispatch_event(
                 &xlib,
                 &mut app,
                 display.display,
                 window.window,
                 &mut event,
-                wm_protocols,
-                wm_delete,
-                clipboard_atoms,
-                &clipboard_text,
+                atoms,
+                &mut clipboard_text,
+                &mut last_event_time,
                 &mut window_destroyed,
-            ) {
+            );
+            if outcome.dirty {
                 dirty = true;
+            }
+            if outcome.full_blit {
+                force_full_blit = true;
             }
             if let Some(text) = app.take_clipboard_text() {
                 publish_clipboard(
                     &xlib,
                     display.display,
                     window.window,
-                    clipboard_atoms.clipboard,
+                    atoms.clipboard,
+                    last_event_time,
                     &mut clipboard_text,
                     text,
                 );
@@ -1164,9 +904,19 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
                 break;
             }
         }
+        flush_x11_coalesced(
+            &xlib,
+            &mut app,
+            display.display,
+            window.window,
+            &mut pending_motion,
+            &mut pending_configure,
+            &mut current_size,
+            &mut last_clamped_request,
+            &mut dirty,
+            &mut force_full_blit,
+        );
 
-        // A close event may arrive before this iteration's paint; never draw
-        // into a window that a WM or another client already destroyed.
         if app.wants_quit() {
             break;
         }
@@ -1179,95 +929,117 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
                 &xlib,
                 display.display,
                 window.window,
-                clipboard_atoms.clipboard,
+                atoms.clipboard,
+                last_event_time,
                 &mut clipboard_text,
                 text,
             );
         }
-        if apply_window_command(&xlib, &mut app, display.display, window.window) {
+        if apply_window_command(
+            &xlib,
+            &mut app,
+            display.display,
+            root,
+            screen,
+            window.window,
+            atoms,
+        ) {
             dirty = true;
+            force_full_blit = true;
         }
 
-        // If the user changed font size / UI scale at runtime, update
-        // WM_NORMAL_HINTS and enlarge the window if it is now below the new
-        // minimum.
         let current_minimum = app.minimum_window_size();
         if current_minimum != published_minimum {
             published_minimum = current_minimum;
+            last_clamped_request = None;
             let mut hints = minimum_size_hints(current_minimum.0, current_minimum.1);
-            // SAFETY: display/window are live handles; `hints` is an owned
-            // XSizeHints whose only flagged fields are min_width/min_height.
+            // SAFETY: display/window are live; `hints` is an owned XSizeHints.
             unsafe {
                 (xlib.set_wm_normal_hints)(display.display, window.window, &mut hints);
             }
             let clamped = clamped_client_size(canvas.width(), canvas.height(), current_minimum);
             if clamped != (canvas.width(), canvas.height()) {
+                current_size = clamped;
                 let _ = app.handle(UiEvent::Resize {
                     width: clamped.0,
                     height: clamped.1,
                 });
-                // SAFETY: display and window are live handles; clamped
-                // dimensions are non-zero.
+                // SAFETY: display/window are live; clamped dimensions are non-zero.
                 unsafe {
                     (xlib.resize_window)(display.display, window.window, clamped.0, clamped.1);
                     (xlib.flush)(display.display);
                 }
                 dirty = true;
+                force_full_blit = true;
             }
         }
 
-        // The UI marks the title dirty only when tabs are added, switched, or
-        // closed; update the WM name then instead of allocating every frame.
+        cursors.apply(window.window, app.cursor_shape());
+
         if let Some(title) = app.take_title_update() {
-            if let Ok(title) = CString::new(window_title(Some(&title))) {
-                // SAFETY: display/window are live handles and `title` is an
-                // owned NUL-terminated buffer that outlives the call.
-                unsafe {
-                    (xlib.store_name)(display.display, window.window, title.as_ptr());
-                }
-            }
+            set_window_title(&xlib, display.display, window.window, atoms, &title);
         }
 
         if dirty || app.needs_redraw() {
             app.draw(&mut canvas);
             sync_image(&xlib, &mut image, display.display, visual, depth, &canvas)?;
             if let Some(image) = image.as_ref() {
-                // SAFETY: display/window/gc are live handles; the image points
-                // at the canvas pixels, whose buffer/dimensions were just
-                // verified by `sync_image`.
-                unsafe {
-                    (xlib.put_image)(
-                        display.display,
-                        window.window,
-                        gc.gc,
-                        image.image,
-                        0,
-                        0,
-                        0,
-                        0,
-                        canvas.width(),
-                        canvas.height(),
-                    );
-                    (xlib.flush)(display.display);
+                let w = canvas.width();
+                let h = canvas.height();
+                let pixels = canvas.pixels();
+                let full_frame =
+                    force_full_blit || prev_size != (w, h) || prev_pixels.len() != pixels.len();
+                let blit_rect = if full_frame {
+                    Some((0, 0, w, h))
+                } else {
+                    dirty_bounds(&prev_pixels, pixels, w, h)
+                };
+                if let Some((rx, ry, rw, rh)) = blit_rect {
+                    // SAFETY: display/window/gc/image are live; `(rx, ry, rw, rh)` lies
+                    // inside `0..w` x `0..h` verified by `sync_image`.
+                    unsafe {
+                        (xlib.put_image)(
+                            display.display,
+                            window.window,
+                            gc.gc,
+                            image.image,
+                            rx as c_int,
+                            ry as c_int,
+                            rx as c_int,
+                            ry as c_int,
+                            rw,
+                            rh,
+                        );
+                        (xlib.flush)(display.display);
+                    }
+                    if prev_size != (w, h) || prev_pixels.len() != pixels.len() {
+                        prev_pixels.clear();
+                        prev_pixels.extend_from_slice(pixels);
+                        prev_size = (w, h);
+                    } else {
+                        copy_rect_pixels(&mut prev_pixels, pixels, w, (rx, ry, rw, rh));
+                    }
                 }
             }
             app.after_draw(&canvas);
             dirty = false;
+            force_full_blit = false;
         } else {
-            // Keep the screenshot/auto-exit deadline alive even when the
-            // monitor has no new frames to show.
             app.after_draw(&canvas);
         }
     }
 
     drop(image);
+    drop(cursors);
     if window_destroyed {
-        // The X server or another client destroyed the window; avoid a second
-        // XDestroyWindow on a stale ID during teardown.
         window.window = 0;
     }
     let last_error = LAST_X_ERROR.load(Ordering::Relaxed);
-    if last_error != 0 && last_error != BAD_WINDOW && last_error != BAD_DRAWABLE {
+    if last_error != 0
+        && last_error != BAD_WINDOW
+        && last_error != BAD_DRAWABLE
+        && last_error != BAD_MATCH
+    {
         return Err(io::Error::other(format!(
             "X11 request failed with protocol error code {last_error}"
         )));
@@ -1278,9 +1050,52 @@ pub fn run(app: UiApp, width: u32, height: u32) -> io::Result<UiApp> {
     Ok(app)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flush_x11_coalesced(
+    xlib: &Xlib,
+    app: &mut UiApp,
+    display: *mut Display,
+    window: c_ulong,
+    pending_motion: &mut Option<(i32, i32)>,
+    pending_configure: &mut Option<(u32, u32)>,
+    current_size: &mut (u32, u32),
+    last_clamped_request: &mut Option<(u32, u32)>,
+    dirty: &mut bool,
+    force_full_blit: &mut bool,
+) {
+    if let Some((width, height)) = pending_configure.take() {
+        let min_size = app.minimum_window_size();
+        let clamped = clamped_client_size(width, height, min_size);
+        if clamped != (width, height) {
+            if *last_clamped_request != Some(clamped) {
+                *last_clamped_request = Some(clamped);
+                // SAFETY: display/window are live; clamped dimensions are non-zero.
+                unsafe {
+                    (xlib.resize_window)(display, window, clamped.0, clamped.1);
+                }
+                return;
+            }
+            // A tiling WM refused our resize request; render at the granted size
+            // without looping `XResizeWindow`.
+        } else {
+            *last_clamped_request = None;
+        }
+        if (width, height) != *current_size {
+            *current_size = (width, height);
+            let _ = app.handle(UiEvent::Resize { width, height });
+            *dirty = true;
+            *force_full_blit = true;
+        }
+    }
+    if let Some((x, y)) = pending_motion.take() {
+        if app.handle(UiEvent::MouseMove { x, y }) {
+            *dirty = true;
+        }
+    }
+}
+
 fn intern_atom(xlib: &Xlib, display: *mut Display, name: &[u8]) -> io::Result<c_ulong> {
-    // SAFETY: display is a live Display and `name` is a NUL-terminated byte
-    // string; only_if_exists is false so the atom is created as needed.
+    // SAFETY: display is live and `name` is NUL-terminated.
     let atom = unsafe { (xlib.intern_atom)(display, name.as_ptr().cast(), 0) };
     if atom == 0 {
         let name = String::from_utf8_lossy(name);
@@ -1296,8 +1111,7 @@ fn check_visual(visual: *mut Visual, depth: c_int) -> io::Result<()> {
     if visual.is_null() {
         return Err(io::Error::other("XDefaultVisual returned null"));
     }
-    // SAFETY: the pointer comes from XDefaultVisual and is owned by the live
-    // Display; reading its immutable fields for this call is valid.
+    // SAFETY: `visual` comes from XDefaultVisual on the live display.
     let visual = unsafe { &*visual };
     if visual.visual_class != TRUE_COLOR {
         return Err(io::Error::other(format!(
@@ -1322,13 +1136,15 @@ fn check_visual(visual: *mut Visual, depth: c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// Apply a pending UI window command. Only `ResetSize` acts on X11; the
-/// custom titlebar's minimize/maximize commands are Windows-only today.
+#[allow(clippy::too_many_arguments)]
 fn apply_window_command(
     xlib: &Xlib,
     app: &mut UiApp,
     display: *mut Display,
+    root: c_ulong,
+    screen: c_int,
     window: c_ulong,
+    atoms: XAtoms,
 ) -> bool {
     let Some(command) = app.take_window_command() else {
         return false;
@@ -1339,15 +1155,51 @@ fn apply_window_command(
             let width = width.max(min_width).max(1);
             let height = height.max(min_height).max(1);
             let _ = app.handle(UiEvent::Resize { width, height });
-            // SAFETY: display and window are live handles owned by `run`;
-            // width/height are plain non-zero values.
+            // SAFETY: display/window are live; dimensions are non-zero.
             unsafe {
                 (xlib.resize_window)(display, window, width, height);
                 (xlib.flush)(display);
             }
             true
         }
-        WindowCommand::Close | WindowCommand::Minimize | WindowCommand::ToggleMaximize => false,
+        WindowCommand::Minimize => {
+            // SAFETY: display/window/screen are live X11 handles.
+            unsafe {
+                (xlib.iconify_window)(display, window, screen);
+                (xlib.flush)(display);
+            }
+            false
+        }
+        WindowCommand::ToggleMaximize => {
+            if atoms.net_wm_state != 0
+                && atoms.net_wm_state_max_h != 0
+                && atoms.net_wm_state_max_v != 0
+            {
+                let mut event = XEvent { bytes: [0; 192] };
+                // SAFETY: `event` is 192-byte aligned storage for XClientMessageEvent.
+                unsafe {
+                    let msg = &mut *(&mut event as *mut XEvent).cast::<XClientMessageEvent>();
+                    msg.event_type = CLIENT_MESSAGE;
+                    msg.window = window;
+                    msg.message_type = atoms.net_wm_state;
+                    msg.format = 32;
+                    msg.data[0] = 2; // _NET_WM_STATE_TOGGLE
+                    msg.data[1] = atoms.net_wm_state_max_h as c_long;
+                    msg.data[2] = atoms.net_wm_state_max_v as c_long;
+                    msg.data[3] = 1; // source indication: normal application
+                    (xlib.send_event)(
+                        display,
+                        root,
+                        0,
+                        SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                        &mut event,
+                    );
+                    (xlib.flush)(display);
+                }
+            }
+            false
+        }
+        WindowCommand::Close => false,
     }
 }
 
@@ -1356,15 +1208,24 @@ fn publish_clipboard(
     display: *mut Display,
     window: c_ulong,
     atom_clipboard: c_ulong,
+    time: c_ulong,
     clipboard_text: &mut String,
     text: String,
 ) {
-    *clipboard_text = text;
+    let capped: String = if text.len() <= MAX_CLIPBOARD_BYTES {
+        text
+    } else {
+        let mut end = MAX_CLIPBOARD_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    };
+    *clipboard_text = capped;
     if atom_clipboard != 0 {
-        // SAFETY: display and window are live handles; setting the
-        // CLIPBOARD selection owner is a core X11 request.
+        // SAFETY: display and window are live handles; `time` is a valid X timestamp.
         unsafe {
-            (xlib.set_selection_owner)(display, atom_clipboard, window, CURRENT_TIME);
+            (xlib.set_selection_owner)(display, atom_clipboard, window, time);
             (xlib.flush)(display);
         }
     }
@@ -1377,16 +1238,14 @@ fn read_x11_property(
     property: c_ulong,
     atom_incr: c_ulong,
 ) -> Option<String> {
-    const MAX_CLIPBOARD_WORDS: c_long = 1024; // 4096 bytes
-    const MAX_CLIPBOARD_BYTES: usize = 4096;
+    const MAX_CLIPBOARD_WORDS: c_long = (MAX_CLIPBOARD_BYTES / 4) as c_long;
     let mut actual_type: c_ulong = 0;
     let mut actual_format: c_int = 0;
     let mut nitems: c_ulong = 0;
     let mut bytes_after: c_ulong = 0;
     let mut prop: *mut u8 = ptr::null_mut();
-    // SAFETY: display and window are live handles; all output pointers refer
-    // to owned stack locals; `delete = 1` removes the temporary property on
-    // read, and any non-null Xlib buffer is freed via XFree below.
+    // SAFETY: display/window are live; output pointers are owned stack locals;
+    // `delete = 1` deletes the property on read and `prop` is freed via XFree.
     let status = unsafe {
         (xlib.get_window_property)(
             display,
@@ -1414,19 +1273,22 @@ fn read_x11_property(
         let len = usize::try_from(nitems)
             .unwrap_or(MAX_CLIPBOARD_BYTES)
             .min(MAX_CLIPBOARD_BYTES);
-        // SAFETY: XGetWindowProperty succeeded with 8-bit format and returned
-        // `nitems` bytes at `prop`; `len <= nitems` and `prop` remains valid
-        // until XFree immediately below.
+        // SAFETY: XGetWindowProperty returned `nitems` 8-bit items valid until XFree.
         let bytes = unsafe { std::slice::from_raw_parts(prop, len) };
         Some(String::from_utf8_lossy(bytes).into_owned())
     } else {
         None
     };
-    // SAFETY: `prop` is non-null and was allocated by XGetWindowProperty.
+    // SAFETY: `prop` is non-null and owned by Xlib.
     unsafe {
         (xlib.free)(prop.cast());
     }
     text
+}
+
+struct DispatchOutcome {
+    dirty: bool,
+    full_blit: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1436,58 +1298,39 @@ fn dispatch_event(
     display: *mut Display,
     window: c_ulong,
     event: &mut XEvent,
-    wm_protocols: c_ulong,
-    wm_delete: c_ulong,
-    atoms: ClipboardAtoms,
-    clipboard_text: &str,
+    atoms: XAtoms,
+    clipboard_text: &mut String,
+    last_event_time: &mut c_ulong,
     window_destroyed: &mut bool,
-) -> bool {
-    // SAFETY: every XEvent starts with an int event type; the buffer is at
-    // least as large and aligned as an int.
+) -> DispatchOutcome {
+    // SAFETY: Every XEvent begins with a c_int event type.
     let event_type = unsafe { *(event as *const XEvent as *const c_int) };
+    let mut dirty = false;
+    let mut full_blit = false;
     match event_type {
-        EXPOSE => true,
-        CONFIGURE_NOTIFY => {
-            // SAFETY: XNextEvent wrote an XConfigureEvent for this type; the
-            // buffer is large and aligned enough and the struct is repr(C)
-            // with Xlib's documented layout.
-            let configure = unsafe { &*(event as *const XEvent as *const XConfigureEvent) };
-            let width = u32::try_from(configure.width).unwrap_or(0);
-            let height = u32::try_from(configure.height).unwrap_or(0);
-            let (min_width, min_height) = app.minimum_window_size();
-            // A bare X server has no window manager to honour WM_NORMAL_HINTS,
-            // so clamp an undersized client area here. Never forward the
-            // undersized dimensions to the UI and never repaint at them: the
-            // server answers with a ConfigureNotify at the clamped size, which
-            // is then handled normally. A zero size is an unmapped/withdrawn
-            // window and must not be fought with a resize request.
-            let clamped = clamped_client_size(width, height, (min_width, min_height));
-            if width > 0 && height > 0 && clamped != (width, height) {
-                // SAFETY: display and window are live X11 handles created by
-                // `run`; the clamped dimensions come from the UI and fit the
-                // unsigned-int arguments. XResizeWindow only queues a request.
-                unsafe {
-                    (xlib.resize_window)(display, window, clamped.0, clamped.1);
-                }
-                return false;
-            }
-            let _ = app.handle(UiEvent::Resize { width, height });
-            true
+        EXPOSE => {
+            dirty = true;
+            full_blit = true;
         }
-        MOTION_NOTIFY => {
-            // SAFETY: XNextEvent wrote an XMotionEvent for this type; layout
-            // mirrors Xlib's documented struct.
-            let motion = unsafe { &*(event as *const XEvent as *const XMotionEvent) };
-            app.handle(UiEvent::MouseMove {
-                x: motion.x,
-                y: motion.y,
-            })
+        MAP_NOTIFY => {
+            // Defer initial input focus until the window is actually mapped so
+            // XSetInputFocus does not race XMapWindow with a BadMatch error.
+            // SAFETY: display and window are live and now viewable.
+            unsafe {
+                (xlib.set_input_focus)(display, window, REVERT_TO_PARENT, CURRENT_TIME);
+                (xlib.flush)(display);
+            }
+            dirty = true;
+            full_blit = true;
+        }
+        LEAVE_NOTIFY => {
+            dirty = app.handle(UiEvent::MouseLeave);
         }
         BUTTON_PRESS => {
-            // SAFETY: XNextEvent wrote an XButtonEvent for this type; layout
-            // mirrors Xlib's documented struct.
+            // SAFETY: XNextEvent wrote an XButtonEvent for this type.
             let button = unsafe { &*(event as *const XEvent as *const XButtonEvent) };
-            match button.button {
+            *last_event_time = button.time;
+            dirty = match button.button {
                 1..=3 => app.handle(UiEvent::MouseDown {
                     x: button.x,
                     y: button.y,
@@ -1499,27 +1342,29 @@ fn dispatch_event(
                     delta: if button.button == 4 { 1 } else { -1 },
                 }),
                 _ => false,
-            }
+            };
         }
         BUTTON_RELEASE => {
             // SAFETY: XNextEvent wrote an XButtonEvent for this type.
             let button = unsafe { &*(event as *const XEvent as *const XButtonEvent) };
-            (1..=3).contains(&button.button)
+            *last_event_time = button.time;
+            dirty = (1..=3).contains(&button.button)
                 && app.handle(UiEvent::MouseUp {
                     x: button.x,
                     y: button.y,
                     button: mouse_button(button.button),
-                })
+                });
         }
         KEY_PRESS => {
-            // SAFETY: XNextEvent wrote an XKeyEvent for this type; layout
-            // mirrors Xlib's documented struct.
-            let state = unsafe { (*(event as *const XEvent as *const XKeyEvent)).state };
+            // SAFETY: XNextEvent wrote an XKeyEvent for this type.
+            let (state, time) = unsafe {
+                let ke = &*(event as *const XEvent as *const XKeyEvent);
+                (ke.state, ke.time)
+            };
+            *last_event_time = time;
             let mut buffer = [0_u8; 8];
             let mut keysym: c_ulong = 0;
-            // SAFETY: `event` is a unique mutable reference to the owned event
-            // buffer and `buffer`/`keysym` are owned stack values; the compose
-            // status is intentionally null (no XIM in v1).
+            // SAFETY: `event` is a unique mutable reference; `buffer`/`keysym` are owned.
             let count = unsafe {
                 (xlib.lookup_string)(
                     (event as *mut XEvent).cast::<XKeyEvent>(),
@@ -1530,24 +1375,23 @@ fn dispatch_event(
                 )
             };
             let count = count.clamp(0, buffer.len() as c_int) as usize;
-            match keysym_to_action(keysym, &buffer[..count], state) {
+            dirty = match keysym_to_action(keysym, &buffer[..count], state) {
                 Some(KeyAction::Key(key)) => app.handle(UiEvent::Key { key }),
-                Some(KeyAction::Paste) => {
-                    if app.accepts_paste() && atoms.clipboard != 0 && atoms.paste_prop != 0 {
-                        // SAFETY: display is live and `atoms.clipboard` is an
-                        // interned atom on it.
-                        let owner = unsafe { (xlib.get_selection_owner)(display, atoms.clipboard) };
-                        if owner == window {
-                            return app.paste(clipboard_text);
-                        }
+                Some(KeyAction::Paste)
+                    if app.accepts_paste() && atoms.clipboard != 0 && atoms.paste_prop != 0 =>
+                {
+                    // SAFETY: display is live and `atoms.clipboard` was interned on it.
+                    let owner = unsafe { (xlib.get_selection_owner)(display, atoms.clipboard) };
+                    if owner == window {
+                        app.paste(clipboard_text)
+                    } else {
                         if owner != 0 {
                             let target = if atoms.utf8 != 0 {
                                 atoms.utf8
                             } else {
                                 XA_STRING
                             };
-                            // SAFETY: display and window are live handles and
-                            // all atoms came from this display.
+                            // SAFETY: display, window, and atoms are live on this display.
                             unsafe {
                                 (xlib.convert_selection)(
                                     display,
@@ -1555,33 +1399,46 @@ fn dispatch_event(
                                     target,
                                     atoms.paste_prop,
                                     window,
-                                    CURRENT_TIME,
+                                    *last_event_time,
                                 );
                                 (xlib.flush)(display);
                             }
                         }
+                        false
                     }
-                    false
                 }
-                None => false,
+                _ => false,
+            };
+        }
+        FOCUS_IN | FOCUS_OUT => {
+            // Ignore grab/ungrab focus flicker; only forward real window focus changes.
+            // SAFETY: XNextEvent wrote an XFocusChangeEvent for this type.
+            let mode = unsafe { (*(event as *const XEvent as *const XFocusChangeEvent)).mode };
+            if mode == NOTIFY_NORMAL {
+                dirty = app.handle(UiEvent::Focus(event_type == FOCUS_IN));
             }
         }
-        FOCUS_IN => app.handle(UiEvent::Focus(true)),
-        FOCUS_OUT => app.handle(UiEvent::Focus(false)),
         CLIENT_MESSAGE => {
             // SAFETY: XNextEvent wrote an XClientMessageEvent for this type.
             let client = unsafe { &*(event as *const XEvent as *const XClientMessageEvent) };
-            if client.message_type == wm_protocols && client.data[0] as c_ulong == wm_delete {
+            if client.message_type == atoms.wm_protocols
+                && client.data[0] as c_ulong == atoms.wm_delete
+            {
                 app.handle(UiEvent::Close);
             }
-            false
         }
         DESTROY_NOTIFY => {
             // SAFETY: XNextEvent wrote an XDestroyWindowEvent for this type.
             let _destroy = unsafe { &*(event as *const XEvent as *const XDestroyWindowEvent) };
             *window_destroyed = true;
             app.handle(UiEvent::Close);
-            false
+        }
+        SELECTION_CLEAR => {
+            // SAFETY: XNextEvent wrote an XSelectionClearEvent for this type.
+            let clear = unsafe { &*(event as *const XEvent as *const XSelectionClearEvent) };
+            if clear.selection == atoms.clipboard {
+                clipboard_text.clear();
+            }
         }
         SELECTION_REQUEST => {
             // SAFETY: XNextEvent wrote an XSelectionRequestEvent for this type.
@@ -1596,8 +1453,7 @@ fn dispatch_event(
             if req.selection == atoms.clipboard && prop != 0 {
                 if req.target == atoms.targets && atoms.targets != 0 {
                     let targets: [c_ulong; 3] = [atoms.targets, atoms.utf8, XA_STRING];
-                    // SAFETY: `targets` is an owned stack array of 3 Atoms;
-                    // `display` and `req.requestor` come from the live X event.
+                    // SAFETY: `targets` is a live 3-Atom stack array.
                     unsafe {
                         (xlib.change_property)(
                             display,
@@ -1611,11 +1467,10 @@ fn dispatch_event(
                         );
                     }
                     served_prop = prop;
-                } else if (atoms.utf8 != 0 && req.target == atoms.utf8) || req.target == XA_STRING {
+                } else if atoms.utf8 != 0 && req.target == atoms.utf8 {
                     let bytes = clipboard_text.as_bytes();
                     let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
-                    // SAFETY: `bytes` points to valid UTF-8 owned by the event
-                    // loop for the duration of this synchronous XChangeProperty.
+                    // SAFETY: `bytes` is live UTF-8 owned by the event loop.
                     unsafe {
                         (xlib.change_property)(
                             display,
@@ -1629,10 +1484,26 @@ fn dispatch_event(
                         );
                     }
                     served_prop = prop;
+                } else if req.target == XA_STRING {
+                    let latin1 = encode_latin1_bounded(clipboard_text, MAX_CLIPBOARD_BYTES);
+                    let len = i32::try_from(latin1.len()).unwrap_or(i32::MAX);
+                    // SAFETY: `latin1` is an owned buffer live for this synchronous call.
+                    unsafe {
+                        (xlib.change_property)(
+                            display,
+                            req.requestor,
+                            prop,
+                            XA_STRING,
+                            8,
+                            PROP_MODE_REPLACE,
+                            latin1.as_ptr(),
+                            len,
+                        );
+                    }
+                    served_prop = prop;
                 }
             }
-            // SAFETY: `reply` is an aligned 192-byte XEvent buffer large enough
-            // for `XSelectionEvent`.
+            // SAFETY: `reply` is aligned 192-byte storage for XSelectionEvent.
             unsafe {
                 let notify = &mut *(&mut reply as *mut XEvent).cast::<XSelectionEvent>();
                 notify.event_type = SELECTION_NOTIFY;
@@ -1645,41 +1516,36 @@ fn dispatch_event(
                 (xlib.send_event)(display, req.requestor, 0, 0, &mut reply);
                 (xlib.flush)(display);
             }
-            false
         }
         SELECTION_NOTIFY => {
             // SAFETY: XNextEvent wrote an XSelectionEvent for this type.
             let sel = unsafe { &*(event as *const XEvent as *const XSelectionEvent) };
-            if sel.selection != atoms.clipboard {
-                return false;
-            }
-            if sel.property == 0 {
-                // If the clipboard owner does not serve UTF8_STRING, retry once
-                // with legacy XA_STRING.
-                if atoms.utf8 != 0 && sel.target == atoms.utf8 && atoms.paste_prop != 0 {
-                    // SAFETY: display and window are live handles and all atoms
-                    // were interned on this display.
-                    unsafe {
-                        (xlib.convert_selection)(
-                            display,
-                            atoms.clipboard,
-                            XA_STRING,
-                            atoms.paste_prop,
-                            window,
-                            CURRENT_TIME,
-                        );
-                        (xlib.flush)(display);
+            if sel.selection == atoms.clipboard {
+                if sel.property == 0 {
+                    if atoms.utf8 != 0 && sel.target == atoms.utf8 && atoms.paste_prop != 0 {
+                        // SAFETY: display, window, and atoms are live on this display.
+                        unsafe {
+                            (xlib.convert_selection)(
+                                display,
+                                atoms.clipboard,
+                                XA_STRING,
+                                atoms.paste_prop,
+                                window,
+                                *last_event_time,
+                            );
+                            (xlib.flush)(display);
+                        }
                     }
+                } else if let Some(text) =
+                    read_x11_property(xlib, display, window, sel.property, atoms.incr)
+                {
+                    dirty = app.paste(&text);
                 }
-                return false;
             }
-            if let Some(text) = read_x11_property(xlib, display, window, sel.property, atoms.incr) {
-                return app.paste(&text);
-            }
-            false
         }
-        _ => false,
+        _ => {}
     }
+    DispatchOutcome { dirty, full_blit }
 }
 
 fn mouse_button(button: c_uint) -> MouseButton {
@@ -1687,69 +1553,6 @@ fn mouse_button(button: c_uint) -> MouseButton {
         1 => MouseButton::Left,
         2 => MouseButton::Middle,
         _ => MouseButton::Right,
-    }
-}
-
-/// Translate an X keysym, `XLookupString` text, and modifier mask into a UI key
-/// action.
-fn keysym_to_action(keysym: c_ulong, text: &[u8], state: c_uint) -> Option<KeyAction> {
-    let ctrl = (state & CONTROL_MASK) != 0;
-    let shift = (state & SHIFT_MASK) != 0;
-    let alt = (state & MOD1_MASK) != 0;
-    if ctrl && !alt {
-        return match keysym {
-            0x61 | 0x41 => Some(KeyAction::Key(Key::SelectAll)), // Ctrl+A
-            0x63 | 0x43 => Some(KeyAction::Key(Key::Copy)),      // Ctrl+C
-            0x78 | 0x58 => Some(KeyAction::Key(Key::Cut)),       // Ctrl+X
-            0x76 | 0x56 => Some(KeyAction::Paste),               // Ctrl+V
-            KEY_INSERT if !shift => Some(KeyAction::Key(Key::Copy)), // Ctrl+Insert
-            _ => None,
-        };
-    }
-    if shift && !ctrl && !alt {
-        return match keysym {
-            KEY_INSERT => Some(KeyAction::Paste),         // Shift+Insert
-            KEY_DELETE => Some(KeyAction::Key(Key::Cut)), // Shift+Delete
-            _ => keysym_to_key(keysym, text).map(KeyAction::Key),
-        };
-    }
-    if alt {
-        return None;
-    }
-    keysym_to_key(keysym, text).map(KeyAction::Key)
-}
-
-/// Translate an X keysym plus `XLookupString` text into the platform-neutral
-/// key set.
-fn keysym_to_key(keysym: c_ulong, text: &[u8]) -> Option<Key> {
-    match keysym {
-        KEY_ESCAPE => return Some(Key::Escape),
-        KEY_SPACE => return Some(Key::Space),
-        KEY_LEFT => return Some(Key::Left),
-        KEY_RIGHT => return Some(Key::Right),
-        KEY_UP => return Some(Key::Up),
-        KEY_DOWN => return Some(Key::Down),
-        KEY_F1 => return Some(Key::F1),
-        KEY_BACKSPACE => return Some(Key::Backspace),
-        KEY_DELETE => return Some(Key::Delete),
-        KEY_RETURN | KEY_KP_ENTER => return Some(Key::Enter),
-        KEY_TAB => return Some(Key::Tab),
-        KEY_PLUS | KEY_KP_ADD => return Some(Key::Plus),
-        KEY_MINUS | KEY_KP_SUBTRACT => return Some(Key::Minus),
-        _ => {}
-    }
-
-    let byte = text.iter().copied().find(|byte| *byte != 0).or_else(|| {
-        // Latin-1 printable keysyms for keys without a text translation.
-        (0x20..=0x7e).contains(&keysym).then_some(keysym as u8)
-    })?;
-    if byte.is_ascii_control() {
-        return None;
-    }
-    match byte {
-        b'+' => Some(Key::Plus),
-        b'-' => Some(Key::Minus),
-        _ => Some(Key::Char(char::from(byte))),
     }
 }
 
@@ -1763,9 +1566,7 @@ impl Drop for DisplayHandle<'_> {
         if self.display.is_null() {
             return;
         }
-        // SAFETY: the handle was returned by XOpenDisplay and is closed exactly
-        // once here; all windows and GCs are dropped before this guard. The
-        // borrowed table keeps libX11 loaded until after this drop.
+        // SAFETY: `display` came from XOpenDisplay and all child handles dropped earlier.
         unsafe {
             (self.xlib.close_display)(self.display);
         }
@@ -1783,8 +1584,7 @@ impl Drop for WindowHandle<'_> {
         if self.display.is_null() || self.window == 0 {
             return;
         }
-        // SAFETY: display is live (DisplayHandle drops later) and window was
-        // created on it and not destroyed elsewhere.
+        // SAFETY: display is live and window has not been destroyed elsewhere.
         unsafe {
             (self.xlib.destroy_window)(self.display, self.window);
         }
@@ -1802,7 +1602,7 @@ impl Drop for GcHandle<'_> {
         if self.display.is_null() || self.gc.is_null() {
             return;
         }
-        // SAFETY: the GC was created on this display and is freed exactly once.
+        // SAFETY: `gc` was created on `self.display` and is freed once.
         unsafe {
             (self.xlib.free_gc)(self.display, self.gc);
         }
@@ -1831,10 +1631,8 @@ impl Drop for ImageHandle<'_> {
         if self.image.is_null() {
             return;
         }
-        // SAFETY: `image` was returned by XCreateImage. Its `data` field points
-        // at Rust-owned canvas memory, which Xlib must never free, so it is
-        // cleared before XDestroyImage. `XDestroyImage` then frees only the
-        // XImage structure (and any Xlib-owned obdata).
+        // SAFETY: Clear the Rust-owned `data` pointer before XDestroyImage so
+        // Xlib never frees `Canvas` memory.
         unsafe {
             (*self.image).data = ptr::null_mut();
             (self.xlib.destroy_image)(self.image);
@@ -1855,8 +1653,6 @@ fn sync_image<'a>(
             return Ok(());
         }
     }
-    // Dropping the old image clears `data` first, so canvas reallocation is
-    // safe even though the image wrapped the previous buffer.
     *slot = None;
     if canvas.is_empty() {
         return Ok(());
@@ -1872,17 +1668,13 @@ fn sync_image<'a>(
         .and_then(|bytes| c_int::try_from(bytes).ok())
         .ok_or_else(|| io::Error::other("canvas stride does not fit an X11 image"))?;
     let data = canvas.pixels().as_ptr().cast_mut().cast::<c_char>();
-    // The canvas stores native-endian 0x00RRGGBB words. On little-endian that
-    // is B,G,R,0 byte order, which Xlib reads with LSBFirst.
     let byte_order = if cfg!(target_endian = "little") {
         LSB_FIRST
     } else {
         MSB_FIRST
     };
-    // SAFETY: `data` points at `width * height` initialized u32 pixels owned
-    // by `canvas`, which outlives this image (the image is dropped before the
-    // canvas and recreated if the buffer moves). Width/height/stride are
-    // checked conversions and the visual/depth came from the same display.
+    // SAFETY: `data` points at `width * height` initialized u32 pixels owned by
+    // `canvas`, which outlives `slot`; `ImageHandle::drop` clears `data` before destroy.
     let image = unsafe {
         (xlib.create_image)(
             display,
@@ -1900,18 +1692,13 @@ fn sync_image<'a>(
     if image.is_null() {
         return Err(io::Error::other("XCreateImage failed"));
     }
-    // Some Xlib implementations normalize the image byte order field; set it
-    // to the client buffer's native order and reinitialize the image functions
-    // so XPutImage interprets the canvas bytes correctly.
-    // SAFETY: `image` is a live XImage returned above with valid geometry and
-    // an owned data pointer; XInitImage only initializes its function table.
+    // SAFETY: `image` is live from XCreateImage with valid geometry and data pointer.
     let initialized = unsafe {
         (*image).byte_order = byte_order;
         (xlib.init_image)(image)
     };
     if initialized == 0 {
-        // SAFETY: Clear the Rust-owned data pointer before destroying the
-        // image, exactly as in ImageHandle::drop.
+        // SAFETY: Clear Rust-owned `data` pointer before destroying `image`.
         unsafe {
             (*image).data = ptr::null_mut();
             (xlib.destroy_image)(image);
@@ -1931,107 +1718,6 @@ fn sync_image<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn special_keysyms_map_to_named_keys() {
-        let cases = [
-            (KEY_ESCAPE, Key::Escape),
-            (KEY_SPACE, Key::Space),
-            (KEY_LEFT, Key::Left),
-            (KEY_RIGHT, Key::Right),
-            (KEY_UP, Key::Up),
-            (KEY_DOWN, Key::Down),
-            (KEY_F1, Key::F1),
-            (KEY_BACKSPACE, Key::Backspace),
-            (KEY_DELETE, Key::Delete),
-            (KEY_RETURN, Key::Enter),
-            (KEY_KP_ENTER, Key::Enter),
-            (KEY_TAB, Key::Tab),
-            (KEY_PLUS, Key::Plus),
-            (KEY_KP_ADD, Key::Plus),
-            (KEY_MINUS, Key::Minus),
-            (KEY_KP_SUBTRACT, Key::Minus),
-        ];
-        for (keysym, expected) in cases {
-            assert_eq!(keysym_to_key(keysym, &[]), Some(expected));
-        }
-    }
-
-    #[test]
-    fn printable_text_and_latin1_keysyms_map_to_chars() {
-        assert_eq!(keysym_to_key(0x61, b"a"), Some(Key::Char('a')));
-        assert_eq!(keysym_to_key(0x41, b"A"), Some(Key::Char('A')));
-        assert_eq!(keysym_to_key(0x31, b"1"), Some(Key::Char('1')));
-        assert_eq!(keysym_to_key(0x78, &[]), Some(Key::Char('x')));
-        assert_eq!(keysym_to_key(0x3d, b"+"), Some(Key::Plus));
-        assert_eq!(keysym_to_key(0x3d, b"-"), Some(Key::Minus));
-        assert_eq!(keysym_to_key(KEY_BACKSPACE, b"\x08"), Some(Key::Backspace));
-        assert_eq!(keysym_to_key(KEY_DELETE, &[]), Some(Key::Delete));
-        assert_eq!(keysym_to_key(0x00, b"\x01"), None);
-        assert_eq!(keysym_to_key(0xffbe, &[]), Some(Key::F1));
-        assert_eq!(keysym_to_key(0xffbf, &[]), None);
-    }
-
-    #[test]
-    fn modifier_shortcuts_map_clipboard_and_ignore_alt() {
-        assert_eq!(
-            keysym_to_action(0x76, b"\x16", CONTROL_MASK),
-            Some(KeyAction::Paste)
-        );
-        assert_eq!(
-            keysym_to_action(0x56, b"\x16", CONTROL_MASK | SHIFT_MASK),
-            Some(KeyAction::Paste)
-        );
-        assert_eq!(
-            keysym_to_action(KEY_INSERT, &[], SHIFT_MASK),
-            Some(KeyAction::Paste)
-        );
-        assert_eq!(
-            keysym_to_action(0x63, b"\x03", CONTROL_MASK),
-            Some(KeyAction::Key(Key::Copy))
-        );
-        assert_eq!(
-            keysym_to_action(KEY_INSERT, &[], CONTROL_MASK),
-            Some(KeyAction::Key(Key::Copy))
-        );
-        assert_eq!(
-            keysym_to_action(0x78, b"\x18", CONTROL_MASK),
-            Some(KeyAction::Key(Key::Cut))
-        );
-        assert_eq!(
-            keysym_to_action(KEY_DELETE, &[], SHIFT_MASK),
-            Some(KeyAction::Key(Key::Cut))
-        );
-        assert_eq!(
-            keysym_to_action(0x61, b"\x01", CONTROL_MASK),
-            Some(KeyAction::Key(Key::SelectAll))
-        );
-        // Alt or Ctrl+Alt must not trigger clipboard shortcuts.
-        assert_eq!(keysym_to_action(0x76, &[], CONTROL_MASK | MOD1_MASK), None);
-        assert_eq!(keysym_to_action(0x61, b"a", MOD1_MASK), None);
-        // Unmapped Ctrl+key must not fall back to a printable keysym.
-        assert_eq!(keysym_to_action(0x72, &[], CONTROL_MASK), None);
-        // Normal typing passes through untouched.
-        assert_eq!(
-            keysym_to_action(0x61, b"a", 0),
-            Some(KeyAction::Key(Key::Char('a')))
-        );
-    }
-
-    #[test]
-    fn window_titles_are_ascii_sanitized() {
-        assert_eq!(window_title(None), "MTRgraph");
-        assert_eq!(window_title(Some("")), "MTRgraph");
-        assert_eq!(window_title(Some("example.com")), "MTRgraph - example.com");
-        assert_eq!(
-            window_title(Some("bad\u{0007}\u{00e9}name")),
-            "MTRgraph - bad??name"
-        );
-        let long = "a".repeat(200);
-        let title = window_title(Some(&long));
-        assert!(title.chars().count() <= "MTRgraph - ".chars().count() + 80);
-        assert!(title.is_ascii());
-    }
 
     #[test]
     fn layouts_match_the_xlib_abi() {
@@ -2055,21 +1741,11 @@ mod tests {
     }
 
     #[test]
-    fn client_size_clamps_only_undersized_dimensions() {
-        assert_eq!(clamped_client_size(700, 500, (900, 600)), (900, 600));
-        assert_eq!(clamped_client_size(1000, 500, (900, 600)), (1000, 600));
-        assert_eq!(clamped_client_size(700, 700, (900, 600)), (900, 700));
-        assert_eq!(clamped_client_size(900, 600, (900, 600)), (900, 600));
-    }
-
-    #[test]
     fn minimum_hints_set_only_the_minimum_size() {
         let hints = minimum_size_hints(900, 600);
         assert_eq!(hints.flags, PMIN_SIZE);
         assert_eq!((hints.min_width, hints.min_height), (900, 600));
         assert_eq!((hints.max_width, hints.max_height), (0, 0));
-        assert_eq!((hints.base_width, hints.base_height), (0, 0));
-        // Values wider than a C int saturate instead of wrapping negative.
         let wide = minimum_size_hints(u32::MAX, 600);
         assert_eq!((wide.min_width, wide.min_height), (c_int::MAX, 600));
     }

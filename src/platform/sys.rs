@@ -8,14 +8,14 @@
 //!
 //! - reading `struct tm` filled by `localtime_r` on Linux and converting
 //!   `SystemTimeToTzSpecificLocalTime` results on Windows;
-//! - `BCryptGenRandom` on Windows (Linux reads `/dev/urandom` through safe
-//!   `std::fs`/`std::io`);
+//! - `getrandom(2)` on Linux (with `/dev/urandom` fallback) and
+//!   `BCryptGenRandom` on Windows;
 //! - installing a signal/console handler that only stores to a lock-free
 //!   atomic;
 //! - attaching a GUI-subsystem process to its parent console and opening
 //!   `CONOUT$` only when a standard handle is missing;
-//! - `getnameinfo` through a fixed, owned `sockaddr_in` and a fixed-size host
-//!   buffer.
+//! - `getnameinfo` through a fixed, owned `sockaddr_in`/`sockaddr_in6` and a
+//!   fixed-size host buffer.
 //!
 //! Every pointer passed to the OS points at owned stack or process-lifetime
 //! storage, every length comes from `size_of`/`slice::len`, and every block
@@ -38,14 +38,18 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::platform::common::sanitize_hostname;
+#[cfg(target_os = "windows")]
+use crate::platform::common::win32_decode::{
+    WinFileTime, WinSystemTime, civil_from_win_system_time, unix_ms_to_filetime,
+};
 use crate::timefmt::{self, CivilTime};
 
 /// Local civil time for a Unix timestamp in milliseconds.
 ///
 /// Uses `localtime_r` on Linux and `SystemTimeToTzSpecificLocalTime` on
-/// Windows. Any failure (missing zone data, a date outside the C `time_t` or
-/// Windows `SYSTEMTIME` range, or an invalid zone result) falls back to UTC so
-/// callers always get a displayable value.
+/// Windows. Any failure falls back to UTC so callers always get a displayable
+/// value.
 pub fn local_civil(unix_ms: u64) -> CivilTime {
     #[cfg(target_os = "linux")]
     {
@@ -63,20 +67,17 @@ pub fn local_civil(unix_ms: u64) -> CivilTime {
 
 /// A random 64-bit value from the OS.
 ///
-/// Linux reads `/dev/urandom` through safe `std::fs`/`std::io`; Windows uses
+/// Linux uses `getrandom(2)` (falling back to `/dev/urandom`); Windows uses
 /// `BCryptGenRandom` with the system-preferred RNG. A hashed clock/pid/counter
-/// mix is used only if the OS path fails; it is suitable for probe tokens but
-/// is not a cryptographic guarantee beyond the OS source.
+/// mix is used only if the OS path fails.
 pub fn random_u64() -> u64 {
     os_random().unwrap_or_else(fallback_random)
 }
 
 /// Create (or return) the process-wide SIGINT/console stop flag.
 ///
-/// The flag is a process-lifetime singleton. The first call installs SIGINT
-/// and SIGTERM handlers on Linux, or a `SetConsoleCtrlHandler` callback on
-/// Windows. Handlers only store `true` into the atomic; they never allocate,
-/// lock, or touch the filesystem.
+/// Handlers only store `true` into the atomic; they never allocate, lock, or
+/// touch the filesystem.
 pub fn install_stop_flag() -> &'static AtomicBool {
     HANDLERS.call_once(install_handlers);
     &STOP_FLAG
@@ -84,10 +85,8 @@ pub fn install_stop_flag() -> &'static AtomicBool {
 
 /// Per-user roaming configuration directory for persisted UI settings.
 ///
-/// Windows: `%APPDATA%\MTRgraph` (the roaming AppData folder). Unix:
-/// `$XDG_CONFIG_HOME/mtrg` when it is an absolute path, otherwise
-/// `$HOME/.config/mtrg`. Only [`crate::state`] uses this directory; monitoring
-/// data never goes here.
+/// Windows: `%APPDATA%\MTRgraph`. Unix: `$XDG_CONFIG_HOME/mtrg` when absolute,
+/// otherwise `$HOME/.config/mtrg`. Only [`crate::state`] uses this directory.
 pub fn config_dir() -> io::Result<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -140,12 +139,12 @@ struct Tm {
 }
 
 #[cfg(target_os = "linux")]
-// SAFETY: `localtime_r` is a libc function with the documented glibc/musl ABI.
-// The `Tm` layout above matches both implementations on 64-bit Linux, including
-// the non-POSIX `tm_gmtoff`/`tm_zone` tail that `localtime_r` writes.
+// SAFETY: `localtime_r` and `getrandom` are libc functions with documented
+// glibc/musl ABIs; callers pass valid pointers to owned stack storage.
 #[link(name = "c")]
 unsafe extern "C" {
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    fn getrandom(buf: *mut std::ffi::c_void, buflen: usize, flags: std::ffi::c_uint) -> isize;
 }
 
 #[cfg(target_os = "linux")]
@@ -159,11 +158,6 @@ fn linux_local_civil(unix_ms: u64) -> CivilTime {
     )
 }
 
-/// Convert whole `time_t` seconds through `localtime_r`.
-///
-/// Returns the civil fields plus the zone offset in seconds. Negative values
-/// (pre-1970) are valid. `None` means the C library rejected the timestamp or
-/// returned fields outside the calendar ranges used by [`CivilTime`].
 #[cfg(target_os = "linux")]
 fn local_civil_seconds(seconds: i64) -> Option<(CivilTime, i32)> {
     let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
@@ -173,8 +167,7 @@ fn local_civil_seconds(seconds: i64) -> Option<(CivilTime, i32)> {
     if result.is_null() {
         return None;
     }
-    // SAFETY: `localtime_r` returned non-null, so it initialized all fields of
-    // the `Tm` it was given.
+    // SAFETY: `localtime_r` returned non-null, so it initialized all fields.
     let tm = unsafe { tm.assume_init() };
 
     let year = tm.tm_year.checked_add(1900)?;
@@ -186,8 +179,6 @@ fn local_civil_seconds(seconds: i64) -> Option<(CivilTime, i32)> {
         .filter(|v| (1..=31).contains(v))?;
     let hour = u32::try_from(tm.tm_hour).ok().filter(|v| *v < 24)?;
     let minute = u32::try_from(tm.tm_min).ok().filter(|v| *v < 60)?;
-    // A leap second is reported as 60 by some libcs; clamp it to 59 because
-    // CivilTime documents 0..=59.
     let second = u32::try_from(tm.tm_sec).ok().filter(|v| *v <= 60)?;
     let weekday = u8::try_from(tm.tm_wday).ok().filter(|v| *v < 7)?;
     let offset = i32::try_from(tm.tm_gmtoff).ok()?;
@@ -209,47 +200,9 @@ fn local_civil_seconds(seconds: i64) -> Option<(CivilTime, i32)> {
     ))
 }
 
-#[cfg(any(target_os = "windows", test))]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WinFileTime {
-    low: u32,
-    high: u32,
-}
-
-#[cfg(any(target_os = "windows", test))]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WinSystemTime {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-/// Convert Unix milliseconds to a Windows `FILETIME` (100 ns units since
-/// 1601-01-01). Returns `None` when the value cannot be represented.
-#[cfg(any(target_os = "windows", test))]
-fn unix_ms_to_filetime(unix_ms: u64) -> Option<WinFileTime> {
-    const EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
-    let total = u128::from(unix_ms)
-        .checked_mul(10_000)?
-        .checked_add(EPOCH_OFFSET_100NS)?;
-    let total = u64::try_from(total).ok()?;
-    Some(WinFileTime {
-        low: total as u32,
-        high: (total >> 32) as u32,
-    })
-}
-
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
-// SAFETY: All functions below are documented kernel32 C-ABI entry points. The
-// declarations use the exact Windows types (`FILETIME`, `SYSTEMTIME`) and the
+// SAFETY: Documented kernel32 C-ABI entry points with exact Windows types and
 // system calling convention; callers pass pointers to owned stack values.
 unsafe extern "system" {
     fn FileTimeToSystemTime(file_time: *const WinFileTime, system_time: *mut WinSystemTime) -> i32;
@@ -259,7 +212,7 @@ unsafe extern "system" {
         local: *mut WinSystemTime,
     ) -> i32;
     // SAFETY: The documented `PHANDLER_ROUTINE` ABI; `console_ctrl_handler`
-    // has exactly this signature and stays valid for the process lifetime.
+    // matches this signature and stays valid for the process lifetime.
     fn SetConsoleCtrlHandler(
         handler: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
@@ -279,15 +232,8 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
-/// Give a GUI-subsystem process the text handles of the terminal that started
-/// it.
-///
-/// Explorer starts the GUI with no console, so nothing is allocated and no
-/// window flashes. A run from a shell attaches to the parent console and, only
-/// where the standard handle is missing, opens `CONOUT$` so `--headless`,
-/// `--help`, `--version`, and startup errors still print. Existing handles
-/// (pipes, redirects, or a console) are never replaced. Any failure is
-/// harmless: GUI output simply stays silent.
+/// Attach a Windows GUI-subsystem process to its parent shell console without
+/// allocating a new console window or replacing existing pipe/file redirects.
 #[cfg(target_os = "windows")]
 pub fn attach_parent_console() {
     use std::ffi::c_void;
@@ -301,24 +247,18 @@ pub fn attach_parent_console() {
     const OPEN_EXISTING: u32 = 3;
     const ERROR_ACCESS_DENIED: i32 = 5;
     const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
-    // "CONOUT$" as a NUL-terminated UTF-16 literal.
     const CONOUT: [u16; 8] = [0x43, 0x4f, 0x4e, 0x4f, 0x55, 0x54, 0x24, 0];
 
     fn usable(handle: *mut c_void) -> bool {
         !handle.is_null() && handle != INVALID_HANDLE_VALUE
     }
 
-    // SAFETY: AttachConsole takes a process-id constant and dereferences no
-    // pointers. It fails with ERROR_ACCESS_DENIED if already attached, and
-    // fails with another code when the parent has no console (Explorer launch).
+    // SAFETY: AttachConsole takes a process-id constant and dereferences no pointers.
     let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
-    if !attached && std::io::Error::last_os_error().raw_os_error() != Some(ERROR_ACCESS_DENIED) {
+    if !attached && io::Error::last_os_error().raw_os_error() != Some(ERROR_ACCESS_DENIED) {
         return;
     }
-    // Read the handles after attaching: a shell may have passed non-null
-    // console handles that only become usable once the attachment exists.
-    // SAFETY: GetStdHandle takes a constant selector and returns an opaque
-    // handle value; it dereferences no pointers.
+    // SAFETY: GetStdHandle takes constant selectors and dereferences no pointers.
     let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
     if usable(stdout) && usable(stderr) {
@@ -328,9 +268,8 @@ pub fn attach_parent_console() {
         if usable(current) {
             continue;
         }
-        // SAFETY: CONOUT$ is a static NUL-terminated UTF-16 name; the security
-        // and template pointers are documented null for OPEN_EXISTING. The
-        // returned handle is process-owned and only passed back to Win32.
+        // SAFETY: CONOUT$ is a static NUL-terminated UTF-16 name; null security
+        // and template pointers are documented for OPEN_EXISTING.
         let handle = unsafe {
             CreateFileW(
                 CONOUT.as_ptr(),
@@ -343,9 +282,7 @@ pub fn attach_parent_console() {
             )
         };
         if usable(handle) {
-            // SAFETY: the handle was just opened for writing and stays valid
-            // for the process lifetime if stored; otherwise we close it
-            // immediately so it does not leak.
+            // SAFETY: `handle` is valid and writable; close immediately if SetStdHandle fails.
             let stored = unsafe { SetStdHandle(selector, handle) } != 0;
             if !stored {
                 // SAFETY: `handle` is owned here and not installed as a std handle.
@@ -369,43 +306,17 @@ fn windows_local_civil(unix_ms: u64) -> CivilTime {
 fn windows_civil(unix_ms: u64) -> Option<CivilTime> {
     let file_time = unix_ms_to_filetime(unix_ms)?;
     let mut universal = WinSystemTime::default();
-    // SAFETY: both pointers refer to owned, correctly sized stack values for
-    // the duration of the call; null zone means the current time zone.
-    let ok = unsafe { FileTimeToSystemTime(&file_time, &mut universal) };
-    if ok == 0 {
+    // SAFETY: both pointers refer to owned stack values for the duration of the call.
+    if unsafe { FileTimeToSystemTime(&file_time, &mut universal) } == 0 {
         return None;
     }
     let mut local = WinSystemTime::default();
-    // SAFETY: `universal` is initialized and `local` is writable stack
-    // storage; a null first argument selects the current time zone as
-    // documented for SystemTimeToTzSpecificLocalTime.
-    let ok = unsafe { SystemTimeToTzSpecificLocalTime(ptr::null(), &universal, &mut local) };
-    if ok == 0 {
+    // SAFETY: `universal` is initialized, `local` is writable stack storage,
+    // and null selects the current time zone.
+    if unsafe { SystemTimeToTzSpecificLocalTime(ptr::null(), &universal, &mut local) } == 0 {
         return None;
     }
     civil_from_win_system_time(local)
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn civil_from_win_system_time(time: WinSystemTime) -> Option<CivilTime> {
-    if !(1..=12).contains(&time.month)
-        || !(1..=31).contains(&time.day)
-        || time.hour > 23
-        || time.minute > 59
-        || time.second > 59
-        || time.day_of_week > 6
-    {
-        return None;
-    }
-    Some(CivilTime {
-        year: i32::from(time.year),
-        month: u32::from(time.month),
-        day: u32::from(time.day),
-        hour: u32::from(time.hour),
-        minute: u32::from(time.minute),
-        second: u32::from(time.second),
-        weekday: time.day_of_week as u8,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +326,12 @@ fn civil_from_win_system_time(time: WinSystemTime) -> Option<CivilTime> {
 #[cfg(target_os = "linux")]
 fn os_random() -> Option<u64> {
     let mut bytes = [0_u8; 8];
+    // SAFETY: `bytes` is an owned 8-byte stack buffer; `getrandom(2)` writes at
+    // most `bytes.len()` bytes and returns the count written or -1 on error.
+    let n = unsafe { getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    if n == bytes.len() as isize {
+        return Some(u64::from_ne_bytes(bytes));
+    }
     let mut file = File::open("/dev/urandom").ok()?;
     file.read_exact(&mut bytes).ok()?;
     Some(u64::from_ne_bytes(bytes))
@@ -422,9 +339,7 @@ fn os_random() -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 #[link(name = "bcrypt")]
-// SAFETY: `BCryptGenRandom` is a documented bcrypt.dll C-ABI function. The
-// only call passes a null algorithm handle (system-preferred RNG), a pointer to
-// an owned 8-byte buffer, its exact length, and the documented flag.
+// SAFETY: `BCryptGenRandom` is a documented bcrypt.dll C-ABI function.
 unsafe extern "system" {
     fn BCryptGenRandom(
         algorithm: *mut std::ffi::c_void,
@@ -438,9 +353,7 @@ unsafe extern "system" {
 fn os_random() -> Option<u64> {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let mut bytes = [0_u8; 8];
-    // SAFETY: `bytes` is owned, writable, and exactly the length passed; a null
-    // algorithm handle is explicitly allowed with the system-preferred-RNG
-    // flag.
+    // SAFETY: `bytes` is owned, writable, and exactly the length passed.
     let status = unsafe {
         BCryptGenRandom(
             ptr::null_mut(),
@@ -486,16 +399,10 @@ fn install_handlers() {
     {
         const SIGINT: std::ffi::c_int = 2;
         const SIGTERM: std::ffi::c_int = 15;
-        let action = SigAction {
-            handler: handle_stop_signal as extern "C" fn(std::ffi::c_int) as usize,
-            mask: SigSet([0; 16]),
-            flags: 0,
-            restorer: None,
-        };
-        // SAFETY: `action` is a fully initialized `struct sigaction` for the
-        // glibc ABI; its handler is a valid `extern "C"` function and the old
-        // action pointer is intentionally null. Installing handlers is
-        // idempotent through the `Once` in `install_stop_flag`.
+        let action = SigAction::new(handle_stop_signal as extern "C" fn(std::ffi::c_int) as usize);
+        // SAFETY: `action` is a fully initialized `struct sigaction` matching
+        // the target libc ABI (glibc or musl); `handle_stop_signal` is a valid
+        // `extern "C"` function and `old_action` is intentionally null.
         unsafe {
             sigaction(SIGINT, &action, ptr::null_mut());
             sigaction(SIGTERM, &action, ptr::null_mut());
@@ -504,9 +411,8 @@ fn install_handlers() {
 
     #[cfg(target_os = "windows")]
     {
-        // SAFETY: The callback is a valid `extern "system"` function with the
-        // documented `PHANDLER_ROUTINE` signature and remains valid for the
-        // process lifetime; adding it is idempotent through the `Once`.
+        // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and stays
+        // valid for the process lifetime.
         unsafe {
             SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         }
@@ -517,7 +423,7 @@ fn install_handlers() {
 #[repr(C)]
 struct SigSet([u64; 16]);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[repr(C)]
 struct SigAction {
     handler: usize,
@@ -528,10 +434,31 @@ struct SigAction {
     restorer: Option<unsafe extern "C" fn()>,
 }
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    flags: std::ffi::c_ulong,
+    // SAFETY: musl's `struct sigaction` places `sa_flags` and `sa_restorer`
+    // before `sa_mask`; null requests the library default.
+    restorer: Option<unsafe extern "C" fn()>,
+    mask: SigSet,
+}
+
 #[cfg(target_os = "linux")]
-// SAFETY: `sigaction` is a libc C-ABI function. The `SigAction`/`SigSet`
-// definitions mirror the glibc x86-64 layout (pointer-sized handler, 1024-bit
-// mask, int flags plus padding, optional restorer pointer).
+impl SigAction {
+    fn new(handler: usize) -> Self {
+        Self {
+            handler,
+            flags: 0,
+            restorer: None,
+            mask: SigSet([0; 16]),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: `sigaction` is a libc C-ABI function; `SigAction` matches glibc or musl.
 #[link(name = "c")]
 unsafe extern "C" {
     fn sigaction(
@@ -547,18 +474,14 @@ extern "C" fn handle_stop_signal(_signal: std::ffi::c_int) {
 }
 
 #[cfg(target_os = "windows")]
-// SAFETY: This is a Win32 console-control callback with the documented
-// `PHANDLER_ROUTINE` signature. It only stores to the process-lifetime atomic
-// and returns TRUE; the OS calls it on a system thread.
+// SAFETY: Win32 `PHANDLER_ROUTINE` callback; only stores to a process-lifetime
+// atomic and returns TRUE.
 unsafe extern "system" fn console_ctrl_handler(_control: u32) -> i32 {
     store_stop();
     1
 }
 
 fn store_stop() {
-    // The handler must be async-signal-safe: only a lock-free atomic store
-    // happens here. The flag is a process-lifetime static, so no pointer is
-    // dereferenced and no allocation or lock is involved.
     STOP_FLAG.store(true, Ordering::SeqCst);
 }
 
@@ -566,21 +489,12 @@ fn store_stop() {
 // Reverse DNS
 // ---------------------------------------------------------------------------
 
-/// Reverse-DNS lookup used only for display.
-///
-/// The lookup runs synchronously in the caller. The only production caller is
-/// the core PTR worker: a single dedicated thread behind a capped queue and
-/// cache. Spawning a helper thread per lookup (and abandoning it after a
-/// deadline) would let hostile DNS accumulate unbounded threads; with this
-/// shape a blocked `getnameinfo` ties up at most that one worker, while the
-/// queue and cache stay bounded. The UI and engine never call this directly.
-/// Results are UTF-8-lossy, control characters are stripped, and the name is
-/// capped at 255 characters.
+/// Reverse-DNS lookup used only for display (called from the core PTR worker).
 pub fn reverse_dns(ip: IpAddr) -> Option<String> {
     lookup_ptr(ip)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[repr(C)]
 struct SockAddrIn {
     family: u16,
@@ -589,7 +503,7 @@ struct SockAddrIn {
     zero: [u8; 8],
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[repr(C)]
 struct SockAddrIn6 {
     family: u16,
@@ -600,9 +514,7 @@ struct SockAddrIn6 {
 }
 
 #[cfg(target_os = "linux")]
-// SAFETY: `getnameinfo` is a libc resolver entry point with the POSIX
-// signature. Callers pass a properly sized `sockaddr_in` or `sockaddr_in6`,
-// a writable host buffer with its exact capacity, and a null service buffer.
+// SAFETY: `getnameinfo` is a libc resolver entry point with the POSIX signature.
 #[link(name = "c")]
 unsafe extern "C" {
     fn getnameinfo(
@@ -616,17 +528,15 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
-#[repr(C)]
 #[cfg(target_os = "windows")]
+#[repr(C)]
 struct WsaData {
     words: [u64; 64],
 }
 
 #[cfg(target_os = "windows")]
 #[link(name = "ws2_32")]
-// SAFETY: Winsock functions are C-ABI entry points. `WsaData` is an opaque,
-// over-sized, 8-byte-aligned buffer large enough for the documented `WSADATA`
-// (which is never read), and `getnameinfo` receives owned pointers/lengths.
+// SAFETY: Winsock C-ABI entry points; `WsaData` is an over-sized, 8-byte-aligned buffer.
 unsafe extern "system" {
     fn WSAStartup(version: u16, data: *mut WsaData) -> std::ffi::c_int;
     fn getnameinfo(
@@ -647,75 +557,29 @@ static WSA_READY: OnceLock<bool> = OnceLock::new();
 fn ensure_wsa() -> bool {
     *WSA_READY.get_or_init(|| {
         let mut data = WsaData { words: [0; 64] };
-        // SAFETY: `data` is owned, writable, 8-byte-aligned storage larger
-        // than `WSADATA`; the requested version is Winsock 2.2.
+        // SAFETY: `data` is owned, writable, 8-byte-aligned storage larger than `WSADATA`.
         unsafe { WSAStartup(0x0202, &mut data) == 0 }
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn lookup_ptr(ip: IpAddr) -> Option<String> {
-    const NI_NAMEREQD: std::ffi::c_int = 8;
-    let mut host = [0_u8; 256];
-    let result = match ip {
-        IpAddr::V4(v4) => {
-            let address = SockAddrIn {
-                family: 2, // AF_INET
-                port: 0,
-                address: u32::from_ne_bytes(v4.octets()),
-                zero: [0; 8],
-            };
-            // SAFETY: `address` is a live, initialized `sockaddr_in`; `host` is
-            // owned writable storage of `host.len()` bytes; service is null.
-            unsafe {
-                getnameinfo(
-                    (&address as *const SockAddrIn).cast(),
-                    std::mem::size_of::<SockAddrIn>() as u32,
-                    host.as_mut_ptr().cast(),
-                    host.len() as u32,
-                    ptr::null_mut(),
-                    0,
-                    NI_NAMEREQD,
-                )
-            }
-        }
-        IpAddr::V6(v6) => {
-            let address = SockAddrIn6 {
-                family: 10, // AF_INET6 on Linux
-                port: 0,
-                flowinfo: 0,
-                address: v6.octets(),
-                scope_id: 0,
-            };
-            // SAFETY: `address` is a live, initialized `sockaddr_in6`; `host`
-            // is owned writable storage of `host.len()` bytes; service is null.
-            unsafe {
-                getnameinfo(
-                    (&address as *const SockAddrIn6).cast(),
-                    std::mem::size_of::<SockAddrIn6>() as u32,
-                    host.as_mut_ptr().cast(),
-                    host.len() as u32,
-                    ptr::null_mut(),
-                    0,
-                    NI_NAMEREQD,
-                )
-            }
-        }
-    };
-    if result != 0 {
-        return None;
-    }
-    sanitize_hostname(&host)
-}
+    #[cfg(target_os = "linux")]
+    const AF_INET6: u16 = 10;
+    #[cfg(target_os = "windows")]
+    const AF_INET6: u16 = 23;
 
-#[cfg(target_os = "windows")]
-fn lookup_ptr(ip: IpAddr) -> Option<String> {
-    // Winsock `NI_NAMEREQD` is 0x04 (unlike Linux's 8, which is `NI_NUMERICSERV`
-    // on Windows and would cause `getnameinfo` to return the numeric IP).
+    // Winsock `NI_NAMEREQD` is 0x04; Linux's is 8.
+    #[cfg(target_os = "linux")]
+    const NI_NAMEREQD: std::ffi::c_int = 8;
+    #[cfg(target_os = "windows")]
     const NI_NAMEREQD: std::ffi::c_int = 0x04;
+
+    #[cfg(target_os = "windows")]
     if !ensure_wsa() {
         return None;
     }
+
     let mut host = [0_u8; 256];
     let result = match ip {
         IpAddr::V4(v4) => {
@@ -725,11 +589,11 @@ fn lookup_ptr(ip: IpAddr) -> Option<String> {
                 address: u32::from_ne_bytes(v4.octets()),
                 zero: [0; 8],
             };
-            // SAFETY: `address` and `host` point to owned storage of declared sizes.
+            // SAFETY: `address` is a live `sockaddr_in` and `host` is owned writable storage.
             unsafe {
                 getnameinfo(
                     (&address as *const SockAddrIn).cast(),
-                    std::mem::size_of::<SockAddrIn>() as std::ffi::c_int,
+                    std::mem::size_of::<SockAddrIn>() as _,
                     host.as_mut_ptr().cast(),
                     host.len() as u32,
                     ptr::null_mut(),
@@ -740,17 +604,17 @@ fn lookup_ptr(ip: IpAddr) -> Option<String> {
         }
         IpAddr::V6(v6) => {
             let address = SockAddrIn6 {
-                family: 23, // AF_INET6 on Windows
+                family: AF_INET6,
                 port: 0,
                 flowinfo: 0,
                 address: v6.octets(),
                 scope_id: 0,
             };
-            // SAFETY: `address` and `host` point to owned storage of declared sizes.
+            // SAFETY: `address` is a live `sockaddr_in6` and `host` is owned writable storage.
             unsafe {
                 getnameinfo(
                     (&address as *const SockAddrIn6).cast(),
-                    std::mem::size_of::<SockAddrIn6>() as std::ffi::c_int,
+                    std::mem::size_of::<SockAddrIn6>() as _,
                     host.as_mut_ptr().cast(),
                     host.len() as u32,
                     ptr::null_mut(),
@@ -771,40 +635,6 @@ fn lookup_ptr(_ip: IpAddr) -> Option<String> {
     None
 }
 
-/// Decode a NUL-terminated host-name buffer without panicking.
-///
-/// Invalid UTF-8 is replaced lossily, control characters are removed, and the
-/// result is capped at 255 characters. Empty or all-control names become
-/// `None`.
-fn sanitize_hostname(bytes: &[u8]) -> Option<String> {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    let text = String::from_utf8_lossy(&bytes[..end]);
-    let cleaned: String = text
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(255)
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) static TZ_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    TZ_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,52 +644,9 @@ mod tests {
         std::env::var("TZ").is_ok_and(|value| value == name)
     }
 
-    #[test]
-    fn filetime_epoch_and_overflow() {
-        let epoch = unix_ms_to_filetime(0).expect("epoch is representable");
-        assert_eq!(epoch.high, 0x019D_B1DE);
-        assert_eq!(epoch.low, 0xD53E_8000);
-        assert!(unix_ms_to_filetime(1_000).is_some());
-        assert!(unix_ms_to_filetime(u64::MAX).is_none());
-    }
-
-    #[test]
-    fn windows_system_time_validation() {
-        let time = WinSystemTime {
-            year: 2026,
-            month: 11,
-            day_of_week: 1,
-            day: 30,
-            hour: 21,
-            minute: 5,
-            second: 7,
-            milliseconds: 999,
-        };
-        let civil = civil_from_win_system_time(time).expect("valid");
-        assert_eq!(
-            (
-                civil.year,
-                civil.month,
-                civil.day,
-                civil.hour,
-                civil.minute,
-                civil.second,
-                civil.weekday
-            ),
-            (2026, 11, 30, 21, 5, 7, 1)
-        );
-        let mut invalid = time;
-        invalid.month = 13;
-        assert!(civil_from_win_system_time(invalid).is_none());
-        let mut invalid = time;
-        invalid.hour = 24;
-        assert!(civil_from_win_system_time(invalid).is_none());
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn local_time_matches_the_pure_formatter() {
-        let _guard = lock_tests();
         for unix_ms in [0, 1_000, 1_796_040_000_000, 4_102_444_800_000] {
             let seconds = (unix_ms / 1000) as i64;
             let Some((civil, offset)) = local_civil_seconds(seconds) else {
@@ -869,7 +656,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     #[test]
     fn linux_ffi_layouts_match_glibc() {
         assert_eq!(std::mem::size_of::<Tm>(), 56);
@@ -885,7 +672,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn local_time_known_utc_timestamp() {
-        let _guard = lock_tests();
         let Some((_, offset)) = local_civil_seconds(1_796_040_000) else {
             return;
         };
@@ -910,9 +696,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn local_time_known_non_utc_timestamp() {
-        let _guard = lock_tests();
-        // Run the suite with TZ=XXX-9 (POSIX means UTC+09:00) to exercise the
-        // non-UTC branch without mutating process-wide state from a test.
         if !timezone_is("XXX-9") {
             return;
         }
@@ -926,7 +709,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn pre_1970_and_out_of_range_are_graceful() {
-        let _guard = lock_tests();
         let Some((civil, offset)) = local_civil_seconds(-1) else {
             return;
         };
@@ -943,8 +725,6 @@ mod tests {
                 (1969, 12, 31, 23, 59, 59)
             );
         }
-        // The public API cannot represent pre-1970 instants, but an absurd
-        // upper bound must fall back to UTC instead of panicking.
         let huge = local_civil(u64::MAX);
         assert!(huge.year >= 1970);
         assert!((1..=12).contains(&huge.month));
@@ -974,25 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn hostname_sanitizer_is_bounded_and_control_free() {
-        assert_eq!(
-            sanitize_hostname(b"host.example\0rest"),
-            Some("host.example".to_string())
-        );
-        assert_eq!(sanitize_hostname(b"a\x07b\0"), Some("ab".to_string()));
-        assert_eq!(sanitize_hostname(b"\0"), None);
-        assert_eq!(sanitize_hostname(b"\x01\0"), None);
-        let long = vec![b'a'; 300];
-        let sanitized = sanitize_hostname(&long).expect("non-empty");
-        assert_eq!(sanitized.chars().count(), 255);
-        let invalid = sanitize_hostname(&[0xFF, b'a', 0]).expect("lossy");
-        assert!(!invalid.chars().any(char::is_control));
-    }
-
-    #[test]
     fn reverse_dns_results_are_display_safe() {
-        // No timing assertion: the lookup deliberately runs in the caller so
-        // hostile DNS can only occupy the dedicated PTR worker.
         let result = reverse_dns(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         if let Some(name) = result {
             assert!(!name.is_empty());
