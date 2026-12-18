@@ -173,7 +173,7 @@ texts! {
     HELP_SCROLL = ("Move or cycle hop focus and scroll into view", "Mover ou alternar o foco do salto na tabela"),
     HELP_PAN = ("Pan timeline left or right", "Mover a linha do tempo para esquerda ou direita"),
     HELP_DRAG = ("Brush-zoom or wheel-zoom the timeline graph", "Arraste para focar ou role para ampliar o gráfico"),
-    HELP_RIGHT_CLICK = ("Copy IP/PTR/ASN in table; drag graph to pan", "Copiar IP/PTR/ASN na tabela; arraste gráfico p/ mover"),
+    HELP_RIGHT_CLICK = ("Copy in table; click graph to reset; drag to pan", "Copiar tabela; clique gráfico: reset; arraste: mover"),
     HELP_UNITS = ("Units: RTT in milliseconds, loss in percent.", "Unidades: RTT em milissegundos, perda em porcentagem."),
     HELP_ICMP = ("ICMP caveat: routers may deprioritize replies, so intermediate-hop loss is not necessarily end-to-end loss. Only the target lane measures target reachability. Demo sessions are synthetic.", "Aviso ICMP: roteadores podem dar menos prioridade às respostas, então a perda em saltos intermediários não é necessariamente perda de ponta a ponta. Somente o salto do alvo mede o alcance do alvo. Sessões de demonstração são sintéticas."),
 

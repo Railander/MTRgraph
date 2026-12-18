@@ -676,18 +676,26 @@ impl UiApp {
                     return false;
                 }
             }
-            if self.active.is_some() && self.layout.in_plot(x, y) && !self.layout.data.is_empty() {
-                if let Some(tab) = self.active_tab() {
-                    let t1 = tab.view_end_ms;
-                    let t0 = t1.saturating_sub(tab.view_span_ms);
-                    self.drag = Some(DragMode::MainPan {
-                        start_x: x,
-                        start_t0: t0,
-                        start_end: t1,
-                        moved: false,
-                    });
-                    self.needs_redraw = true;
-                    return true;
+            if self.active.is_some() {
+                if self.layout.zoom_graph.contains(x, y) {
+                    return self.reset_zoom_graph();
+                }
+                if self.layout.in_plot(x, y) && !self.layout.data.is_empty() {
+                    if let Some(tab) = self.active_tab() {
+                        let t1 = tab.view_end_ms;
+                        let t0 = t1.saturating_sub(tab.view_span_ms);
+                        self.drag = Some(DragMode::MainPan {
+                            start_x: x,
+                            start_t0: t0,
+                            start_end: t1,
+                            moved: false,
+                        });
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+                if self.layout.graph.contains(x, y) {
+                    return self.reset_timeframe();
                 }
             }
             return false;
@@ -866,16 +874,7 @@ impl UiApp {
             return true;
         }
         if self.layout.zoom_reset.contains(x, y) {
-            if let Some(tab) = self.active_tab_mut() {
-                tab.zoom_range = None;
-                tab.zoom_span_ms = None;
-                tab.zoom_view_cache = None;
-                tab.focus_stats_cache = None;
-                self.recompute_layout();
-                self.clamp_scroll();
-                self.needs_redraw = true;
-                return true;
-            }
+            return self.reset_zoom_graph();
         }
         if self.layout.stats.contains(x, y) {
             let Some(index) = self.active else {
@@ -1058,24 +1057,19 @@ impl UiApp {
             return false;
         }
         let drag = self.drag.take();
-        if let Some(DragMode::ZoomBrush { moved: false, .. }) = drag {
-            let cleared = if let Some(tab) = self.active_tab_mut() {
-                if tab.zoom_range.is_some() {
-                    tab.zoom_range = None;
-                    tab.zoom_span_ms = None;
-                    tab.zoom_view_cache = None;
-                    tab.focus_stats_cache = None;
-                    true
-                } else {
-                    false
+        match drag {
+            Some(DragMode::ZoomBrush { moved: false, .. }) => {
+                if self
+                    .active_tab()
+                    .is_some_and(|tab| tab.zoom_range.is_some())
+                {
+                    self.reset_zoom_graph();
                 }
-            } else {
-                false
-            };
-            if cleared {
-                self.recompute_layout();
-                self.clamp_scroll();
             }
+            Some(DragMode::MainPan { moved: false, .. }) => {
+                self.reset_timeframe();
+            }
+            _ => {}
         }
         self.needs_redraw = true;
         true

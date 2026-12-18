@@ -313,7 +313,10 @@ Unix). `--demo`, `--screenshot`, `--stdio-ui`, and `--headless` skip it.
   commit on `Enter`/blur.
 - **Timeline interaction**: timestamp-anchored `ZoomBrush` (stable across
   side-by-side → stacked layout transition), right-drag pan reusing cached
-  columns, wheel zoom (live pinned to right edge; scrollback anchored to cursor;
+  columns, right-click on either graph acting as that graph's Reset button
+  (main graph restores `last_preset` + live follow on non-dragged right-click;
+  zoomed graph clears focus and collapses), wheel zoom (live pinned to right
+  edge; scrollback anchored to cursor;
   multi-day `MM-DD HH:MM` X-axis labels), interactive table scrollbar,
   single-hop nearest-sample hover snap, right-click IP/PTR/ASN copy with
   anchored 1 s hold + 1 s fade popup, and `HoverTarget` diffing + `Cell`-cached

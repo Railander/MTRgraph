@@ -427,6 +427,20 @@ impl UiApp {
         }
     }
 
+    pub(super) fn reset_zoom_graph(&mut self) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        tab.zoom_range = None;
+        tab.zoom_span_ms = None;
+        tab.zoom_view_cache = None;
+        tab.focus_stats_cache = None;
+        self.recompute_layout();
+        self.clamp_scroll();
+        self.needs_redraw = true;
+        true
+    }
+
     pub(super) fn reset_graphs(&mut self) -> bool {
         if !self.reset_timeframe() {
             return false;

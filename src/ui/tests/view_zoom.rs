@@ -887,3 +887,127 @@ fn unchanged_hover_target_skips_redundant_redraw() {
         y: plot_y,
     }));
 }
+
+#[test]
+fn right_click_resets_each_graph_independently_while_right_drag_still_pans() {
+    let mut snapshot = snapshot_with_hops(4);
+    snapshot.started_unix_ms = 1_000_000;
+    snapshot.now_unix_ms = 1_600_000;
+    let mut app = UiApp::new(Arc::new(StaticSource { snapshot }), UiOptions::default());
+    app.handle(UiEvent::Resize {
+        width: 1280,
+        height: 820,
+    });
+    let mut canvas = Canvas::new(1, 1);
+    app.draw(&mut canvas);
+
+    let default_span = app.tabs[0].view_span_ms;
+    assert_eq!(default_span, SpanPreset::Minute5.span_ms());
+
+    // Zoom in and pan into scrollback on the main graph, and brush a zoom focus window.
+    let main_x = app.layout.data.x + app.layout.data.width / 2;
+    let main_y = app.layout.data.y + 40;
+    assert!(app.handle(UiEvent::Wheel {
+        x: main_x,
+        y: main_y,
+        delta: 1,
+    }));
+    assert!(app.tabs[0].view_span_ms < default_span);
+
+    // Right-drag on main graph pans into scrollback (must NOT reset on release).
+    assert!(app.handle(UiEvent::MouseDown {
+        x: main_x,
+        y: main_y,
+        button: MouseButton::Right,
+    }));
+    assert!(app.handle(UiEvent::MouseMove {
+        x: main_x + 40,
+        y: main_y,
+    }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: main_x + 40,
+        y: main_y,
+        button: MouseButton::Right,
+    }));
+    assert!(!app.tabs[0].follow, "right-drag must pan into scrollback");
+    assert!(app.tabs[0].view_span_ms < default_span);
+
+    // Brush a focus range so the zoomed graph opens.
+    assert!(app.handle(UiEvent::MouseDown {
+        x: app.layout.data.x + 60,
+        y: main_y,
+        button: MouseButton::Left,
+    }));
+    assert!(app.handle(UiEvent::MouseMove {
+        x: app.layout.data.x + 180,
+        y: main_y,
+    }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: app.layout.data.x + 180,
+        y: main_y,
+        button: MouseButton::Left,
+    }));
+    app.draw(&mut canvas);
+    let brushed = app.tabs[0].zoom_range.expect("zoom range open");
+    assert!(!app.layout.zoom_graph.is_empty());
+
+    // Plain right-click on the main graph resets ONLY the main graph (same as Control::Reset).
+    let click_x = app.layout.data.x + 100;
+    let click_y = app.layout.data.y + 30;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: click_x,
+        y: click_y,
+        button: MouseButton::Right,
+    }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: click_x,
+        y: click_y,
+        button: MouseButton::Right,
+    }));
+    assert_eq!(app.tabs[0].view_span_ms, default_span);
+    assert!(app.tabs[0].follow);
+    assert_eq!(
+        app.tabs[0].zoom_range,
+        Some(brushed),
+        "right-clicking main graph must leave the zoomed graph intact"
+    );
+
+    // Zoom main graph again, then right-click the zoomed graph: resets ONLY the zoomed graph.
+    assert!(app.handle(UiEvent::Wheel {
+        x: click_x,
+        y: click_y,
+        delta: 1,
+    }));
+    let zoomed_main_span = app.tabs[0].view_span_ms;
+    assert!(zoomed_main_span < default_span);
+
+    let zx = app.layout.zoom_data.x + app.layout.zoom_data.width / 2;
+    let zy = app.layout.zoom_data.y + app.layout.zoom_data.height / 2;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: zx,
+        y: zy,
+        button: MouseButton::Right,
+    }));
+    assert!(app.tabs[0].zoom_range.is_none());
+    assert!(
+        app.layout.zoom_graph.is_empty(),
+        "zoom pane collapses on right-click"
+    );
+    assert_eq!(
+        app.tabs[0].view_span_ms, zoomed_main_span,
+        "right-clicking zoomed graph must leave main graph intact"
+    );
+
+    // Right-clicking the main graph's X-axis strip outside `data` also resets the main graph.
+    let axis_x = app.layout.graph.x + app.layout.graph.width / 2;
+    let axis_y = app.layout.graph.bottom() - 4;
+    assert!(!app.layout.in_plot(axis_x, axis_y));
+    assert!(app.layout.graph.contains(axis_x, axis_y));
+    assert!(app.handle(UiEvent::MouseDown {
+        x: axis_x,
+        y: axis_y,
+        button: MouseButton::Right,
+    }));
+    assert_eq!(app.tabs[0].view_span_ms, default_span);
+    assert!(app.tabs[0].follow);
+}
