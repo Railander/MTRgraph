@@ -14,10 +14,22 @@ use super::{
 /// Number of adjacent pixel columns searched when the cursor lands in a gap.
 const HOVER_SAMPLE_SCAN: usize = 8;
 
-fn column_has_samples(view: Option<&ViewData>, hop_count: usize, column: usize) -> bool {
+fn column_has_samples(
+    view: Option<&ViewData>,
+    hop_count: usize,
+    selected_hop: Option<usize>,
+    column: usize,
+) -> bool {
     let Some(view) = view else {
         return false;
     };
+    if let Some(sel) = selected_hop {
+        return view
+            .lanes
+            .get(sel)
+            .and_then(|lane| lane.get(column))
+            .is_some_and(|agg| agg.samples > 0);
+    }
     view.lanes
         .iter()
         .take(hop_count)
@@ -28,6 +40,7 @@ fn column_has_samples(view: Option<&ViewData>, hop_count: usize, column: usize) 
 pub(super) fn nearest_sample_column(
     view: Option<&ViewData>,
     hop_count: usize,
+    selected_hop: Option<usize>,
     column: usize,
     columns: u32,
 ) -> (usize, bool) {
@@ -36,17 +49,17 @@ pub(super) fn nearest_sample_column(
     }
     let last = columns as usize - 1;
     let column = column.min(last);
-    if column_has_samples(view, hop_count, column) {
+    if column_has_samples(view, hop_count, selected_hop, column) {
         return (column, false);
     }
     for step in 1..=HOVER_SAMPLE_SCAN {
         if let Some(left) = column.checked_sub(step) {
-            if column_has_samples(view, hop_count, left) {
+            if column_has_samples(view, hop_count, selected_hop, left) {
                 return (left, true);
             }
         }
         let right = column.saturating_add(step);
-        if right <= last && column_has_samples(view, hop_count, right) {
+        if right <= last && column_has_samples(view, hop_count, selected_hop, right) {
             return (right, true);
         }
     }
@@ -146,6 +159,7 @@ pub(super) fn draw_hover(
     y: i32,
     offset: usize,
     visible: usize,
+    selected_hop: Option<usize>,
     band: i32,
     y_max: u16,
     t0: u64,
@@ -163,8 +177,13 @@ pub(super) fn draw_hover(
     let hovered_index = offset + hovered_row;
     let column = (((x - data.x) as i64 * i64::from(view_columns)) / i64::from(data.width.max(1)))
         .clamp(0, i64::from(view_columns.saturating_sub(1))) as usize;
-    let (column, approximate) =
-        nearest_sample_column(view, snapshot.hops.len(), column, view_columns);
+    let (column, approximate) = nearest_sample_column(
+        view,
+        snapshot.hops.len(),
+        selected_hop,
+        column,
+        view_columns,
+    );
     let time = t0.saturating_add(
         (u128::from(span) * column as u128 / u128::from(view_columns.max(1))) as u64,
     );
@@ -313,12 +332,12 @@ pub(super) fn draw_hover(
         0
     };
     let box_h = 2 * pad_y + 3 * line_h + 2 * line_gap + extra_route_h;
-    let mut box_x = x + 14 * s;
-    if box_x + box_w > canvas_w - pad {
-        box_x = x - box_w - 14 * s;
-    }
     let graph_left = region.data.x;
     let graph_right = region.panel.right() - pad;
+    let mut box_x = x + 14 * s;
+    if box_x + box_w > graph_right {
+        box_x = x - box_w - 14 * s;
+    }
     let (min_x, max_x) = if graph_right - graph_left >= box_w {
         (graph_left, graph_right - box_w)
     } else {

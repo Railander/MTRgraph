@@ -274,7 +274,42 @@ pub(crate) fn draw_buttons(
     }
 }
 
-/// Paint the host-entry field, including the caret, selection, and validation tint.
+/// Map a click X coordinate inside `rect` to a character byte offset in `text`.
+pub(crate) fn input_cursor_from_x(
+    metrics: Metrics,
+    scale: u32,
+    rect: Rect,
+    text: &str,
+    current_cursor: usize,
+    click_x: i32,
+) -> usize {
+    if text.is_empty() || rect.is_empty() {
+        return 0;
+    }
+    let s = font::ui_scale(scale);
+    let pad = (metrics.padding + 4 * s).max(6 * s);
+    let x = rect.x + pad;
+    let room = (rect.width - 2 * pad).max(0) as u32;
+    let (start, end) = font::visible_slice_for_cursor(text, current_cursor, room, scale);
+    let visible = &text[start..end];
+    let cell = font::cell_advance(scale) as i32;
+    if cell <= 0 {
+        return text.len();
+    }
+    let rel = (click_x - x).max(0);
+    let cells = ((rel + cell / 2) / cell) as usize;
+    if visible.is_ascii() {
+        (start + cells.min(visible.len())).min(text.len())
+    } else {
+        let offset = visible
+            .char_indices()
+            .nth(cells)
+            .map_or(visible.len(), |(idx, _)| idx);
+        (start + offset).min(text.len())
+    }
+}
+
+/// Paint the host-entry field, including the caret, selection, hover, and validation tint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_input(
     canvas: &mut Canvas,
@@ -283,8 +318,10 @@ pub(crate) fn draw_input(
     scale: u32,
     rect: Rect,
     text: &str,
+    cursor: usize,
     active: bool,
     selected: bool,
+    hovered: bool,
     error: bool,
     enabled: bool,
     lang: Lang,
@@ -302,6 +339,8 @@ pub(crate) fn draw_input(
         theme.loss
     } else if active {
         theme.accent
+    } else if hovered {
+        blend(theme.accent, theme.grid, 4)
     } else {
         theme.grid
     };
@@ -331,16 +370,23 @@ pub(crate) fn draw_input(
         return;
     }
 
-    let start = font::visible_tail_start(text, room as u32, scale);
-    let visible = &text[start..];
+    let cursor = cursor.min(text.len());
+    let (start, end) = font::visible_slice_for_cursor(text, cursor, room as u32, scale);
+    let visible = &text[start..end];
     if active && selected {
         let text_w = (font::text_width(visible, scale) as i32).min(room);
         let sel_h = font::line_height(scale) as i32 + 2 * s;
         canvas.fill_rect_alpha(x, y - s, text_w, sel_h, theme.accent, 72);
     }
-    let drawn = canvas.text_fit(x, y, visible, theme.text, scale, room as u32) as i32;
+    let _ = canvas.text_fit(x, y, visible, theme.text, scale, room as u32);
     if active {
-        let caret_x = (x + drawn).min(rect.right() - pad - s);
+        let before_cursor = cursor.saturating_sub(start).min(visible.len());
+        let caret_offset = if visible.is_char_boundary(before_cursor) {
+            font::text_width(&visible[..before_cursor], scale) as i32
+        } else {
+            font::text_width(visible, scale) as i32
+        };
+        let caret_x = (x + caret_offset).min(rect.right() - pad - s);
         canvas.fill_rect(
             caret_x,
             y,
@@ -405,6 +451,7 @@ pub(crate) fn draw_probe_param_box(
     display_label: &str,
     edit_text: &str,
     active: bool,
+    selected: bool,
     non_default: bool,
     hovered: bool,
 ) {
@@ -440,6 +487,17 @@ pub(crate) fn draw_probe_param_box(
         let drawn = if edit_text.is_empty() {
             0
         } else {
+            if selected {
+                let text_w = (font::text_width(edit_text, scale) as i32).min(room);
+                canvas.fill_rect_alpha(
+                    rect.x + pad,
+                    ty - s,
+                    text_w,
+                    line_h + 2 * s,
+                    theme.accent,
+                    72,
+                );
+            }
             canvas.text_fit(rect.x + pad, ty, edit_text, theme.text, scale, room as u32) as i32
         };
         let caret_x = (rect.x + pad + drawn + s).min(rect.right() - pad);
@@ -554,7 +612,9 @@ mod tests {
             1,
             Rect::new(0, 0, 60, 24),
             "éééééééééé",
+            20,
             true,
+            false,
             false,
             false,
             true,

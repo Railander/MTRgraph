@@ -426,7 +426,6 @@ pub(super) fn draw_time_axis(
     t0: u64,
     t1: u64,
     draw_plot_grid: bool,
-    suppress_labels: bool,
 ) {
     let axis = region.axis;
     let data = region.data;
@@ -437,7 +436,9 @@ pub(super) fn draw_time_axis(
     let vgrid_color = blend(theme.grid, theme.background, 2);
     canvas.hline(data.x - 1, axis.y, data.width + 1, theme.grid);
     let span = t1.saturating_sub(t0).max(1);
-    let label_w = font::text_width("00:00:00", scale) as i64;
+    let multi_day = span > crate::timefmt::MS_PER_DAY;
+    let sample_label = if multi_day { "00-00 00:00" } else { "00:00:00" };
+    let label_w = font::text_width(sample_label, scale) as i64;
     let gap = 16 * i64::from(s);
     let max_labels = (i64::from(data.width.max(1)) / (label_w + gap)).max(1) as u64;
     let wanted = max_labels.clamp(1, 6);
@@ -462,10 +463,14 @@ pub(super) fn draw_time_axis(
             canvas.vline(x, data.y, data.height, vgrid_color);
         }
         canvas.vline(x, axis.y, 4 * s, theme.grid);
-        let text = buffer.clock(tick);
+        let text = if multi_day {
+            buffer.date_clock(tick)
+        } else {
+            buffer.clock(tick)
+        };
         let text_w = font::text_width(text, scale) as i32;
         let text_x = (x - text_w / 2).clamp(data.x, (data.right() - text_w).max(data.x));
-        if !suppress_labels && text_x >= last_right + gap as i32 {
+        if text_x >= last_right + gap as i32 {
             canvas.text(text_x, axis.y + 6 * s, text, theme.muted, scale);
             last_right = text_x + text_w;
             drawn += 1;
@@ -475,8 +480,12 @@ pub(super) fn draw_time_axis(
             break;
         }
     }
-    if !suppress_labels && drawn == 0 {
-        let text = buffer.clock(t0);
+    if drawn == 0 {
+        let text = if multi_day {
+            buffer.date_clock(t0)
+        } else {
+            buffer.clock(t0)
+        };
         canvas.text_fit(
             data.x,
             axis.y + 6 * s,

@@ -174,8 +174,11 @@ impl UiApp {
         self.font_px = 14;
         self.font_input = self.font_px.to_string();
         self.font_input_active = false;
+        self.font_input_selected = false;
         self.size_input_active = false;
+        self.size_input_selected = false;
         self.dscp_input_active = false;
+        self.dscp_input_selected = false;
         self.zoom_pct = 100;
         self.scale = 1;
         self.metrics = Metrics::for_zoom(self.zoom_pct, self.font_px);
@@ -207,6 +210,7 @@ impl UiApp {
     }
 
     pub(super) fn commit_font_input(&mut self) {
+        self.font_input_selected = false;
         if let Ok(parsed) = self.font_input.trim().parse::<u32>() {
             let clamped = parsed.clamp(font::MIN_FONT_PX, font::MAX_FONT_PX);
             self.font_px = clamped;
@@ -303,6 +307,7 @@ impl UiApp {
                 self.active = Some(self.tabs.len() - 1);
                 self.recompute_layout();
                 self.input.clear();
+                self.input_cursor = 0;
                 self.input_selected = false;
                 self.input_error = None;
                 self.input_active = false;
@@ -375,6 +380,7 @@ impl UiApp {
         if self.tabs.is_empty() {
             self.active = None;
             self.input.clear();
+            self.input_cursor = 0;
             self.input_selected = false;
             self.input_error = None;
             self.footer_status = None;
@@ -604,6 +610,7 @@ impl UiApp {
 
     pub(super) fn commit_size_input(&mut self) {
         self.size_input_active = false;
+        self.size_input_selected = false;
         if let Ok(parsed) = self.size_input.trim().parse::<u16>() {
             let clamped = parsed.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE);
             self.apply_packet_size(clamped);
@@ -648,6 +655,7 @@ impl UiApp {
 
     pub(super) fn commit_dscp_input(&mut self) {
         self.dscp_input_active = false;
+        self.dscp_input_selected = false;
         if let Ok(parsed) = self.dscp_input.trim().parse::<u8>() {
             let clamped = parsed.min(MAX_DSCP);
             self.apply_dscp(clamped);

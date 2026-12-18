@@ -96,10 +96,33 @@ impl SettingsPopoverLayout {
         ) as i32;
         let restore_w = restore_text_w + 14 * s;
         let restore_h = line_h + 6 * s;
+        let max_dropdown_label_w = [
+            i18n::IP_AUTO.get(Lang::En),
+            i18n::IP_AUTO.get(Lang::PtBr),
+            Lang::En.label(),
+            Lang::PtBr.label(),
+        ]
+        .into_iter()
+        .map(|label| font::text_width(label, scale) as i32)
+        .max()
+        .unwrap_or(0);
+        let max_row_label_w = [
+            i18n::IP_PROTOCOL.get(Lang::En),
+            i18n::IP_PROTOCOL.get(Lang::PtBr),
+            i18n::LANGUAGE.get(Lang::En),
+            i18n::LANGUAGE.get(Lang::PtBr),
+        ]
+        .into_iter()
+        .map(|label| font::text_width(label, scale) as i32)
+        .max()
+        .unwrap_or(0);
+        let desired_dropdown_w = (max_dropdown_label_w + 34 * s).max(170 * s);
+        let dropdown_row_need = 2 * pad + max_row_label_w + 12 * s + desired_dropdown_w;
         let header_need = 2 * pad + title_w + 8 * s + restore_w + 8 * s + close_side;
         let panel_w = (zoom_total + 2 * pad)
             .max(300 * s)
             .max(header_need)
+            .max(dropdown_row_need)
             .min((canvas_w - 16 * s).max(1));
         let title_h = line_h + 8 * s;
         let section_gap = 12 * s;
@@ -151,7 +174,7 @@ impl SettingsPopoverLayout {
         let toggle_w = (96 * s).min(inner_w);
         let theme_toggle = Rect::new(inner_x + inner_w - toggle_w, theme_y, toggle_w, theme_row_h);
 
-        let dropdown_w = (170 * s).min(inner_w);
+        let dropdown_w = desired_dropdown_w.min(inner_w);
         let ip_version_y = theme_y + theme_row_h + section_gap;
         let ip_version_button = Rect::new(
             inner_x + inner_w - dropdown_w,
@@ -200,7 +223,7 @@ impl SettingsPopoverLayout {
         }
 
         let menu_h = 2 * option_h + 2 * menu_pad;
-        let below = (language_button.bottom() + 3 * s).max(panel.bottom() + 4 * s);
+        let below = language_button.bottom() + 3 * s;
         let menu_y = if below + menu_h <= canvas_h - 8 * s {
             below
         } else {
@@ -266,9 +289,9 @@ impl SettingsPopoverLayout {
             .and_then(|index| IP_VERSION_OPTIONS.get(index).copied())
     }
 
-    /// Bounding rectangle of the open IP protocol dropdown rows.
-    pub(crate) fn ip_version_menu_rect(&self) -> Rect {
-        menu_bounds(&self.ip_version_options)
+    /// Bounding rectangle of the open IP protocol dropdown popup (including padding).
+    pub(crate) fn ip_version_menu_rect(&self, scale: u32) -> Rect {
+        menu_bounds(&self.ip_version_options, 3 * font::ui_scale(scale))
     }
 
     /// Which open dropdown row is under the pointer, if any.
@@ -279,21 +302,21 @@ impl SettingsPopoverLayout {
             .and_then(|index| LANGUAGE_OPTIONS.get(index).copied())
     }
 
-    /// Bounding rectangle of the open dropdown rows.
-    pub(crate) fn language_menu_rect(&self) -> Rect {
-        menu_bounds(&self.language_options)
+    /// Bounding rectangle of the open dropdown popup (including padding).
+    pub(crate) fn language_menu_rect(&self, scale: u32) -> Rect {
+        menu_bounds(&self.language_options, 3 * font::ui_scale(scale))
     }
 }
 
-fn menu_bounds(options: &[Rect]) -> Rect {
+fn menu_bounds(options: &[Rect], pad: i32) -> Rect {
     let (Some(first), Some(last)) = (options.first(), options.last()) else {
         return Rect::EMPTY;
     };
     Rect::new(
-        first.x,
-        first.y,
-        first.width,
-        last.bottom().saturating_sub(first.y),
+        first.x - pad,
+        first.y - pad,
+        first.width + 2 * pad,
+        last.bottom().saturating_sub(first.y) + 2 * pad,
     )
 }
 
@@ -306,6 +329,7 @@ pub(crate) fn draw_settings_popover(
     popover: SettingsPopoverLayout,
     font_input: &str,
     font_input_active: bool,
+    font_input_selected: bool,
     zoom_pct: u32,
     dark_theme: bool,
     hover: Option<(i32, i32)>,
@@ -342,6 +366,7 @@ pub(crate) fn draw_settings_popover(
     );
     canvas.fill_rounded_rect(panel, radius, theme.panel);
     canvas.outline_rounded_rect(panel, radius, theme.grid);
+    canvas.set_clip(Some(panel));
 
     let inner_x = panel.x + pad;
     let inner_w = (panel.width - 2 * pad).max(0);
@@ -399,6 +424,10 @@ pub(crate) fn draw_settings_popover(
     let drawn = if font_input.is_empty() {
         0
     } else {
+        if font_input_active && font_input_selected {
+            let text_w = (font::text_width(font_input, scale) as i32).min(froom as i32);
+            canvas.fill_rect_alpha(fx, fy - s, text_w, line_h + 2 * s, theme.accent, 72);
+        }
         canvas.text_fit(fx, fy, font_input, theme.text, scale, froom) as i32
     };
     if font_input_active {
@@ -549,6 +578,8 @@ pub(crate) fn draw_settings_popover(
         );
     }
 
+    canvas.set_clip(None);
+
     // Draw open dropdown menus last so they float cleanly above lower rows.
     if ip_menu_open {
         let labels = [
@@ -564,7 +595,7 @@ pub(crate) fn draw_settings_popover(
             canvas,
             theme,
             scale,
-            popover.ip_version_menu_rect(),
+            popover.ip_version_menu_rect(scale),
             &popover.ip_version_options,
             &labels,
             active_idx,
@@ -581,7 +612,7 @@ pub(crate) fn draw_settings_popover(
             canvas,
             theme,
             scale,
-            popover.language_menu_rect(),
+            popover.language_menu_rect(scale),
             &popover.language_options,
             &labels,
             active_idx,
@@ -816,7 +847,7 @@ mod tests {
             pop.language_option_at(pop.language_options[1].x + 2, pop.language_options[1].y + 2),
             Some(Lang::PtBr)
         );
-        let menu = pop.language_menu_rect();
+        let menu = pop.language_menu_rect(1);
         assert!(menu.contains(pop.language_options[0].x, pop.language_options[0].y));
         assert!(menu.bottom() <= 640);
         assert!(menu.bottom() > pop.panel.y);

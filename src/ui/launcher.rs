@@ -105,11 +105,16 @@ pub(crate) fn draw_launcher(
 
     let steps = [
         ("Enter", i18n::LAUNCHER_ENTER),
-        ("Click", i18n::LAUNCHER_CLICK),
-        ("Drag", i18n::LAUNCHER_DRAG),
+        (i18n::KEY_CLICK.get(lang), i18n::LAUNCHER_CLICK),
+        (i18n::KEY_DRAG.get(lang), i18n::LAUNCHER_DRAG),
         ("F1", i18n::LAUNCHER_HELP),
     ];
-    let key_slot_w = font::text_width("Enter", scale) as i32 + 12 * s;
+    let key_slot_w = steps
+        .iter()
+        .map(|(k, _)| font::text_width(k, scale) as i32)
+        .max()
+        .unwrap_or(0)
+        + 12 * s;
     for (key, desc) in steps {
         if y + line_h > panel.bottom() - pad {
             break;

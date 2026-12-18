@@ -12,19 +12,31 @@ use crate::ui::header::{self, StatusKind};
 use crate::ui::launcher;
 use crate::ui::layout::Layout;
 use crate::ui::overlays;
-use crate::ui::pointer::DragMode;
+use crate::ui::pointer::{DragMode, HoverTarget};
 use crate::ui::screenshot;
 use crate::ui::settings::{self, SettingsPopoverLayout};
 use crate::ui::tab_state::{
     FocusStatsCache, VIEW_SNAP_MIN_SPAN_MS, ViewCache, ViewKey, column_aligned_span,
     snapped_view_end,
 };
-use crate::ui::table;
+use crate::ui::table::{self, TableColsCache};
 use crate::ui::tabs;
 use crate::ui::theme::{Theme, ThemeChoice};
 use crate::ui::{
-    COPY_FLASH_DURATION, COPY_POPUP_FADE, COPY_POPUP_HOLD, MAX_TABS, MIN_SPAN_MS, SpanPreset, UiApp,
+    COPY_FLASH_DURATION, COPY_POPUP_FADE, COPY_POPUP_HOLD, MAX_TABS, MIN_SPAN_MS, STATUS_FADE,
+    STATUS_HOLD, SpanPreset, UiApp,
 };
+
+/// Lightweight key for caching [`tabs::TabBarLayout`] across frames and mouse moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabBarCacheKey {
+    bar: Rect,
+    font_px: u32,
+    button_h: i32,
+    padding: i32,
+    count: usize,
+    names_hash: u64,
+}
 
 impl UiApp {
     /// Paint one frame.
@@ -56,11 +68,15 @@ impl UiApp {
             let cache = tab.view_cache.take();
             let zoom_cache = tab.zoom_view_cache.take();
             let focus_cache = tab.focus_stats_cache.take();
+            let mut cols_cache = tab.table_cols_cache;
+            let tab_generation = tab.last_generation;
             let zoom_highlight = tab.zoom_range;
             let (zoom_t0, zoom_t1) = tab.effective_zoom_range();
             let paused = tab
                 .paused_override
                 .unwrap_or(tab.snapshot.state == RunState::Paused);
+            let scrollbar_hot = matches!(self.drag, Some(DragMode::TableScrollbar { .. }))
+                || (!overlay_open && self.hover_target == HoverTarget::TableScrollbar);
             {
                 let view = cache.as_ref().map(|cache| &cache.data);
                 let zoom_view = zoom_cache.as_ref().map(|cache| &cache.data);
@@ -75,9 +91,11 @@ impl UiApp {
                     scale: self.font_px,
                     lang: self.lang,
                     snapshot: &tab.snapshot,
+                    generation: tab_generation,
                     view,
                     zoom_view,
                     focus_stats,
+                    cols_cache: &mut cols_cache,
                     copy_flash,
                     zoom_highlight,
                     zoom_t0,
@@ -85,17 +103,18 @@ impl UiApp {
                     hover: if overlay_open { None } else { self.hover },
                     dragging_v: matches!(
                         self.drag,
-                        Some(DragMode::VDivider | DragMode::BothDividers)
+                        Some(DragMode::VDivider { .. } | DragMode::BothDividers { .. })
                     ),
                     dragging_h: matches!(
                         self.drag,
-                        Some(DragMode::HDivider | DragMode::BothDividers)
+                        Some(DragMode::HDivider { .. } | DragMode::BothDividers { .. })
                     ),
                     hop_offset: tab.hop_offset,
                     table_offset: tab.table_offset,
                     selected_row: tab.selected_row,
                     selected_hop: tab.selected_hop,
                     table_hover: if overlay_open { None } else { self.table_hover },
+                    scrollbar_hot,
                     paused,
                     selected_preset: tab.selected_preset,
                     help_open: self.help_open,
@@ -113,7 +132,9 @@ impl UiApp {
             tab.view_cache = cache;
             tab.zoom_view_cache = zoom_cache;
             tab.focus_stats_cache = focus_cache;
+            tab.table_cols_cache = cols_cache;
 
+            let active_hover = (!overlay_open).then_some(self.hover).flatten();
             let input_rect = self.host_input_rect();
             header::draw_input(
                 canvas,
@@ -122,13 +143,14 @@ impl UiApp {
                 self.font_px,
                 input_rect,
                 self.input.as_str(),
+                self.input_cursor,
                 self.input_active,
                 self.input_selected,
+                active_hover.is_some_and(|(hx, hy)| input_rect.contains(hx, hy)),
                 self.input_error.is_some(),
                 self.factory.is_some(),
                 self.lang,
             );
-            let active_hover = (!overlay_open).then_some(self.hover).flatten();
             let mtr_rect = self.layout.header_mtr;
             header::draw_mtr_toggle(
                 canvas,
@@ -172,6 +194,7 @@ impl UiApp {
                     size_buf.as_str(),
                     self.size_input.as_str(),
                     self.size_input_active,
+                    self.size_input_selected,
                     packet_size != DEFAULT_PACKET_SIZE,
                     active_hover.is_some_and(|(hx, hy)| size_rect.contains(hx, hy)),
                 );
@@ -186,11 +209,13 @@ impl UiApp {
                     dscp_buf.as_str(),
                     self.dscp_input.as_str(),
                     self.dscp_input_active,
+                    self.dscp_input_selected,
                     dscp != DEFAULT_DSCP,
                     active_hover.is_some_and(|(hx, hy)| dscp_rect.contains(hx, hy)),
                 );
             }
         } else {
+            let active_hover = (!overlay_open).then_some(self.hover).flatten();
             let launcher_area = self.launcher_area();
             launcher::draw_launcher(
                 canvas,
@@ -209,8 +234,10 @@ impl UiApp {
                 self.font_px,
                 input_rect,
                 self.input.as_str(),
+                self.input_cursor,
                 self.input_active,
                 self.input_selected,
+                active_hover.is_some_and(|(hx, hy)| input_rect.contains(hx, hy)),
                 self.input_error.is_some(),
                 self.factory.is_some(),
                 self.lang,
@@ -258,13 +285,13 @@ impl UiApp {
                 }
             }
         }
-        overlays::draw_status_toast(
-            canvas,
-            theme,
-            &self.layout,
-            self.font_px,
-            self.footer_status.as_ref(),
-        );
+        let toast = self.footer_status.as_ref().and_then(|status| {
+            let alpha = self
+                .footer_status_at
+                .map_or(Some(255), |posted| status_toast_alpha(posted.elapsed()))?;
+            Some((status, alpha))
+        });
+        overlays::draw_status_toast(canvas, theme, &self.layout, self.font_px, toast);
         if !overlay_open {
             if let Some((popup, alpha)) = self.active_copy_popup() {
                 overlays::draw_copy_popup(canvas, theme, &self.layout, self.font_px, popup, alpha);
@@ -279,6 +306,7 @@ impl UiApp {
                 popover,
                 self.font_input.as_str(),
                 self.font_input_active,
+                self.font_input_selected,
                 self.zoom_pct,
                 self.theme == ThemeChoice::Dark,
                 self.hover,
@@ -363,27 +391,44 @@ impl UiApp {
 
     pub(super) fn tab_bar_geometry(&self) -> tabs::TabBarLayout {
         let count = self.tabs.len().min(MAX_TABS);
+        let mut names_hash = 0xcbf2_9ce4_8422_2325_u64;
+        for tab in self.tabs.iter().take(count) {
+            for &b in tab.name.as_bytes() {
+                names_hash ^= u64::from(b);
+                names_hash = names_hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            names_hash ^= 0xff;
+            names_hash = names_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let key = TabBarCacheKey {
+            bar: self.layout.tab_bar,
+            font_px: self.font_px,
+            button_h: self.layout.metrics.button_h,
+            padding: self.layout.metrics.padding,
+            count,
+            names_hash,
+        };
+        if let Some((cached_key, cached_layout)) = self.tab_bar_cache.get() {
+            if cached_key == key {
+                return cached_layout;
+            }
+        }
         let mut desired = [0_i32; MAX_TABS];
-        let mut timer_buf = font::TextBuf::<32>::new();
         for (i, tab) in self.tabs.iter().take(count).enumerate() {
-            let elapsed_ms = tab
-                .snapshot
-                .now_unix_ms
-                .saturating_sub(tab.snapshot.started_unix_ms);
-            let timer = timer_buf.duration(elapsed_ms);
             desired[i] = tabs::TabBarLayout::preferred_tab_width(
                 self.layout.metrics,
                 self.font_px,
                 &tab.name,
-                timer,
             );
         }
-        tabs::TabBarLayout::compute_with_widths(
+        let computed = tabs::TabBarLayout::compute_with_widths(
             self.layout.tab_bar,
             self.layout.metrics,
             self.font_px,
             &desired[..count],
-        )
+        );
+        self.tab_bar_cache.set(Some((key, computed)));
+        computed
     }
 
     pub(super) fn settings_popover(&self) -> SettingsPopoverLayout {
@@ -433,6 +478,12 @@ impl UiApp {
             .flatten();
         let mut tooltip: Option<usize> = None;
         let mut timer_buf = font::TextBuf::<32>::new();
+        let dragged_tab = match self.drag {
+            Some(DragMode::TabDrag {
+                index, moved: true, ..
+            }) => Some(index),
+            _ => None,
+        };
         for (index, tab) in self.tabs.iter().take(MAX_TABS).enumerate() {
             let rect = geometry.tabs[index];
             let close_rect = geometry.closes[index];
@@ -455,6 +506,7 @@ impl UiApp {
                 self.active == Some(index),
                 hovered,
                 close_hovered,
+                dragged_tab == Some(index),
             );
             if clipped && hovered && !close_hovered {
                 tooltip = Some(index);
@@ -597,9 +649,21 @@ impl UiApp {
             tab.focus_stats_cache = None;
             return;
         };
-        let generation = tab.last_generation;
+        // A frozen historical window whose start is still inside retention
+        // never receives new samples, so skip recomputing on every live tick.
+        let frozen = t1 < tab.snapshot.now_unix_ms;
+        let generation = if frozen { 0 } else { tab.last_generation };
+        let eviction_check =
+            if frozen && t0 < tab.snapshot.now_unix_ms.saturating_sub(tab.snapshot.span) {
+                tab.snapshot.now_unix_ms / 60_000
+            } else {
+                0
+            };
         let hit = tab.focus_stats_cache.as_ref().is_some_and(|cache| {
-            cache.generation == generation && cache.t0_ms == t0 && cache.t1_ms == t1
+            cache.generation == generation
+                && cache.t0_ms == t0
+                && cache.t1_ms == t1
+                && cache.eviction_check == eviction_check
         });
         if !hit {
             if let Some(stats) = tab.source.window_stats(t0, t1) {
@@ -607,6 +671,7 @@ impl UiApp {
                     generation,
                     t0_ms: t0,
                     t1_ms: t1,
+                    eviction_check,
                     stats,
                 });
             } else {
@@ -649,6 +714,21 @@ pub(crate) fn copy_popup_alpha(elapsed: Duration) -> Option<u8> {
     (alpha > 0).then_some(alpha)
 }
 
+/// Opacity of the bottom-left status toast: full opacity for 4 s, then 1 s fade.
+pub(crate) fn status_toast_alpha(elapsed: Duration) -> Option<u8> {
+    let total = STATUS_HOLD + STATUS_FADE;
+    if elapsed >= total {
+        return None;
+    }
+    if elapsed < STATUS_HOLD {
+        return Some(255);
+    }
+    let fade_elapsed = elapsed.saturating_sub(STATUS_HOLD);
+    let frac = 1.0 - (fade_elapsed.as_secs_f32() / STATUS_FADE.as_secs_f32());
+    let alpha = (frac.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (alpha > 0).then_some(alpha)
+}
+
 struct Frame<'a> {
     canvas: &'a mut Canvas,
     theme: &'a Theme,
@@ -656,9 +736,11 @@ struct Frame<'a> {
     scale: u32,
     lang: Lang,
     snapshot: &'a Snapshot,
+    generation: u64,
     view: Option<&'a ViewData>,
     zoom_view: Option<&'a ViewData>,
     focus_stats: Option<&'a [WindowHopStats]>,
+    cols_cache: &'a mut TableColsCache,
     copy_flash: Option<table::CopyFlash>,
     zoom_highlight: Option<(u64, u64)>,
     zoom_t0: u64,
@@ -671,6 +753,7 @@ struct Frame<'a> {
     selected_row: Option<usize>,
     selected_hop: Option<usize>,
     table_hover: Option<usize>,
+    scrollbar_hot: bool,
     paused: bool,
     selected_preset: Option<SpanPreset>,
     help_open: bool,
@@ -704,11 +787,15 @@ impl Frame<'_> {
                 self.layout,
                 self.scale,
                 self.snapshot,
+                self.generation,
+                self.zoom_highlight,
                 self.focus_stats,
+                self.cols_cache,
                 self.copy_flash,
                 self.table_offset,
                 self.selected_row,
                 self.table_hover,
+                self.scrollbar_hot,
                 self.hover,
                 self.lang,
             );
@@ -738,11 +825,15 @@ impl Frame<'_> {
             self.layout,
             self.scale,
             self.snapshot,
+            self.generation,
+            self.zoom_highlight,
             self.focus_stats,
+            self.cols_cache,
             self.copy_flash,
             self.table_offset,
             self.selected_row,
             self.table_hover,
+            self.scrollbar_hot,
             self.hover,
             self.lang,
         );

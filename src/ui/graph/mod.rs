@@ -172,7 +172,15 @@ pub(crate) fn draw_zoom_graph(
             use std::fmt::Write as _;
             let t0_str = t0_buf.clock(zoom_t0);
             let t1_str = t1_buf.clock(zoom_t1);
-            if span_s >= 60 {
+            if span_s >= 86_400 {
+                let days = span_s / 86_400;
+                let hours = (span_s % 86_400) / 3_600;
+                let _ = write!(info, "{t0_str} - {t1_str}  ({days}d {hours}h)");
+            } else if span_s >= 3_600 {
+                let hours = span_s / 3_600;
+                let mins = (span_s % 3_600) / 60;
+                let _ = write!(info, "{t0_str} - {t1_str}  ({hours}h {mins}m)");
+            } else if span_s >= 60 {
                 let _ = write!(
                     info,
                     "{t0_str} - {t1_str}  ({}m{}s)",
@@ -348,16 +356,7 @@ fn draw_graph_region(
         }
         .min(9999);
 
-        draw_time_axis(
-            canvas,
-            theme,
-            region,
-            scale,
-            t0,
-            t1,
-            true,
-            hover_lane.is_some(),
-        );
+        draw_time_axis(canvas, theme, region, scale, t0, t1, true);
         draw_y_unit(canvas, theme, region, scale);
         draw_single_hop_y_axis(canvas, theme, region, scale, single_y_max);
 
@@ -417,6 +416,7 @@ fn draw_graph_region(
                     y,
                     sel_idx,
                     1,
+                    Some(sel_idx),
                     data.height,
                     single_y_max,
                     t0,
@@ -428,16 +428,7 @@ fn draw_graph_region(
             }
         }
     } else {
-        draw_time_axis(
-            canvas,
-            theme,
-            region,
-            scale,
-            t0,
-            t1,
-            false,
-            hover_lane.is_some(),
-        );
+        draw_time_axis(canvas, theme, region, scale, t0, t1, false);
         draw_y_unit(canvas, theme, region, scale);
 
         let lane_divider = blend(theme.grid, theme.background, 4);
@@ -539,6 +530,7 @@ fn draw_graph_region(
                     y,
                     offset,
                     visible,
+                    None,
                     band,
                     y_max,
                     t0,

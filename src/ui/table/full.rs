@@ -8,9 +8,10 @@ use crate::ui::font::{self, TextBuf};
 use crate::ui::theme::{Theme, blend};
 
 use super::{
-    Align, CellCopyHit, CopyField, CopyFlash, MetricCells, TableTooltip, aligned_x,
-    data_row_height, draw_column_dividers, draw_copy_flash_halo, draw_empty_table,
-    draw_focus_header_badge, draw_scrollbar, effective_hop_metrics, measure_metric_widths,
+    Align, CellCopyHit, CopyField, CopyFlash, MetricCells, TableColsCache, TableColsKey,
+    TableTooltip, aligned_x, data_row_height, draw_column_dividers, draw_copy_flash_halo,
+    draw_empty_table, draw_focus_header_badge, draw_scrollbar, effective_hop_metrics,
+    measure_metric_widths,
 };
 
 const MTR_COLUMN_COUNT: usize = 12;
@@ -176,11 +177,15 @@ pub(super) fn draw_mtr_table(
     layout: &Layout,
     scale: u32,
     snapshot: &Snapshot,
+    generation: u64,
+    focus_range: Option<(u64, u64)>,
     focus_stats: Option<&[WindowHopStats]>,
+    cols_cache: &mut TableColsCache,
     copy_flash: Option<CopyFlash>,
     offset: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
+    scrollbar_hot: bool,
     pointer: Option<(i32, i32)>,
     lang: Lang,
 ) -> (usize, Option<TableTooltip>) {
@@ -210,7 +215,22 @@ pub(super) fn draw_mtr_table(
     let scrollbar_w = if max_offset > 0 { 8 * s } else { 0 };
     let inner_w = (panel.width - s - scrollbar_w - 2 * s).max(0);
     let block_w = inner_w + 2 * s;
-    let widths = mtr_column_widths(snapshot, focus_stats, inner_w, scale, lang);
+    let cols_key = TableColsKey {
+        generation,
+        inner_w,
+        scale,
+        lang,
+        mtr_only: true,
+        focus_range: focus_stats.is_some().then_some(focus_range).flatten(),
+    };
+    let widths = if cols_cache.key == Some(cols_key) {
+        cols_cache.mtr_widths
+    } else {
+        let computed = mtr_column_widths(snapshot, focus_stats, inner_w, scale, lang);
+        cols_cache.key = Some(cols_key);
+        cols_cache.mtr_widths = computed;
+        computed
+    };
     let headings = mtr_headings();
 
     let header_rect = Rect::new(inner_x, top, block_w, header_h);
@@ -500,6 +520,7 @@ pub(super) fn draw_mtr_table(
             offset,
             max_offset,
             s,
+            scrollbar_hot,
         );
     }
     (offset, table_tooltip)

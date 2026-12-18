@@ -198,7 +198,10 @@ fn short_two_x_lanes_still_get_compact_labels() {
 fn hover_snaps_to_the_nearest_sample_within_eight_columns() {
     let width = 520_usize;
     let mut lanes = vec![vec![SampleAgg::default(); width]; 12];
-    for lane in &mut lanes {
+    for (idx, lane) in lanes.iter_mut().enumerate() {
+        if idx == 1 {
+            continue;
+        }
         for agg in lane.iter_mut().take(300) {
             sample(agg);
         }
@@ -211,23 +214,28 @@ fn hover_snaps_to_the_nearest_sample_within_eight_columns() {
         lanes,
     };
     assert_eq!(
-        nearest_sample_column(Some(&view), 12, 305, 520),
+        nearest_sample_column(Some(&view), 12, None, 305, 520),
         (299, true)
     );
     assert_eq!(
-        nearest_sample_column(Some(&view), 12, 300, 520),
+        nearest_sample_column(Some(&view), 12, None, 300, 520),
         (299, true)
     );
     assert_eq!(
-        nearest_sample_column(Some(&view), 12, 100, 520),
+        nearest_sample_column(Some(&view), 12, None, 100, 520),
         (100, false)
     );
     assert_eq!(
-        nearest_sample_column(Some(&view), 12, 400, 520),
+        nearest_sample_column(Some(&view), 12, None, 400, 520),
         (400, false),
         "a distant gap is not silently snapped"
     );
-    assert_eq!(nearest_sample_column(None, 12, 40, 520), (40, false));
+    assert_eq!(
+        nearest_sample_column(Some(&view), 12, Some(1), 305, 520),
+        (305, false),
+        "single-hop focus must not snap to another hop's sample"
+    );
+    assert_eq!(nearest_sample_column(None, 12, None, 40, 520), (40, false));
 }
 
 #[test]

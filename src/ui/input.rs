@@ -9,6 +9,68 @@ use crate::ui::tab_state::set_tab_end;
 use crate::ui::table;
 use crate::ui::{Key, MAX_TABS, UiApp};
 
+/// Shared editing handler for short ASCII-digit inline fields (packet size,
+/// DSCP, and font size). Returns `Some(redraw)` if the key was handled.
+fn handle_numeric_key(
+    buf: &mut String,
+    selected: &mut bool,
+    max_len: usize,
+    key: Key,
+    clipboard: &mut Option<String>,
+) -> Option<bool> {
+    match key {
+        Key::SelectAll => {
+            let changed = !buf.is_empty() && !*selected;
+            if changed {
+                *selected = true;
+            }
+            Some(changed)
+        }
+        Key::Backspace | Key::Delete => {
+            if *selected {
+                buf.clear();
+                *selected = false;
+            } else {
+                buf.pop();
+            }
+            Some(true)
+        }
+        Key::Copy => {
+            if !buf.is_empty() {
+                *clipboard = Some(buf.clone());
+            }
+            Some(false)
+        }
+        Key::Cut => {
+            if !buf.is_empty() {
+                *clipboard = Some(buf.clone());
+                buf.clear();
+                *selected = false;
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+        Key::Left | Key::Right | Key::Home | Key::End => {
+            if *selected {
+                *selected = false;
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+        Key::Char(ch) if ch.is_ascii_digit() => {
+            if *selected || buf.len() >= max_len {
+                buf.clear();
+                *selected = false;
+            }
+            buf.push(ch);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 impl UiApp {
     /// Whether a clipboard paste would currently target an editable text field.
     pub fn accepts_paste(&self) -> bool {
@@ -36,6 +98,7 @@ impl UiApp {
                 {
                     self.font_input.clear();
                     self.font_input.push_str(trimmed);
+                    self.font_input_selected = false;
                     if let Ok(parsed) = self.font_input.parse::<u32>() {
                         if (font::MIN_FONT_PX..=font::MAX_FONT_PX).contains(&parsed) {
                             self.font_px = parsed;
@@ -60,6 +123,7 @@ impl UiApp {
             {
                 self.size_input.clear();
                 self.size_input.push_str(trimmed);
+                self.size_input_selected = false;
                 self.needs_redraw = true;
                 return true;
             }
@@ -73,6 +137,7 @@ impl UiApp {
             {
                 self.dscp_input.clear();
                 self.dscp_input.push_str(trimmed);
+                self.dscp_input_selected = false;
                 self.needs_redraw = true;
                 return true;
             }
@@ -82,7 +147,10 @@ impl UiApp {
             if self.factory.is_none() {
                 return false;
             }
-            self.input_active = true;
+            if !self.input_active {
+                self.input_active = true;
+                self.input_cursor = self.input.len();
+            }
             return self.paste_host_input(text);
         }
         false
@@ -90,7 +158,10 @@ impl UiApp {
 
     pub(super) fn on_key(&mut self, key: Key) -> bool {
         if matches!(key, Key::Up | Key::Down)
-            && !(self.settings_open && (self.language_menu_open || self.ip_menu_open))
+            && !self.help_open
+            && !self.settings_open
+            && !self.size_input_active
+            && !self.dscp_input_active
             && self.active.is_some()
         {
             return self.move_hop_focus(if key == Key::Up { -1 } else { 1 });
@@ -112,6 +183,7 @@ impl UiApp {
             return match key {
                 Key::Escape => {
                     self.size_input_active = false;
+                    self.size_input_selected = false;
                     self.needs_redraw = true;
                     true
                 }
@@ -119,44 +191,29 @@ impl UiApp {
                     self.commit_size_input();
                     true
                 }
-                Key::Backspace | Key::Delete => {
-                    self.size_input.pop();
-                    self.needs_redraw = true;
-                    true
-                }
-                Key::Copy => {
-                    if !self.size_input.is_empty() {
-                        self.clipboard_pending = Some(self.size_input.clone());
-                    }
-                    false
-                }
-                Key::Cut => {
-                    if !self.size_input.is_empty() {
-                        self.clipboard_pending = Some(self.size_input.clone());
-                        self.size_input.clear();
-                        self.needs_redraw = true;
-                        true
+                other => {
+                    if let Some(redraw) = handle_numeric_key(
+                        &mut self.size_input,
+                        &mut self.size_input_selected,
+                        4,
+                        other,
+                        &mut self.clipboard_pending,
+                    ) {
+                        if redraw {
+                            self.needs_redraw = true;
+                        }
+                        redraw
                     } else {
                         false
                     }
                 }
-                Key::Char(ch) if ch.is_ascii_digit() => {
-                    if self.size_input.len() < 4 {
-                        self.size_input.push(ch);
-                    } else {
-                        self.size_input.clear();
-                        self.size_input.push(ch);
-                    }
-                    self.needs_redraw = true;
-                    true
-                }
-                _ => false,
             };
         }
         if self.dscp_input_active {
             return match key {
                 Key::Escape => {
                     self.dscp_input_active = false;
+                    self.dscp_input_selected = false;
                     self.needs_redraw = true;
                     true
                 }
@@ -164,38 +221,22 @@ impl UiApp {
                     self.commit_dscp_input();
                     true
                 }
-                Key::Backspace | Key::Delete => {
-                    self.dscp_input.pop();
-                    self.needs_redraw = true;
-                    true
-                }
-                Key::Copy => {
-                    if !self.dscp_input.is_empty() {
-                        self.clipboard_pending = Some(self.dscp_input.clone());
-                    }
-                    false
-                }
-                Key::Cut => {
-                    if !self.dscp_input.is_empty() {
-                        self.clipboard_pending = Some(self.dscp_input.clone());
-                        self.dscp_input.clear();
-                        self.needs_redraw = true;
-                        true
+                other => {
+                    if let Some(redraw) = handle_numeric_key(
+                        &mut self.dscp_input,
+                        &mut self.dscp_input_selected,
+                        2,
+                        other,
+                        &mut self.clipboard_pending,
+                    ) {
+                        if redraw {
+                            self.needs_redraw = true;
+                        }
+                        redraw
                     } else {
                         false
                     }
                 }
-                Key::Char(ch) if ch.is_ascii_digit() => {
-                    if self.dscp_input.len() < 2 {
-                        self.dscp_input.push(ch);
-                    } else {
-                        self.dscp_input.clear();
-                        self.dscp_input.push(ch);
-                    }
-                    self.needs_redraw = true;
-                    true
-                }
-                _ => false,
             };
         }
         if self.input_active {
@@ -213,19 +254,23 @@ impl UiApp {
                 Key::F1 => self.toggle_help(),
                 Key::Char(character) if self.factory.is_some() => {
                     self.input_active = true;
+                    self.input_cursor = self.input.len();
                     self.push_input_char(character)
                 }
                 Key::Minus if self.factory.is_some() => {
                     self.input_active = true;
+                    self.input_cursor = self.input.len();
                     self.push_input_char('-')
                 }
                 Key::Plus if self.factory.is_some() => {
                     self.input_active = true;
+                    self.input_cursor = self.input.len();
                     self.push_input_char('+')
                 }
                 Key::Enter if self.factory.is_some() => self.focus_input(),
                 Key::SelectAll if self.factory.is_some() && !self.input.is_empty() => {
                     self.input_active = true;
+                    self.input_cursor = self.input.len();
                     self.on_input_key(Key::SelectAll)
                 }
                 _ => false,
@@ -281,6 +326,8 @@ impl UiApp {
             Key::Enter => self.focus_input(),
             Key::Backspace
             | Key::Delete
+            | Key::Home
+            | Key::End
             | Key::Up
             | Key::Down
             | Key::Copy
@@ -309,7 +356,7 @@ impl UiApp {
                     self.needs_redraw = true;
                     return true;
                 }
-                Key::Enter => {
+                Key::Enter | Key::Space => {
                     if let Some(version) = IP_VERSION_OPTIONS.get(self.ip_menu_index).copied() {
                         self.ip_menu_open = false;
                         self.set_ip_version(version);
@@ -337,7 +384,7 @@ impl UiApp {
                     self.needs_redraw = true;
                     return true;
                 }
-                Key::Enter => {
+                Key::Enter | Key::Space => {
                     if let Some(lang) = LANGUAGE_OPTIONS.get(self.language_menu_index).copied() {
                         self.lang = lang;
                         self.mark_state_dirty();
@@ -354,10 +401,10 @@ impl UiApp {
         }
         match key {
             Key::Escape => {
-                if self.font_input_active {
-                    self.font_input_active = false;
-                    self.commit_font_input();
-                }
+                // Cancel any uncommitted font-size edit rather than applying it.
+                self.font_input = self.font_px.to_string();
+                self.font_input_active = false;
+                self.font_input_selected = false;
                 self.settings_open = false;
                 self.ip_menu_open = false;
                 self.language_menu_open = false;
@@ -368,49 +415,21 @@ impl UiApp {
                 self.commit_font_input();
                 true
             }
-            Key::Backspace | Key::Delete if self.font_input_active => {
-                self.font_input.pop();
-                if let Ok(parsed) = self.font_input.parse::<u32>() {
-                    if (font::MIN_FONT_PX..=font::MAX_FONT_PX).contains(&parsed) {
-                        self.font_px = parsed;
-                        self.apply_display_settings();
-                        return true;
+            other if self.font_input_active => {
+                if let Some(redraw) = handle_numeric_key(
+                    &mut self.font_input,
+                    &mut self.font_input_selected,
+                    2,
+                    other,
+                    &mut self.clipboard_pending,
+                ) {
+                    if redraw {
+                        self.needs_redraw = true;
                     }
-                }
-                self.needs_redraw = true;
-                true
-            }
-            Key::Copy if self.font_input_active => {
-                if !self.font_input.is_empty() {
-                    self.clipboard_pending = Some(self.font_input.clone());
-                }
-                false
-            }
-            Key::Cut if self.font_input_active => {
-                if !self.font_input.is_empty() {
-                    self.clipboard_pending = Some(self.font_input.clone());
-                    self.font_input.clear();
-                    self.needs_redraw = true;
-                    return true;
-                }
-                false
-            }
-            Key::Char(ch) if self.font_input_active && ch.is_ascii_digit() => {
-                if self.font_input.len() < 2 {
-                    self.font_input.push(ch);
+                    redraw
                 } else {
-                    self.font_input.clear();
-                    self.font_input.push(ch);
+                    false
                 }
-                if let Ok(parsed) = self.font_input.parse::<u32>() {
-                    if (font::MIN_FONT_PX..=font::MAX_FONT_PX).contains(&parsed) {
-                        self.font_px = parsed;
-                        self.apply_display_settings();
-                        return true;
-                    }
-                }
-                self.needs_redraw = true;
-                true
             }
             _ => false,
         }
@@ -418,6 +437,7 @@ impl UiApp {
 
     fn escape_input(&mut self) -> bool {
         self.input.clear();
+        self.input_cursor = 0;
         self.input_selected = false;
         self.input_error = None;
         if !self.tabs.is_empty() {
@@ -428,23 +448,49 @@ impl UiApp {
     }
 
     fn on_input_key(&mut self, key: Key) -> bool {
+        let pos = self.input_cursor.min(self.input.len());
         match key {
             Key::Escape => self.escape_input(),
             Key::Enter => self.submit_input(),
-            Key::Backspace | Key::Delete => {
+            Key::Backspace => {
                 if self.input_selected {
                     self.input.clear();
+                    self.input_cursor = 0;
                     self.input_selected = false;
                     self.input_error = None;
                     self.needs_redraw = true;
                     return true;
                 }
-                let changed = self.input.pop().is_some();
-                if changed {
+                if pos > 0 {
+                    let prev = self.input[..pos]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(idx, _)| idx);
+                    self.input.remove(prev);
+                    self.input_cursor = prev;
                     self.input_error = None;
                 }
                 self.needs_redraw = true;
                 true
+            }
+            Key::Delete => {
+                if self.input_selected {
+                    self.input.clear();
+                    self.input_cursor = 0;
+                    self.input_selected = false;
+                    self.input_error = None;
+                    self.needs_redraw = true;
+                    return true;
+                }
+                if pos < self.input.len() && self.input.is_char_boundary(pos) {
+                    self.input.remove(pos);
+                    self.input_cursor = pos;
+                    self.input_error = None;
+                    self.needs_redraw = true;
+                    true
+                } else {
+                    false
+                }
             }
             Key::Copy => {
                 if self.input_selected && !self.input.is_empty() {
@@ -458,6 +504,7 @@ impl UiApp {
                 if self.input_selected && !self.input.is_empty() {
                     self.clipboard_pending = Some(self.input.clone());
                     self.input.clear();
+                    self.input_cursor = 0;
                     self.input_selected = false;
                     self.input_error = None;
                     self.needs_redraw = true;
@@ -469,20 +516,67 @@ impl UiApp {
             Key::SelectAll => {
                 if !self.input.is_empty() && !self.input_selected {
                     self.input_selected = true;
+                    self.input_cursor = self.input.len();
                     self.needs_redraw = true;
                     true
                 } else {
                     false
                 }
             }
-            Key::Left | Key::Right => {
+            Key::Left => {
                 if self.input_selected {
                     self.input_selected = false;
+                    self.input_cursor = 0;
+                    self.needs_redraw = true;
+                    true
+                } else if pos > 0 {
+                    let prev = self.input[..pos]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(idx, _)| idx);
+                    self.input_cursor = prev;
                     self.needs_redraw = true;
                     true
                 } else {
                     false
                 }
+            }
+            Key::Right => {
+                if self.input_selected {
+                    self.input_selected = false;
+                    self.input_cursor = self.input.len();
+                    self.needs_redraw = true;
+                    true
+                } else if pos < self.input.len() {
+                    let next = self.input[pos..]
+                        .chars()
+                        .next()
+                        .map_or(self.input.len(), |ch| pos + ch.len_utf8());
+                    self.input_cursor = next.min(self.input.len());
+                    self.needs_redraw = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            Key::Home => {
+                let changed = self.input_selected || pos != 0;
+                self.input_selected = false;
+                self.input_cursor = 0;
+                if changed {
+                    self.needs_redraw = true;
+                }
+                changed
+            }
+            Key::End => {
+                let end = self.input.len();
+                let changed = self.input_selected || pos != end;
+                self.input_selected = false;
+                self.input_cursor = end;
+                if changed {
+                    self.needs_redraw = true;
+                }
+                changed
             }
             Key::Char(character) => self.push_input_char(character),
             Key::Space => self.push_input_char(' '),
@@ -525,9 +619,12 @@ impl UiApp {
         }
         if self.input_selected {
             self.input.clear();
+            self.input_cursor = 0;
             self.input_selected = false;
         }
-        self.input.push_str(trimmed);
+        let pos = self.input_cursor.min(self.input.len());
+        self.input.insert_str(pos, trimmed);
+        self.input_cursor = pos + trimmed.len();
         self.input_error = None;
         self.needs_redraw = true;
         true
@@ -560,9 +657,12 @@ impl UiApp {
         }
         if self.input_selected {
             self.input.clear();
+            self.input_cursor = 0;
             self.input_selected = false;
         }
-        self.input.push(character);
+        let pos = self.input_cursor.min(self.input.len());
+        self.input.insert(pos, character);
+        self.input_cursor = pos + 1;
         self.input_error = None;
         self.needs_redraw = true;
         true
@@ -585,6 +685,7 @@ impl UiApp {
             return true;
         }
         self.input_active = true;
+        self.input_cursor = self.input.len();
         self.input_selected = false;
         self.input_error = None;
         self.needs_redraw = true;
@@ -660,6 +761,12 @@ impl UiApp {
             tab.table_offset = row;
         } else if row >= tab.table_offset + visible {
             tab.table_offset = row + 1 - visible;
+        }
+        let visible_hops = hop_visible_count(&layout, count).max(1);
+        if next < tab.hop_offset {
+            tab.hop_offset = next;
+        } else if next >= tab.hop_offset + visible_hops {
+            tab.hop_offset = next + 1 - visible_hops;
         }
         self.mark_state_dirty();
         self.needs_redraw = true;

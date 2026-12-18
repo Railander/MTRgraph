@@ -17,6 +17,26 @@ use crate::ui::theme::Theme;
 
 pub(crate) use mini::draw_table;
 
+/// Cache key for measured table column widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TableColsKey {
+    pub(super) generation: u64,
+    pub(super) inner_w: i32,
+    pub(super) scale: u32,
+    pub(super) lang: Lang,
+    pub(super) mtr_only: bool,
+    pub(super) focus_range: Option<(u64, u64)>,
+}
+
+/// Cached table column widths so hover/animation frames skip re-measuring every hop.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TableColsCache {
+    pub(super) key: Option<TableColsKey>,
+    pub(super) mini_widths: [i32; 9],
+    pub(super) mini_ttl_prefix_w: i32,
+    pub(super) mtr_widths: [i32; 12],
+}
+
 /// Horizontal alignment of one table cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Align {
@@ -383,6 +403,44 @@ pub(super) fn draw_column_dividers(
     }
 }
 
+/// Compute the table scrollbar `(track, thumb, max_offset)` when scrolling is needed.
+pub(crate) fn table_scrollbar_rects(
+    layout: &Layout,
+    offset: usize,
+    snapshot: &Snapshot,
+) -> Option<(Rect, Rect, usize)> {
+    let panel = layout.stats;
+    if panel.is_empty() {
+        return None;
+    }
+    let s = layout.scale as i32;
+    let rows_top = panel.y + layout.metrics.table_header_h;
+    let row_h = data_row_height(layout);
+    let avail_h = (panel.bottom() - rows_top).max(0);
+    let visible = (avail_h / row_h).max(0) as usize;
+    let count = table_row_count(layout, snapshot);
+    let max_offset = count.saturating_sub(visible);
+    if max_offset == 0 || avail_h <= 0 {
+        return None;
+    }
+    let offset = offset.min(max_offset);
+    let scrollbar_w = 8 * s;
+    let track = Rect::new(
+        panel.right() - scrollbar_w,
+        rows_top,
+        (scrollbar_w - 2 * s).max(2 * s),
+        avail_h.max(1),
+    );
+    let min_thumb = (10 * s).min(track.height).max(1);
+    let thumb_h = (((track.height as usize * visible.max(1)) / count.max(1)) as i32)
+        .max(min_thumb)
+        .min(track.height);
+    let travel = (track.height - thumb_h).max(0);
+    let thumb_y = track.y + ((travel as usize * offset) / max_offset.max(1)) as i32;
+    let thumb = Rect::new(track.x, thumb_y, track.width, thumb_h);
+    Some((track, thumb, max_offset))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_scrollbar(
     canvas: &mut Canvas,
@@ -396,6 +454,7 @@ pub(super) fn draw_scrollbar(
     offset: usize,
     max_offset: usize,
     s: i32,
+    hot: bool,
 ) {
     let track = Rect::new(x, y, (scrollbar_w - 2 * s).max(2 * s), avail_h.max(1));
     canvas.fill_rounded_rect(track, 2 * s, theme.panel_alt);
@@ -408,7 +467,7 @@ pub(super) fn draw_scrollbar(
     canvas.fill_rounded_rect(
         Rect::new(track.x, thumb_y, track.width, thumb_h),
         2 * s,
-        theme.muted,
+        if hot { theme.accent } else { theme.muted },
     );
 }
 
@@ -460,6 +519,14 @@ pub(crate) fn table_row_responder_at(
     let rows_top = layout.stats.y + layout.metrics.table_header_h;
     if y < rows_top {
         return None;
+    }
+    let visible = table_visible_rows(layout);
+    let count = table_row_count(layout, snapshot);
+    if count > visible {
+        let scrollbar_w = 8 * layout.scale as i32;
+        if x >= layout.stats.right() - scrollbar_w {
+            return None;
+        }
     }
     let row = offset + ((y - rows_top) / data_row_height(layout)) as usize;
     if layout.mtr_only {

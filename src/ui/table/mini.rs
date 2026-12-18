@@ -11,10 +11,10 @@ use crate::ui::theme::{Theme, blend};
 
 use super::full;
 use super::{
-    Align, CellCopyHit, CopyField, CopyFlash, MetricCells, TableTooltip, aligned_x,
-    data_row_height, draw_column_dividers, draw_copy_flash_halo, draw_empty_table,
-    draw_focus_header_badge, draw_scrollbar, effective_hop_metrics, measure_metric_widths,
-    write_hop_ip,
+    Align, CellCopyHit, CopyField, CopyFlash, MetricCells, TableColsCache, TableColsKey,
+    TableTooltip, aligned_x, data_row_height, draw_column_dividers, draw_copy_flash_halo,
+    draw_empty_table, draw_focus_header_badge, draw_scrollbar, effective_hop_metrics,
+    measure_metric_widths, write_hop_ip,
 };
 
 const COLUMN_COUNT: usize = 9;
@@ -140,11 +140,15 @@ pub(crate) fn draw_table(
     layout: &Layout,
     scale: u32,
     snapshot: &Snapshot,
+    generation: u64,
+    focus_range: Option<(u64, u64)>,
     focus_stats: Option<&[WindowHopStats]>,
+    cols_cache: &mut TableColsCache,
     copy_flash: Option<CopyFlash>,
     offset: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
+    scrollbar_hot: bool,
     pointer: Option<(i32, i32)>,
     lang: Lang,
 ) -> (usize, Option<TableTooltip>) {
@@ -159,11 +163,15 @@ pub(crate) fn draw_table(
             layout,
             scale,
             snapshot,
+            generation,
+            focus_range,
             focus_stats,
+            cols_cache,
             copy_flash,
             offset,
             selected,
             hovered,
+            scrollbar_hot,
             pointer,
             lang,
         );
@@ -195,7 +203,23 @@ pub(crate) fn draw_table(
     }
 
     let headings = table_headings();
-    let (widths, ttl_prefix_w) = mini_column_widths(snapshot, focus_stats, inner_w, scale, lang);
+    let cols_key = TableColsKey {
+        generation,
+        inner_w,
+        scale,
+        lang,
+        mtr_only: false,
+        focus_range: focus_stats.is_some().then_some(focus_range).flatten(),
+    };
+    let (widths, ttl_prefix_w) = if cols_cache.key == Some(cols_key) {
+        (cols_cache.mini_widths, cols_cache.mini_ttl_prefix_w)
+    } else {
+        let computed = mini_column_widths(snapshot, focus_stats, inner_w, scale, lang);
+        cols_cache.key = Some(cols_key);
+        cols_cache.mini_widths = computed.0;
+        cols_cache.mini_ttl_prefix_w = computed.1;
+        computed
+    };
 
     let header_rect = Rect::new(inner_x, top, block_w, header_h);
     canvas.fill(header_rect, theme.panel_alt);
@@ -453,6 +477,7 @@ pub(crate) fn draw_table(
             offset,
             max_offset,
             s,
+            scrollbar_hot,
         );
     }
     (offset, table_tooltip)
@@ -498,8 +523,18 @@ pub(super) fn mini_copy_hit(
         return None;
     }
     let pad_y = s;
+    let hit_pad_x = 4 * s;
     if y >= line1_y - pad_y && y < line1_y + line_h + pad_y {
         let addr = hop.addr?;
+        use std::fmt::Write as _;
+        let mut buf = TextBuf::<48>::new();
+        let _ = write!(buf, "{addr}");
+        let w = (font::text_width(buf.as_str(), scale) as i32)
+            .min(id_room)
+            .saturating_add(hit_pad_x);
+        if x >= content_x + w.min(id_room) {
+            return None;
+        }
         return Some(CellCopyHit {
             hop_index: index,
             responder: 0,
@@ -509,6 +544,12 @@ pub(super) fn mini_copy_hit(
     }
     if y >= line2_y - pad_y && y < line2_y + line_h + pad_y {
         let ptr = hop.name.as_ref()?;
+        let w = (font::text_width(ptr, scale) as i32)
+            .min(id_room)
+            .saturating_add(hit_pad_x);
+        if x >= content_x + w.min(id_room) {
+            return None;
+        }
         return Some(CellCopyHit {
             hop_index: index,
             responder: 0,
@@ -518,6 +559,15 @@ pub(super) fn mini_copy_hit(
     }
     if y >= line3_y - pad_y && y < line3_y + line_h + pad_y {
         let asn = hop.asn?;
+        use std::fmt::Write as _;
+        let mut buf = TextBuf::<16>::new();
+        let _ = write!(buf, "{asn}");
+        let w = (font::text_width(buf.as_str(), scale) as i32)
+            .min(id_room)
+            .saturating_add(hit_pad_x);
+        if x >= content_x + w.min(id_room) {
+            return None;
+        }
         return Some(CellCopyHit {
             hop_index: index,
             responder: 0,

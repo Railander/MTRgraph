@@ -28,6 +28,7 @@ pub mod table;
 pub mod tabs;
 pub mod theme;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,8 +45,8 @@ use crate::timefmt::{MS_PER_DAY, MS_PER_HOUR, MS_PER_MINUTE};
 use crate::ui::header::FooterStatus;
 pub(crate) use crate::ui::layout::Layout;
 use crate::ui::layout::clamp_size;
-use crate::ui::pointer::DragMode;
-use crate::ui::render::copy_popup_alpha;
+use crate::ui::pointer::{DragMode, HoverTarget};
+use crate::ui::render::{TabBarCacheKey, copy_popup_alpha, status_toast_alpha};
 use crate::ui::tab_state::Tab;
 use crate::ui::theme::Metrics;
 pub use theme::ThemeChoice;
@@ -56,7 +57,13 @@ pub const MAX_TABS: usize = 8;
 /// Hard bound on finished-tab stop threads retained while they finish.
 pub(crate) const MAX_PENDING_STOPS: usize = 2 * MAX_TABS;
 
-/// How long a transient status toast stays on screen.
+/// How long a transient status toast stays at full opacity before fading.
+pub(crate) const STATUS_HOLD: Duration = Duration::from_secs(4);
+
+/// How long a transient status toast fades out after [`STATUS_HOLD`].
+pub(crate) const STATUS_FADE: Duration = Duration::from_secs(1);
+
+/// Total lifetime of a transient status toast.
 const STATUS_TTL: Duration = Duration::from_secs(5);
 
 /// How long the visual highlight halo around a right-clicked IP/PTR/ASN cell lasts.
@@ -98,6 +105,27 @@ pub enum MouseButton {
     Middle,
 }
 
+/// Platform-neutral mouse cursor hint derived from hover and active drag state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    /// Standard arrow cursor.
+    Default,
+    /// Clickable button, tab, link, or table row.
+    Pointer,
+    /// Editable text or numeric field.
+    Text,
+    /// Vertical pane divider (horizontal resize).
+    ResizeEw,
+    /// Horizontal pane divider (vertical resize).
+    ResizeNs,
+    /// Divider intersection (4-way resize).
+    ResizeAll,
+    /// Graph data plot or brush zoom.
+    Crosshair,
+    /// Active pan, tab reorder, or scrollbar drag.
+    Grabbing,
+}
+
 /// Platform-neutral key identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -113,6 +141,10 @@ pub enum Key {
     Up,
     /// Down arrow.
     Down,
+    /// Move caret to start of input field.
+    Home,
+    /// Move caret to end of input field.
+    End,
     /// Help.
     F1,
     /// Printable character.
@@ -154,6 +186,8 @@ pub enum UiEvent {
         /// Y coordinate.
         y: i32,
     },
+    /// Pointer left the client window.
+    MouseLeave,
     /// Pointer button pressed.
     MouseDown {
         /// X coordinate.
@@ -238,7 +272,7 @@ impl Default for UiOptions {
         Self {
             theme: ThemeChoice::default(),
             ip_version: IpVersion::Auto,
-            lang: Lang::En,
+            lang: Lang::default(),
             scale: 1,
             font_px: None,
             zoom_pct: None,
@@ -324,6 +358,7 @@ pub struct UiApp {
     pub(crate) active: Option<usize>,
     pub(crate) factory: Option<HostFactory>,
     pub(crate) input: String,
+    pub(crate) input_cursor: usize,
     pub(crate) input_active: bool,
     pub(crate) input_selected: bool,
     pub(crate) input_error: Option<String>,
@@ -338,10 +373,13 @@ pub struct UiApp {
     pub(crate) font_px: u32,
     pub(crate) font_input: String,
     pub(crate) font_input_active: bool,
+    pub(crate) font_input_selected: bool,
     pub(crate) size_input: String,
     pub(crate) size_input_active: bool,
+    pub(crate) size_input_selected: bool,
     pub(crate) dscp_input: String,
     pub(crate) dscp_input_active: bool,
+    pub(crate) dscp_input_selected: bool,
     pub(crate) clipboard_pending: Option<String>,
     pub(crate) copy_flash: Option<(table::CopyFlash, Instant)>,
     pub(crate) copy_popup: Option<(table::CopyPopup, Instant)>,
@@ -357,8 +395,10 @@ pub struct UiApp {
     pub(crate) maximized: bool,
     pub(crate) needs_redraw: bool,
     pub(crate) hover: Option<(i32, i32)>,
+    pub(crate) hover_target: HoverTarget,
     pub(crate) drag: Option<DragMode>,
     pub(crate) table_hover: Option<usize>,
+    pub(crate) tab_bar_cache: Cell<Option<(TabBarCacheKey, tabs::TabBarLayout)>>,
     pub(crate) help_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) default_span_ms: u64,
@@ -470,6 +510,7 @@ impl UiApp {
             active,
             factory,
             input: String::new(),
+            input_cursor: 0,
             input_active,
             input_selected: false,
             input_error: None,
@@ -487,10 +528,13 @@ impl UiApp {
             font_px,
             font_input: font_px.to_string(),
             font_input_active: false,
+            font_input_selected: false,
             size_input: DEFAULT_PACKET_SIZE.to_string(),
             size_input_active: false,
+            size_input_selected: false,
             dscp_input: DEFAULT_DSCP.to_string(),
             dscp_input_active: false,
+            dscp_input_selected: false,
             clipboard_pending: None,
             copy_flash: None,
             copy_popup: None,
@@ -506,8 +550,10 @@ impl UiApp {
             maximized: false,
             needs_redraw: true,
             hover: None,
+            hover_target: HoverTarget::None,
             drag: None,
             table_hover: None,
+            tab_bar_cache: Cell::new(None),
             help_open: false,
             settings_open: false,
             default_span_ms,
@@ -549,6 +595,16 @@ impl UiApp {
                 true
             }
             UiEvent::MouseMove { x, y } => self.on_mouse_move(x, y),
+            UiEvent::MouseLeave => {
+                let had_hover = self.hover.take().is_some()
+                    | self.table_hover.take().is_some()
+                    | (self.hover_target != HoverTarget::None);
+                self.hover_target = HoverTarget::None;
+                if had_hover {
+                    self.needs_redraw = true;
+                }
+                had_hover
+            }
             UiEvent::MouseDown { x, y, button } => self.on_mouse_down(x, y, button),
             UiEvent::MouseUp { x, y, button } => self.on_mouse_up(x, y, button),
             UiEvent::Wheel { x, y, delta } => self.on_wheel(x, y, delta),
@@ -560,6 +616,7 @@ impl UiApp {
             UiEvent::Focus(focused) => {
                 if !focused {
                     self.hover = None;
+                    self.hover_target = HoverTarget::None;
                     self.table_hover = None;
                     self.drag = None;
                     self.input_active = false;
@@ -568,6 +625,7 @@ impl UiApp {
                     self.blur_probe_inputs();
                     if self.font_input_active {
                         self.font_input_active = false;
+                        self.font_input_selected = false;
                         self.commit_font_input();
                     }
                 }
@@ -580,11 +638,15 @@ impl UiApp {
     /// Poll monitor generations and timers; returns whether a redraw is needed.
     pub fn update(&mut self) -> bool {
         self.reap_stop_threads();
-        for tab in &mut self.tabs {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             let generation = tab.source.generation();
             if generation != tab.last_generation {
+                let is_active = self.active == Some(index);
+                let prev_secs = tab.elapsed_secs();
                 tab.refresh(&self.layout);
-                self.needs_redraw = true;
+                if is_active || tab.elapsed_secs() != prev_secs {
+                    self.needs_redraw = true;
+                }
             }
         }
         if let Some((_, started)) = self.copy_flash {
@@ -610,13 +672,15 @@ impl UiApp {
         }) {
             self.needs_redraw = true;
         }
-        if self
-            .footer_status_at
-            .is_some_and(|posted| posted.elapsed() >= STATUS_TTL)
-        {
-            self.footer_status = None;
-            self.footer_status_at = None;
-            self.needs_redraw = true;
+        if let Some(posted) = self.footer_status_at {
+            let elapsed = posted.elapsed();
+            if elapsed >= STATUS_TTL || status_toast_alpha(elapsed).is_none() {
+                self.footer_status = None;
+                self.footer_status_at = None;
+                self.needs_redraw = true;
+            } else if elapsed >= STATUS_HOLD {
+                self.needs_redraw = true;
+            }
         }
         if self.state_path.is_some()
             && self.state_dirty.load(Ordering::SeqCst)
@@ -628,6 +692,19 @@ impl UiApp {
             self.state_dirty_at = None;
         }
         self.needs_redraw
+    }
+
+    /// Whether a short UI animation or pointer drag needs high-frequency frames.
+    pub fn has_active_animation(&self) -> bool {
+        self.drag.is_some()
+            || self.copy_flash.is_some()
+            || self
+                .copy_popup
+                .as_ref()
+                .is_some_and(|(_, started)| started.elapsed() >= COPY_POPUP_HOLD)
+            || self
+                .footer_status_at
+                .is_some_and(|posted| posted.elapsed() >= STATUS_HOLD)
     }
 
     /// Take any pending OS window command requested by the custom titlebar buttons.

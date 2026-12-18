@@ -1114,17 +1114,22 @@ fn mtr_table_uses_compact_rows_and_full_body_width() {
     snapshot.hops.push(crate::model::HopSnapshot::empty(1));
     snapshot.hops.push(crate::model::HopSnapshot::empty(2));
     let mut canvas = Canvas::new(900, 640);
+    let mut cols_cache = table::TableColsCache::default();
     table::draw_table(
         &mut canvas,
         &crate::ui::theme::DARK,
         &layout,
         1,
         &snapshot,
+        0,
         None,
+        None,
+        &mut cols_cache,
         None,
         0,
         None,
         None,
+        false,
         None,
         Lang::En,
     );
@@ -1237,9 +1242,9 @@ fn factory_errors_are_visible_and_keep_the_field_open() {
     assert!(app.handle(UiEvent::Key { key: Key::Enter }));
     assert_eq!(app.tab_count(), 0);
     assert!(
-        app.input_error
-            .as_deref()
-            .is_some_and(|error| error.contains("must not start"))
+        app.input_error.as_deref().is_some_and(
+            |error| error.contains(crate::i18n::TARGET_LEADING_DASH.get(app.language()))
+        )
     );
 }
 
@@ -1259,7 +1264,7 @@ fn tab_limit_is_eight_and_stop_all_reaches_every_source() {
     assert!(
         app.input_error
             .as_deref()
-            .is_some_and(|error| error.contains("tab limit"))
+            .is_some_and(|error| error == crate::i18n::TAB_LIMIT.get(app.language()))
     );
     app.input = "host8.example".to_string();
     app.input_active = true;
@@ -1268,7 +1273,7 @@ fn tab_limit_is_eight_and_stop_all_reaches_every_source() {
     assert!(
         app.input_error
             .as_deref()
-            .is_some_and(|error| error.contains("tab limit"))
+            .is_some_and(|error| error == crate::i18n::TAB_LIMIT.get(app.language()))
     );
     app.stop_all();
     assert_eq!(
@@ -1565,6 +1570,7 @@ fn uppercase_shortcuts_work() {
     let (factory, _stops) = counting_factory(false);
     let mut launcher = UiApp::empty(UiOptions::default(), Some(factory));
     type_host(&mut launcher, "abc");
+    assert!(launcher.handle(UiEvent::Key { key: Key::Left }));
     assert!(launcher.handle(UiEvent::Key { key: Key::Delete }));
     assert_eq!(launcher.input, "ab");
     assert_eq!(launcher.tab_count(), 0);
@@ -1638,7 +1644,13 @@ fn input_is_disabled_without_a_factory() {
 
 #[test]
 fn language_dropdown_switches_the_interface_to_ptbr() {
-    let mut app = UiApp::empty(UiOptions::default(), None);
+    let mut app = UiApp::empty(
+        UiOptions {
+            lang: Lang::En,
+            ..UiOptions::default()
+        },
+        None,
+    );
     assert_eq!(app.language(), Lang::En);
     app.settings_open = true;
     app.font_input_active = false;
@@ -2192,7 +2204,21 @@ fn wheel_zoom_keeps_live_views_advancing() {
     );
 
     // Brush a focus range to reveal the zoom pane, then wheel-zoom inside it.
-    app.apply_zoom_brush(data.x + 20, data.x + 200);
+    let brush_y = data.y + data.height / 2;
+    assert!(app.handle(UiEvent::MouseDown {
+        x: data.x + 20,
+        y: brush_y,
+        button: MouseButton::Left,
+    }));
+    assert!(app.handle(UiEvent::MouseMove {
+        x: data.x + 200,
+        y: brush_y,
+    }));
+    assert!(app.handle(UiEvent::MouseUp {
+        x: data.x + 200,
+        y: brush_y,
+        button: MouseButton::Left,
+    }));
     let zoom = app.layout.zoom_data;
     assert!(zoom.width > 0 && zoom.height > 0);
     let before = app.active_tab().unwrap().zoom_range.unwrap();

@@ -133,17 +133,13 @@ impl TabBarLayout {
         layout
     }
 
-    /// Preferred width for a single tab containing `name`, `timer`, and a close button.
-    pub(crate) fn preferred_tab_width(
-        metrics: Metrics,
-        scale: u32,
-        name: &str,
-        timer: &str,
-    ) -> i32 {
+    /// Preferred width for a single tab containing `name`, a stable timer slot,
+    /// and a close button.
+    pub(crate) fn preferred_tab_width(metrics: Metrics, scale: u32, name: &str) -> i32 {
         let s = font::ui_scale(scale);
         let pad = (metrics.padding + 4 * s).max(6 * s);
         let name_w = font::text_width(name, scale) as i32;
-        let timer_w = font::text_width(timer, scale) as i32;
+        let timer_w = font::text_width("00:00:00", scale) as i32;
         let close_w = (metrics.button_h - 4 * s).max(14 * s);
         pad + name_w + 10 * s + timer_w + 8 * s + close_w + 4 * s
     }
@@ -215,13 +211,24 @@ pub(crate) fn draw_tab(
     active: bool,
     hovered: bool,
     close_hovered: bool,
+    dragging: bool,
 ) -> bool {
     if tab.is_empty() {
         return false;
     }
     let s = font::ui_scale(scale);
     let radius = 3 * s;
-    if active {
+    if dragging {
+        canvas.fill_rounded_rect(tab, radius, theme.button_active);
+        canvas.outline_rounded_rect(tab, radius, theme.accent);
+        canvas.fill_rect(
+            tab.x + radius,
+            tab.y,
+            (tab.width - 2 * radius).max(0),
+            2 * s,
+            theme.accent,
+        );
+    } else if active {
         canvas.fill_rounded_rect(tab, radius, theme.button_active);
         canvas.outline_rounded_rect(tab, radius, blend(theme.accent, theme.grid, 4));
     } else if hovered {

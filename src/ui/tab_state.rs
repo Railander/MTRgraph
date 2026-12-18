@@ -43,6 +43,7 @@ pub(crate) struct FocusStatsCache {
     pub(crate) generation: u64,
     pub(crate) t0_ms: u64,
     pub(crate) t1_ms: u64,
+    pub(crate) eviction_check: u64,
     pub(crate) stats: Vec<WindowHopStats>,
 }
 
@@ -56,6 +57,7 @@ pub(crate) struct Tab {
     pub(crate) view_cache: Option<ViewCache>,
     pub(crate) zoom_view_cache: Option<ViewCache>,
     pub(crate) focus_stats_cache: Option<FocusStatsCache>,
+    pub(crate) table_cols_cache: table::TableColsCache,
     pub(crate) view_end_ms: u64,
     pub(crate) view_span_ms: u64,
     pub(crate) zoom_range: Option<(u64, u64)>,
@@ -93,6 +95,7 @@ impl Tab {
             view_cache: None,
             zoom_view_cache: None,
             focus_stats_cache: None,
+            table_cols_cache: table::TableColsCache::default(),
             view_end_ms: end,
             view_span_ms: preset.span_ms(),
             zoom_range: None,
@@ -137,6 +140,14 @@ impl Tab {
                 }
             }
         }
+    }
+
+    /// Whole elapsed seconds displayed in this tab's strip timer.
+    pub(crate) fn elapsed_secs(&self) -> u64 {
+        self.snapshot
+            .now_unix_ms
+            .saturating_sub(self.snapshot.started_unix_ms)
+            / 1000
     }
 
     pub(crate) fn refresh(&mut self, layout: &Layout) {

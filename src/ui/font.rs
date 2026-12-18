@@ -898,47 +898,52 @@ pub fn draw_text_fit_alpha(
     }
 }
 
-/// Start index of the longest suffix of `text` whose rendered width fits in
-/// `max_width`.
-///
-/// Control characters are zero-width, matching [`draw_text`]. The host field
-/// uses this to keep the caret and the most recently typed characters visible
-/// in one backward pass instead of re-measuring every candidate suffix.
-pub(crate) fn visible_tail_start(text: &str, max_width: u32, scale: u32) -> usize {
+/// Byte slice `(start, end)` of `text` fitting inside `max_width` that keeps
+/// byte position `cursor` (clamped to a char boundary) visible.
+pub(crate) fn visible_slice_for_cursor(
+    text: &str,
+    cursor: usize,
+    max_width: u32,
+    scale: u32,
+) -> (usize, usize) {
     let char_advance = cell_advance(scale);
-    if char_advance == 0 {
-        return text.len();
+    if char_advance == 0 || text.is_empty() {
+        return (0, 0);
     }
-    let mut width = 0_u32;
-    let mut start = text.len();
+    let max_cells = (max_width / char_advance) as usize;
+    if max_cells == 0 {
+        return (0, 0);
+    }
+    let cursor = cursor.min(text.len());
     if text.is_ascii() {
-        for (index, &b) in text.as_bytes().iter().enumerate().rev() {
-            let step = if (FIRST_CHAR..=LAST_CHAR).contains(&b) {
-                char_advance
-            } else {
-                0
-            };
-            if width.saturating_add(step) > max_width {
-                break;
-            }
-            width = width.saturating_add(step);
-            start = index;
+        let len = text.len();
+        if len <= max_cells {
+            return (0, len);
         }
-    } else {
-        for (index, ch) in text.char_indices().rev() {
-            let step = if display_glyph_index(ch).is_some() {
-                char_advance
-            } else {
-                0
-            };
-            if width.saturating_add(step) > max_width {
-                break;
-            }
-            width = width.saturating_add(step);
-            start = index;
+        // Keep the caret at or inside the visible window; prefer showing trailing
+        // context when moving left from the end.
+        let end = cursor.max(max_cells).min(len);
+        let start = end.saturating_sub(max_cells);
+        return (start, end);
+    }
+    let mut boundaries = [0_usize; 260];
+    let mut count = 0_usize;
+    for (idx, _) in text.char_indices() {
+        if count + 1 < boundaries.len() {
+            boundaries[count] = idx;
+            count += 1;
         }
     }
-    start
+    boundaries[count] = text.len();
+    if count <= max_cells {
+        return (0, text.len());
+    }
+    let cursor_cell = boundaries[..=count]
+        .partition_point(|&b| b < cursor)
+        .min(count);
+    let end_cell = cursor_cell.max(max_cells).min(count);
+    let start_cell = end_cell.saturating_sub(max_cells);
+    (boundaries[start_cell], boundaries[end_cell])
 }
 
 /// A small, allocation-free text scratch buffer for numbers and labels.
@@ -1054,6 +1059,20 @@ impl<const N: usize> TextBuf<N> {
     /// Format a Unix timestamp as local `HH:MM:SS`.
     pub fn clock(&mut self, unix_ms: u64) -> &str {
         self.civil_clock(crate::platform::local_civil(unix_ms))
+    }
+
+    /// Format a Unix timestamp as local `MM-DD HH:MM` for multi-day spans.
+    pub fn date_clock(&mut self, unix_ms: u64) -> &str {
+        let civil = crate::platform::local_civil(unix_ms);
+        self.clear();
+        self.push_two_digits(civil.month);
+        self.push_byte(b'-');
+        self.push_two_digits(civil.day);
+        self.push_byte(b' ');
+        self.push_two_digits(civil.hour);
+        self.push_byte(b':');
+        self.push_two_digits(civil.minute);
+        self.as_str()
     }
 
     /// Format an explicit civil time as `HH:MM:SS`.
@@ -1346,25 +1365,22 @@ mod tests {
     }
 
     #[test]
-    fn visible_tail_keeps_the_newest_characters() {
-        assert_eq!(visible_tail_start("abcdef", 24, 1), 3);
-        assert_eq!(visible_tail_start("abc", 100, 1), 0);
-        assert_eq!(visible_tail_start("a\nb\tc", 24, 1), 0);
-        // Zero-width controls do not consume room, but are kept in the tail.
-        assert_eq!(visible_tail_start("x\ny", 8, 1), 1);
-        assert_eq!(visible_tail_start("abcdef", 0, 1), 6);
-        assert_eq!(visible_tail_start("", 5, 1), 0);
-        // A multi-byte accented character is measured as one display cell.
-        assert_eq!(visible_tail_start("aébc", 16, 1), 3);
-        assert_eq!(visible_tail_start("aébc", 8, 1), 4);
-        assert_eq!(visible_tail_start("abc", 100, 0), 3);
-        // The chosen suffix always fits, and one more character never does.
+    fn visible_slice_keeps_cursor_in_view() {
+        assert_eq!(visible_slice_for_cursor("abcdef", 6, 24, 1), (3, 6));
+        assert_eq!(visible_slice_for_cursor("abcdef", 0, 24, 1), (0, 3));
+        assert_eq!(visible_slice_for_cursor("abcdef", 2, 24, 1), (0, 3));
+        assert_eq!(visible_slice_for_cursor("abcdef", 4, 24, 1), (1, 4));
+        assert_eq!(visible_slice_for_cursor("abc", 3, 100, 1), (0, 3));
+        assert_eq!(visible_slice_for_cursor("abcdef", 6, 0, 1), (0, 0));
+        assert_eq!(visible_slice_for_cursor("", 0, 5, 1), (0, 0));
+        assert_eq!(visible_slice_for_cursor("aébc", 5, 16, 1), (3, 5));
+        assert_eq!(visible_slice_for_cursor("abc", 3, 100, 0), (0, 0));
         for max in 0..=64 {
             let text = "host.example.com";
-            let start = visible_tail_start(text, max, 1);
-            assert!(advance(&text[start..], 1) <= max, "max {max}");
-            if start > 0 {
-                assert!(advance(&text[start - 1..], 1) > max, "max {max}");
+            for cursor in 0..=text.len() {
+                let (start, end) = visible_slice_for_cursor(text, cursor, max, 1);
+                assert!(start <= end && end <= text.len());
+                assert!(advance(&text[start..end], 1) <= max, "max {max}");
             }
         }
     }

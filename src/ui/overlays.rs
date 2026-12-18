@@ -10,18 +10,18 @@ use crate::ui::table::CopyPopup;
 use crate::ui::tabs::draw_x_mark;
 use crate::ui::theme::Theme;
 
-/// Draw a transient status toast over the bottom-left of the body.
+/// Draw a transient status toast over the bottom-left of the body with optional fade `alpha`.
 pub(crate) fn draw_status_toast(
     canvas: &mut Canvas,
     theme: &Theme,
     layout: &Layout,
     scale: u32,
-    status: Option<&FooterStatus>,
+    status: Option<(&FooterStatus, u8)>,
 ) {
-    let Some(status) = status else {
+    let Some((status, alpha)) = status else {
         return;
     };
-    if layout.body.is_empty() {
+    if alpha == 0 || layout.body.is_empty() {
         return;
     }
     let s = font::ui_scale(scale);
@@ -44,15 +44,16 @@ pub(crate) fn draw_status_toast(
         StatusKind::Error => (theme.loss, theme.loss),
     };
     let radius = 3 * s;
-    canvas.fill_rounded_rect(rect, radius, theme.panel_alt);
-    canvas.outline_rounded_rect(rect, radius, border);
-    canvas.text_fit(
+    canvas.fill_rounded_rect_alpha(rect, radius, theme.panel_alt, alpha);
+    canvas.outline_rounded_rect_alpha(rect, radius, border, alpha);
+    canvas.text_fit_alpha(
         rect.x + pad_x,
         rect.y + pad_y,
         &status.text,
         text,
         scale,
         (rect.width - 2 * pad_x).max(0) as u32,
+        alpha,
     );
 }
 
@@ -136,19 +137,40 @@ pub(crate) fn draw_close_button(
     draw_x_mark(canvas, rect, arm, color);
 }
 
-const HELP_SHORTCUTS: [(&str, Text); 12] = [
-    ("Space", i18n::HELP_SPACE),
-    ("R", i18n::HELP_RESET),
-    ("1-6", i18n::HELP_TIMEFRAMES),
-    ("T", i18n::HELP_THEME),
-    ("W", i18n::HELP_CLOSE),
-    ("+ / -", i18n::HELP_INTERVAL),
-    ("Enter", i18n::HELP_FOCUS),
-    ("Ctrl+A", i18n::HELP_SELECT_ALL),
-    ("Ctrl+C / X", i18n::HELP_COPY_CUT),
-    ("Ctrl+V", i18n::HELP_PASTE),
-    ("Up / Down", i18n::HELP_SCROLL),
-    ("Drag / Wheel", i18n::HELP_DRAG),
+#[derive(Clone, Copy)]
+enum KeyLabel {
+    Fixed(&'static str),
+    Localized(Text),
+}
+
+impl KeyLabel {
+    const fn get(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Fixed(s) => s,
+            Self::Localized(t) => t.get(lang),
+        }
+    }
+}
+
+const HELP_SHORTCUTS: [(KeyLabel, Text); 12] = [
+    (KeyLabel::Localized(i18n::KEY_SPACE), i18n::HELP_SPACE),
+    (KeyLabel::Fixed("R"), i18n::HELP_RESET),
+    (KeyLabel::Fixed("1-6"), i18n::HELP_TIMEFRAMES),
+    (KeyLabel::Fixed("T"), i18n::HELP_THEME),
+    (KeyLabel::Localized(i18n::KEY_CLOSE_TAB), i18n::HELP_CLOSE),
+    (KeyLabel::Fixed("+ / -"), i18n::HELP_INTERVAL),
+    (KeyLabel::Fixed("Enter"), i18n::HELP_FOCUS),
+    (KeyLabel::Fixed("Ctrl+A/C/X/V"), i18n::HELP_CLIPBOARD),
+    (
+        KeyLabel::Localized(i18n::KEY_UP_DOWN_TAB),
+        i18n::HELP_SCROLL,
+    ),
+    (KeyLabel::Localized(i18n::KEY_LEFT_RIGHT), i18n::HELP_PAN),
+    (KeyLabel::Localized(i18n::KEY_DRAG_WHEEL), i18n::HELP_DRAG),
+    (
+        KeyLabel::Localized(i18n::KEY_RIGHT_CLICK),
+        i18n::HELP_RIGHT_CLICK,
+    ),
 ];
 
 /// Compute the Help overlay card rectangle and its top-right `×` close button.
@@ -243,7 +265,7 @@ pub(crate) fn draw_help(
 
     let key_col_w = HELP_SHORTCUTS
         .iter()
-        .map(|(key, _)| font::text_width(key, scale) as i32)
+        .map(|(key, _)| font::text_width(key.get(lang), scale) as i32)
         .max()
         .unwrap_or(0)
         + 16 * s;
@@ -252,11 +274,12 @@ pub(crate) fn draw_help(
         if y + line_h > rect.bottom() - pad {
             break;
         }
-        let kw = font::text_width(key, scale) as i32 + 10 * s;
+        let key_str = key.get(lang);
+        let kw = font::text_width(key_str, scale) as i32 + 10 * s;
         let krect = Rect::new(rect.x + pad, y - s, kw, line_h + 2 * s);
         canvas.fill_rounded_rect(krect, 2 * s, theme.panel_alt);
         canvas.outline_rounded_rect(krect, 2 * s, theme.grid);
-        canvas.text(krect.x + 5 * s, y, key, theme.accent, scale);
+        canvas.text(krect.x + 5 * s, y, key_str, theme.accent, scale);
 
         let desc_x = rect.x + pad + key_col_w + 8 * s;
         let desc_w = (rect.right() - pad - desc_x).max(0) as u32;
