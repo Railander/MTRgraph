@@ -53,10 +53,12 @@ pub const LATIN_GLYPH_COUNT: usize = LATIN_GLYPHS.len();
 pub const OUTLINE_COUNT: usize = GLYPH_COUNT + LATIN_GLYPH_COUNT;
 
 const ELLIPSIS: &str = "...";
+const FALLBACK_GLYPH_INDEX: usize = (b'?' - FIRST_CHAR) as usize;
 
-/// Normalize a requested text scale to 0, 1, or 2.
-/// Minimum and maximum user-configurable pixel font heights.
+/// Minimum user-configurable pixel font height.
 pub const MIN_FONT_PX: u32 = 8;
+
+/// Maximum user-configurable pixel font height.
 pub const MAX_FONT_PX: u32 = 32;
 
 /// Convert a `scale` argument into a pixel height:
@@ -104,16 +106,51 @@ pub const fn cell_advance(scale: u32) -> u32 {
     }
 }
 
-/// Convert a legacy integer scale (1 or 2) into its canonical pixel height.
-pub const fn scale_to_px(scale: u32) -> u32 {
-    if scale == 2 {
-        LINE_HEIGHT * 2
+/// Whether a printable glyph (ASCII or a supported Latin letter) is embedded.
+pub fn has_glyph(ch: char) -> bool {
+    glyph_index(ch).is_some()
+}
+
+/// Zero-based atlas slot for a non-ASCII character, or `None` if unsupported.
+#[inline]
+fn latin_glyph_index(code: u32) -> Option<usize> {
+    let code = u16::try_from(code).ok()?;
+    LATIN_GLYPHS
+        .binary_search_by_key(&code, |entry| entry.0)
+        .ok()
+        .map(|index| GLYPH_COUNT + index)
+}
+
+/// Zero-based atlas slot for `ch`, or `None` when only `?` can be drawn.
+#[inline]
+fn glyph_index(ch: char) -> Option<usize> {
+    let code = ch as u32;
+    if (u32::from(FIRST_CHAR)..=u32::from(LAST_CHAR)).contains(&code) {
+        return Some((code - u32::from(FIRST_CHAR)) as usize);
+    }
+    latin_glyph_index(code)
+}
+
+/// Single-lookup atlas slot to draw for `ch`, or `None` for control characters
+/// (unsupported printable characters map directly to `?`).
+#[inline]
+fn display_glyph_index(ch: char) -> Option<usize> {
+    let code = ch as u32;
+    if code < 128 {
+        if (u32::from(FIRST_CHAR)..=u32::from(LAST_CHAR)).contains(&code) {
+            Some((code - u32::from(FIRST_CHAR)) as usize)
+        } else {
+            None
+        }
+    } else if ch.is_control() {
+        None
     } else {
-        LINE_HEIGHT
+        Some(latin_glyph_index(code).unwrap_or(FALLBACK_GLYPH_INDEX))
     }
 }
 
 /// The character actually drawn for `ch`, or `None` for a control character.
+#[inline]
 fn display_char(ch: char) -> Option<char> {
     if ch.is_ascii() {
         if (FIRST_CHAR..=LAST_CHAR).contains(&(ch as u8)) {
@@ -123,36 +160,25 @@ fn display_char(ch: char) -> Option<char> {
         }
     } else if ch.is_control() {
         None
-    } else if glyph_index(ch).is_some() {
+    } else if latin_glyph_index(ch as u32).is_some() {
         Some(ch)
     } else {
         Some('?')
     }
 }
 
-/// Whether a printable glyph (ASCII or a supported Latin letter) is embedded.
-pub fn has_glyph(ch: char) -> bool {
-    glyph_index(ch).is_some()
-}
-
-/// Zero-based atlas slot for `ch`, or `None` when only `?` can be drawn.
-fn glyph_index(ch: char) -> Option<usize> {
-    let code = ch as u32;
-    if (u32::from(FIRST_CHAR)..=u32::from(LAST_CHAR)).contains(&code) {
-        return usize::try_from(code - u32::from(FIRST_CHAR)).ok();
-    }
-    let code = u16::try_from(code).ok()?;
-    LATIN_GLYPHS
-        .binary_search_by_key(&code, |entry| entry.0)
-        .ok()
-        .map(|index| GLYPH_COUNT + index)
-}
-
 /// Number of display cells in `text` (controls skipped, unsupported is `?`).
+#[inline]
 fn display_cells(text: &str) -> u32 {
-    text.chars()
-        .filter(|ch| display_char(*ch).is_some())
-        .count() as u32
+    if text.is_ascii() {
+        text.bytes()
+            .filter(|b| (FIRST_CHAR..=LAST_CHAR).contains(b))
+            .count() as u32
+    } else {
+        text.chars()
+            .filter(|ch| !ch.is_control() && (*ch as u32 >= u32::from(FIRST_CHAR)))
+            .count() as u32
+    }
 }
 
 /// Advance for `text` at an integer scale or explicit pixel height.
@@ -177,9 +203,28 @@ pub fn line_height(scale: u32) -> u32 {
 /// Draw `text` at `x`, `y` (top-left of the glyph cell), returning the advance.
 ///
 /// Control characters are never drawn and do not advance. Characters outside
-/// printable ASCII are drawn as `?`.
+/// printable ASCII / supported Latin-1 are drawn as `?`.
 pub fn draw_text(canvas: &mut Canvas, x: i32, y: i32, text: &str, color: u32, scale: u32) -> u32 {
     draw_text_alpha(canvas, x, y, text, color, scale, 255)
+}
+
+#[inline]
+const fn atlas_vertical_metrics(px: u32) -> (u32, u32) {
+    // Uppercase Portuguese accents (e.g. Ã, Á, Â) reach 1898 font units;
+    // `div_ceil(8) + 1` keeps their top rows inside the atlas at all
+    // supported pixel heights (8..=32) even after auto-hinting.
+    let pad_top = {
+        let p = px.div_ceil(8) + 1;
+        if p < 2 { 2 } else { p }
+    };
+    let pad_bottom = {
+        let p = px / 14;
+        if p < 2 { 2 } else { p }
+    };
+    (
+        pad_top,
+        px.saturating_add(pad_top).saturating_add(pad_bottom),
+    )
 }
 
 /// Draw `text` at `x`, `y` with overall opacity `opacity` (`0..=255`).
@@ -192,73 +237,121 @@ pub fn draw_text_alpha(
     scale: u32,
     opacity: u8,
 ) -> u32 {
-    if opacity == 0 {
+    if opacity == 0 || text.is_empty() {
         return 0;
     }
     let px = pixel_height(scale);
     if px == 0 {
         return 0;
     }
-    let advance = cell_advance(scale);
-    if advance == 0 {
+    let adv = cell_advance(scale);
+    if adv == 0 {
         return 0;
     }
+    let clip = canvas.clip_rect();
+    let (pad_top, h) = atlas_vertical_metrics(px);
+    let blit_y = y.saturating_sub(pad_top as i32);
+    if clip.is_empty()
+        || x >= clip.right()
+        || blit_y >= clip.bottom()
+        || blit_y.saturating_add(h as i32) <= clip.y
+    {
+        return display_cells(text).saturating_mul(adv);
+    }
+
+    let clip_left = clip.x;
+    let clip_right = clip.right();
+    let adv_i32 = adv as i32;
+    let adv_usize = adv as usize;
     let mut cursor = x;
-    let canvas_width = canvas.width() as i32;
-    let canvas_height = canvas.height() as i32;
+    let mut cells = 0_u32;
 
     GLYPH_CACHE.with(|cell| {
         let mut cell = cell.borrow_mut();
-        let cache = cell.ensure(advance, px);
-        let h = cache.h;
-        let stride = (advance * h) as usize;
-        let blit_y = y.saturating_sub(cache.pad_top as i32);
-        let mut cells = 0_u32;
-        for ch in text.chars() {
-            let Some(ch) = display_char(ch) else {
-                continue;
-            };
-            cells = cells.saturating_add(1);
-            if cursor < canvas_width
-                && cursor.saturating_add(advance as i32) > 0
-                && blit_y < canvas_height
-                && blit_y.saturating_add(h as i32) > 0
-            {
-                let index = glyph_index(ch).unwrap_or(0);
-                let start = index * stride;
-                if let Some(alpha) = cache.alpha.get(start..start + stride) {
-                    canvas.blit_coverage_alpha(cursor, blit_y, advance, h, alpha, color, opacity);
+        let cache = cell.ensure(adv, px);
+        let stride = adv_usize * cache.h as usize;
+
+        if text.is_ascii() {
+            for &b in text.as_bytes() {
+                if !(FIRST_CHAR..=LAST_CHAR).contains(&b) {
+                    continue;
                 }
+                cells = cells.saturating_add(1);
+                if cursor < clip_right && cursor.saturating_add(adv_i32) > clip_left {
+                    let index = (b - FIRST_CHAR) as usize;
+                    let (y_min, y_max) = cache.y_bounds[index];
+                    if y_min < y_max {
+                        let start = index * stride + usize::from(y_min) * adv_usize;
+                        let end = index * stride + usize::from(y_max) * adv_usize;
+                        canvas.blit_coverage_alpha(
+                            cursor,
+                            blit_y.saturating_add(i32::from(y_min)),
+                            adv,
+                            u32::from(y_max - y_min),
+                            &cache.alpha[start..end],
+                            color,
+                            opacity,
+                        );
+                    }
+                }
+                cursor = cursor.saturating_add(adv_i32);
             }
-            cursor = cursor.saturating_add(advance as i32);
+        } else {
+            for ch in text.chars() {
+                let Some(index) = display_glyph_index(ch) else {
+                    continue;
+                };
+                cells = cells.saturating_add(1);
+                if cursor < clip_right && cursor.saturating_add(adv_i32) > clip_left {
+                    let (y_min, y_max) = cache.y_bounds[index];
+                    if y_min < y_max {
+                        let start = index * stride + usize::from(y_min) * adv_usize;
+                        let end = index * stride + usize::from(y_max) * adv_usize;
+                        canvas.blit_coverage_alpha(
+                            cursor,
+                            blit_y.saturating_add(i32::from(y_min)),
+                            adv,
+                            u32::from(y_max - y_min),
+                            &cache.alpha[start..end],
+                            color,
+                            opacity,
+                        );
+                    }
+                }
+                cursor = cursor.saturating_add(adv_i32);
+            }
         }
-        advance.saturating_mul(cells)
+        adv.saturating_mul(cells)
     })
 }
 
 struct GlyphAtlas {
     w: u32,
+    px: u32,
     /// Atlas row height: the requested line height plus top/bottom padding for
     /// accents and cedillas.
     h: u32,
-    /// Extra rows above the line box; drawing starts this many pixels higher.
-    pad_top: u32,
     /// Per-pixel coverage bytes (`OUTLINE_COUNT * w * h`).
     alpha: Vec<u8>,
+    /// Tight non-zero `[y_min, y_max)` row range for each glyph (`(0, 0)` when
+    /// blank, e.g. space), skipping transparent accent/padding rows on every blit.
+    y_bounds: [(u16, u16); OUTLINE_COUNT],
 }
 
 impl GlyphAtlas {
     const fn new() -> Self {
         Self {
             w: 0,
+            px: 0,
             h: 0,
-            pad_top: 0,
             alpha: Vec::new(),
+            y_bounds: [(0, 0); OUTLINE_COUNT],
         }
     }
 
-    fn matches(&self, w: u32, h: u32, pad_top: u32) -> bool {
-        self.w == w && self.h == h && self.pad_top == pad_top
+    #[inline]
+    fn matches(&self, w: u32, px: u32) -> bool {
+        self.w == w && self.px == px
     }
 
     /// Rebuild this atlas for a new cell width and requested line height.
@@ -266,15 +359,18 @@ impl GlyphAtlas {
     /// Monaspace's ascender and cedilla extend beyond a tight 13 px line box.
     /// A few transparent rows above and below keep accented letters intact
     /// without moving the baseline of unaccented text.
-    fn build(&mut self, w: u32, px: u32, h: u32, pad_top: u32) {
+    fn build(&mut self, w: u32, px: u32) {
+        let (pad_top, h) = atlas_vertical_metrics(px);
         self.w = w;
+        self.px = px;
         self.h = h;
-        self.pad_top = pad_top;
         let stride = (w as usize).saturating_mul(h as usize);
         self.alpha.clear();
         self.alpha.resize(OUTLINE_COUNT.saturating_mul(stride), 0);
-        let mut contours = Vec::<Vec<(f32, f32)>>::with_capacity(8);
+        let mut points = Vec::<(f32, f32)>::with_capacity(256);
+        let mut ranges = Vec::<(usize, usize)>::with_capacity(8);
         let mut edges = Vec::<Edge>::with_capacity(256);
+        let mut hits = Vec::<(f32, i8)>::with_capacity(64);
         let mut cov = vec![0.0_f32; stride];
 
         for index in 0..GLYPH_COUNT {
@@ -286,12 +382,14 @@ impl GlyphAtlas {
                 px,
                 &OPS,
                 &COORDS,
-                &mut contours,
+                &mut points,
+                &mut ranges,
                 &mut edges,
+                &mut hits,
                 &mut cov,
             );
             let dst = &mut self.alpha[index * stride..(index + 1) * stride];
-            store_coverage(dst, &cov);
+            self.y_bounds[index] = store_coverage(dst, &cov, w as usize, h as usize);
         }
         for (offset, &(_, op_start, op_end, coord_start)) in LATIN_GLYPHS.iter().enumerate() {
             rasterize_glyph_hinted(
@@ -302,13 +400,15 @@ impl GlyphAtlas {
                 px,
                 &EXTRA_OPS,
                 &EXTRA_COORDS,
-                &mut contours,
+                &mut points,
+                &mut ranges,
                 &mut edges,
+                &mut hits,
                 &mut cov,
             );
             let index = GLYPH_COUNT + offset;
             let dst = &mut self.alpha[index * stride..(index + 1) * stride];
-            store_coverage(dst, &cov);
+            self.y_bounds[index] = store_coverage(dst, &cov, w as usize, h as usize);
         }
     }
 }
@@ -341,39 +441,51 @@ impl GlyphCache {
     /// Return the atlas for `w`/`px`, promoting hits to the front so the least
     /// recently used slot is evicted on a miss.
     fn ensure(&mut self, w: u32, px: u32) -> &GlyphAtlas {
-        // Uppercase Portuguese accents (e.g. Ã, Á, Â) reach 1898 font units;
-        // `div_ceil(8) + 1` keeps their top rows inside the atlas at all
-        // supported pixel heights (8..=32) even after auto-hinting.
-        let pad_top = (px.div_ceil(8) + 1).max(2);
-        let pad_bottom = (px / 14).max(2);
-        let h = px.saturating_add(pad_top).saturating_add(pad_bottom);
-        if let Some(pos) = self
-            .slots
-            .iter()
-            .position(|slot| slot.matches(w, h, pad_top))
-        {
-            if pos > 0 {
-                self.slots[..=pos].rotate_right(1);
-            }
+        if self.slots[0].matches(w, px) {
+            return &self.slots[0];
+        }
+        if let Some(pos) = self.slots[1..].iter().position(|slot| slot.matches(w, px)) {
+            self.slots[..=pos + 1].rotate_right(1);
             return &self.slots[0];
         }
         let last = GLYPH_CACHE_SLOTS - 1;
-        self.slots[last].build(w, px, h, pad_top);
+        self.slots[last].build(w, px);
         self.slots.rotate_right(1);
         &self.slots[0]
     }
 }
 
-/// Convert floating-point coverage into the stored 8-bit atlas values.
-fn store_coverage(dst: &mut [u8], cov: &[f32]) {
-    for (out, &c) in dst.iter_mut().zip(cov.iter()) {
-        if c <= 0.004 {
-            *out = 0;
-        } else if c >= 0.90 {
-            *out = 255;
-        } else {
-            *out = ((c / 0.90) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+/// Convert floating-point coverage into stored 8-bit atlas values and return
+/// the tight non-zero `[y_min, y_max)` row bounds.
+fn store_coverage(dst: &mut [u8], cov: &[f32], w: usize, h: usize) -> (u16, u16) {
+    let mut y_min = h;
+    let mut y_max = 0_usize;
+    for row in 0..h {
+        let start = row * w;
+        let end = start + w;
+        let mut any = false;
+        for (out, &c) in dst[start..end].iter_mut().zip(&cov[start..end]) {
+            let v = if c <= 0.004 {
+                0
+            } else if c >= 0.90 {
+                255
+            } else {
+                ((c / 0.90) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+            };
+            *out = v;
+            any |= v != 0;
         }
+        if any {
+            if y_min == h {
+                y_min = row;
+            }
+            y_max = row + 1;
+        }
+    }
+    if y_min < y_max {
+        (y_min as u16, y_max as u16)
+    } else {
+        (0, 0)
     }
 }
 
@@ -430,11 +542,14 @@ fn rasterize_glyph_hinted(
     px: u32,
     ops: &[u8],
     coords: &[i16],
-    contours: &mut Vec<Vec<(f32, f32)>>,
+    points: &mut Vec<(f32, f32)>,
+    ranges: &mut Vec<(usize, usize)>,
     edges: &mut Vec<Edge>,
+    hits: &mut Vec<(f32, i8)>,
     cov: &mut [f32],
 ) {
-    contours.clear();
+    points.clear();
+    ranges.clear();
     edges.clear();
     cov.fill(0.0);
     let (op_start, op_end, coord_start) = range;
@@ -456,21 +571,24 @@ fn rasterize_glyph_hinted(
     let mut cur_y = 0.0_f32;
     let mut ci = coord_start as usize;
 
-    // 1. Decode contours into flattened polylines.
+    // 1. Decode contours into flat reusable polyline storage (zero per-contour allocs).
     for &op in &ops[op_start as usize..op_end as usize] {
         match op {
             OP_MOVE => {
                 cur_x = map_x(coords[ci]);
                 cur_y = map_y(coords[ci + 1]);
                 ci += 2;
-                contours.push(vec![(cur_x, cur_y)]);
+                let start = points.len();
+                points.push((cur_x, cur_y));
+                ranges.push((start, start + 1));
             }
             OP_LINE => {
                 let nx = map_x(coords[ci]);
                 let ny = map_y(coords[ci + 1]);
                 ci += 2;
-                if let Some(poly) = contours.last_mut() {
-                    poly.push((nx, ny));
+                if let Some(last) = ranges.last_mut() {
+                    points.push((nx, ny));
+                    last.1 = points.len();
                 }
                 cur_x = nx;
                 cur_y = ny;
@@ -482,14 +600,15 @@ fn rasterize_glyph_hinted(
                 let ny = map_y(coords[ci + 3]);
                 ci += 4;
                 const STEPS: usize = 8;
-                if let Some(poly) = contours.last_mut() {
+                if let Some(last) = ranges.last_mut() {
                     for step in 1..=STEPS {
                         let t = step as f32 / STEPS as f32;
                         let mt = 1.0 - t;
                         let qx = mt * mt * cur_x + 2.0 * mt * t * cx + t * t * nx;
                         let qy = mt * mt * cur_y + 2.0 * mt * t * cy + t * t * ny;
-                        poly.push((qx, qy));
+                        points.push((qx, qy));
                     }
+                    last.1 = points.len();
                 }
                 cur_x = nx;
                 cur_y = ny;
@@ -499,7 +618,7 @@ fn rasterize_glyph_hinted(
         }
     }
 
-    if contours.is_empty() {
+    if ranges.is_empty() {
         return;
     }
 
@@ -510,7 +629,8 @@ fn rasterize_glyph_hinted(
     let mut v_count = 0_usize;
     let mut h_stems: [(f32, f32); 32] = [(0.0, 0.0); 32];
     let mut h_count = 0_usize;
-    for poly in contours.iter() {
+    for &(start, end) in ranges.iter() {
+        let poly = &points[start..end];
         let len = poly.len();
         if len < 2 {
             continue;
@@ -554,16 +674,15 @@ fn rasterize_glyph_hinted(
     // Keep baseline-anchored glyphs stable by limiting Y shift to +-0.35 px.
     let dy_hint = best_shift(&h_stems[..h_count]).clamp(-0.35, 0.35);
     if dx_hint != 0.0 || dy_hint != 0.0 {
-        for poly in contours.iter_mut() {
-            for pt in poly.iter_mut() {
-                pt.0 += dx_hint;
-                pt.1 += dy_hint;
-            }
+        for pt in points.iter_mut() {
+            pt.0 += dx_hint;
+            pt.1 += dy_hint;
         }
     }
 
     // 3. Emit directed edges from hinted contours.
-    for poly in contours.iter() {
+    for &(start, end) in ranges.iter() {
+        let poly = &points[start..end];
         let len = poly.len();
         if len < 2 {
             continue;
@@ -585,21 +704,20 @@ fn rasterize_glyph_hinted(
     let inv_os = 1.0 / OVERSAMPLE as f32;
     let w_usize = w as usize;
     let w_f = w as f32;
-    let mut hits: [(f32, i8); 64] = [(0.0, 0); 64];
 
     for row in 0..h as usize {
         let row_cov = &mut cov[row * w_usize..(row + 1) * w_usize];
         for sub in 0..OVERSAMPLE {
             let sy = row as f32 + (sub as f32 + 0.5) * inv_os;
-            let mut n = 0_usize;
+            hits.clear();
             for edge in edges.iter() {
-                if sy >= edge.y0 && sy < edge.y1 && n < hits.len() {
+                if sy >= edge.y0 && sy < edge.y1 {
                     let t = (sy - edge.y0) / (edge.y1 - edge.y0);
                     let ix = edge.x0 + t * (edge.x1 - edge.x0);
-                    hits[n] = (ix, edge.dir);
-                    n += 1;
+                    hits.push((ix, edge.dir));
                 }
             }
+            let n = hits.len();
             if n < 2 {
                 continue;
             }
@@ -711,15 +829,18 @@ pub fn draw_text_fit_alpha(
     max_width: u32,
     opacity: u8,
 ) -> u32 {
-    if opacity == 0 {
+    if opacity == 0 || text.is_empty() {
         return 0;
     }
     let char_advance = cell_advance(scale);
     if char_advance == 0 {
         return 0;
     }
-    let full_width = advance(text, scale);
-    if full_width <= max_width {
+    // Fast bound: `display_cells(text) <= text.len()`, so if the raw byte count
+    // already fits in `max_width`, skip the Pass-1 width scan altogether.
+    if (text.len() as u64).saturating_mul(u64::from(char_advance)) <= u64::from(max_width)
+        || advance(text, scale) <= max_width
+    {
         return draw_text_alpha(canvas, x, y, text, color, scale, opacity);
     }
 
@@ -732,17 +853,32 @@ pub fn draw_text_fit_alpha(
 
     let mut used = 0_u32;
     let mut prefix_end = 0_usize;
-    for (index, ch) in text.char_indices() {
-        let width = if display_char(ch).is_some() {
-            char_advance
-        } else {
-            0
-        };
-        if used.saturating_add(width) > budget {
-            break;
+    if text.is_ascii() {
+        for (index, &b) in text.as_bytes().iter().enumerate() {
+            let width = if (FIRST_CHAR..=LAST_CHAR).contains(&b) {
+                char_advance
+            } else {
+                0
+            };
+            if used.saturating_add(width) > budget {
+                break;
+            }
+            used = used.saturating_add(width);
+            prefix_end = index + 1;
         }
-        used = used.saturating_add(width);
-        prefix_end = index + ch.len_utf8();
+    } else {
+        for (index, ch) in text.char_indices() {
+            let width = if display_glyph_index(ch).is_some() {
+                char_advance
+            } else {
+                0
+            };
+            if used.saturating_add(width) > budget {
+                break;
+            }
+            used = used.saturating_add(width);
+            prefix_end = index + ch.len_utf8();
+        }
     }
 
     let drawn = draw_text_alpha(canvas, x, y, &text[..prefix_end], color, scale, opacity);
@@ -775,17 +911,32 @@ pub(crate) fn visible_tail_start(text: &str, max_width: u32, scale: u32) -> usiz
     }
     let mut width = 0_u32;
     let mut start = text.len();
-    for (index, ch) in text.char_indices().rev() {
-        let advance = if display_char(ch).is_some() {
-            char_advance
-        } else {
-            0
-        };
-        if width.saturating_add(advance) > max_width {
-            break;
+    if text.is_ascii() {
+        for (index, &b) in text.as_bytes().iter().enumerate().rev() {
+            let step = if (FIRST_CHAR..=LAST_CHAR).contains(&b) {
+                char_advance
+            } else {
+                0
+            };
+            if width.saturating_add(step) > max_width {
+                break;
+            }
+            width = width.saturating_add(step);
+            start = index;
         }
-        width = width.saturating_add(advance);
-        start = index;
+    } else {
+        for (index, ch) in text.char_indices().rev() {
+            let step = if display_glyph_index(ch).is_some() {
+                char_advance
+            } else {
+                0
+            };
+            if width.saturating_add(step) > max_width {
+                break;
+            }
+            width = width.saturating_add(step);
+            start = index;
+        }
     }
     start
 }
@@ -816,11 +967,13 @@ impl<const N: usize> TextBuf<N> {
     }
 
     /// Empty the buffer.
+    #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
     }
 
     /// The formatted value as a string (empty if formatting overflowed).
+    #[inline]
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
@@ -828,14 +981,7 @@ impl<const N: usize> TextBuf<N> {
     /// Format an unsigned integer.
     pub fn u64(&mut self, value: u64) -> &str {
         self.clear();
-        let _ = write!(self, "{value}");
-        self.as_str()
-    }
-
-    /// Format a signed integer.
-    pub fn i64(&mut self, value: i64) -> &str {
-        self.clear();
-        let _ = write!(self, "{value}");
+        self.push_u64(value);
         self.as_str()
     }
 
@@ -843,7 +989,7 @@ impl<const N: usize> TextBuf<N> {
     pub fn one_decimal(&mut self, value: f32) -> &str {
         self.clear();
         if value.is_finite() {
-            let _ = write!(self, "{value:.1}");
+            self.push_one_decimal_f64(f64::from(value));
         } else {
             self.push_str("--");
         }
@@ -854,9 +1000,7 @@ impl<const N: usize> TextBuf<N> {
     pub fn optional_u16(&mut self, value: Option<u16>) -> &str {
         self.clear();
         match value {
-            Some(value) => {
-                let _ = write!(self, "{value}");
-            }
+            Some(value) => self.push_u64(u64::from(value)),
             None => self.push_str("--"),
         }
         self.as_str()
@@ -866,9 +1010,7 @@ impl<const N: usize> TextBuf<N> {
     pub fn optional_one_decimal(&mut self, value: Option<f32>) -> &str {
         self.clear();
         match value.filter(|value| value.is_finite()) {
-            Some(value) => {
-                let _ = write!(self, "{value:.1}");
-            }
+            Some(value) => self.push_one_decimal_f64(f64::from(value)),
             None => self.push_str("--"),
         }
         self.as_str()
@@ -881,13 +1023,17 @@ impl<const N: usize> TextBuf<N> {
         const MIB: u64 = 1024 * KIB;
         const GIB: u64 = 1024 * MIB;
         if bytes >= GIB {
-            let _ = write!(self, "{:.1} GB", bytes as f64 / GIB as f64);
+            self.push_one_decimal_f64(bytes as f64 / GIB as f64);
+            self.push_str(" GB");
         } else if bytes >= MIB {
-            let _ = write!(self, "{:.1} MB", bytes as f64 / MIB as f64);
+            self.push_one_decimal_f64(bytes as f64 / MIB as f64);
+            self.push_str(" MB");
         } else if bytes >= KIB {
-            let _ = write!(self, "{:.1} KB", bytes as f64 / KIB as f64);
+            self.push_one_decimal_f64(bytes as f64 / KIB as f64);
+            self.push_str(" KB");
         } else {
-            let _ = write!(self, "{bytes} B");
+            self.push_u64(bytes);
+            self.push_str(" B");
         }
         self.as_str()
     }
@@ -896,9 +1042,11 @@ impl<const N: usize> TextBuf<N> {
     pub fn interval_ms(&mut self, millis: u64) -> &str {
         self.clear();
         if millis < 1000 {
-            let _ = write!(self, "{millis} ms");
+            self.push_u64(millis);
+            self.push_str(" ms");
         } else {
-            let _ = write!(self, "{:.1} s", millis as f64 / 1000.0);
+            self.push_one_decimal_f64(millis as f64 / 1000.0);
+            self.push_str(" s");
         }
         self.as_str()
     }
@@ -911,11 +1059,11 @@ impl<const N: usize> TextBuf<N> {
     /// Format an explicit civil time as `HH:MM:SS`.
     fn civil_clock(&mut self, civil: crate::timefmt::CivilTime) -> &str {
         self.clear();
-        let _ = write!(
-            self,
-            "{:02}:{:02}:{:02}",
-            civil.hour, civil.minute, civil.second
-        );
+        self.push_two_digits(civil.hour);
+        self.push_byte(b':');
+        self.push_two_digits(civil.minute);
+        self.push_byte(b':');
+        self.push_two_digits(civil.second);
         self.as_str()
     }
 
@@ -923,14 +1071,69 @@ impl<const N: usize> TextBuf<N> {
     pub fn duration(&mut self, millis: u64) -> &str {
         self.clear();
         let seconds = millis / 1000;
-        let _ = write!(
-            self,
-            "{:02}:{:02}:{:02}",
-            seconds / 3600,
-            (seconds % 3600) / 60,
-            seconds % 60
-        );
+        let hours = seconds / 3600;
+        let minutes = ((seconds % 3600) / 60) as u32;
+        let secs = (seconds % 60) as u32;
+        if hours < 10 {
+            self.push_byte(b'0');
+        }
+        self.push_u64(hours);
+        self.push_byte(b':');
+        self.push_two_digits(minutes);
+        self.push_byte(b':');
+        self.push_two_digits(secs);
         self.as_str()
+    }
+
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        if self.len < N {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn push_two_digits(&mut self, value: u32) {
+        let v = value.min(99) as u8;
+        self.push_byte(b'0' + (v / 10));
+        self.push_byte(b'0' + (v % 10));
+    }
+
+    #[inline]
+    fn push_u64(&mut self, mut value: u64) {
+        let mut digits = [0_u8; 20];
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let slice = &digits[pos..];
+        let take = slice.len().min(N.saturating_sub(self.len));
+        self.bytes[self.len..self.len + take].copy_from_slice(&slice[..take]);
+        self.len += take;
+    }
+
+    /// Format a finite `f64` to 1 decimal place matching `{value:.1}`
+    /// (IEEE round-half-to-even), avoiding `core::fmt`/Ryu on hot render paths.
+    #[inline]
+    fn push_one_decimal_f64(&mut self, value: f64) {
+        let abs = value.abs();
+        if abs >= 1e14 {
+            let _ = write!(self, "{value:.1}");
+            return;
+        }
+        if value.is_sign_negative() {
+            self.push_byte(b'-');
+        }
+        let tenths = (abs * 10.0).round_ties_even() as u64;
+        self.push_u64(tenths / 10);
+        self.push_byte(b'.');
+        self.push_byte(b'0' + (tenths % 10) as u8);
     }
 
     fn push_str(&mut self, text: &str) {
@@ -985,6 +1188,8 @@ mod tests {
             (atlas.alpha.len(), atlas.alpha.as_ptr())
         };
         assert!(small_len > 0 && large_len > small_len);
+        // Space must have empty tight bounds so it skips blitting completely.
+        assert_eq!(cache.ensure(8, 13).y_bounds[0], (0, 0));
         // Alternating UI and compact axis text must reuse both atlases instead
         // of re-rasterizing the alphabet on every switch.
         let (again_len, again_ptr) = {
@@ -1015,6 +1220,7 @@ mod tests {
         assert!(!has_glyph('\u{7f}'));
         assert!(!has_glyph('\u{20ac}'), "unsupported glyphs must fall back");
         assert_eq!(display_char('\u{20ac}'), Some('?'));
+        assert_eq!(display_glyph_index('\u{20ac}'), Some(FALLBACK_GLYPH_INDEX));
     }
 
     #[test]
@@ -1166,7 +1372,9 @@ mod tests {
     #[test]
     fn text_buf_formats_without_allocation() {
         let mut buffer = TextBuf::<64>::new();
+        assert_eq!(buffer.u64(0), "0");
         assert_eq!(buffer.u64(1234), "1234");
+        assert_eq!(buffer.u64(u64::MAX), "18446744073709551615");
         assert_eq!(buffer.optional_u16(None), "--");
         assert_eq!(buffer.optional_u16(Some(7)), "7");
         assert_eq!(buffer.optional_one_decimal(Some(3.25)), "3.2");
@@ -1175,6 +1383,7 @@ mod tests {
         assert_eq!(buffer.interval_ms(250), "250 ms");
         assert_eq!(buffer.interval_ms(1500), "1.5 s");
         assert_eq!(buffer.duration(3_661_000), "01:01:01");
+        assert_eq!(buffer.duration(360_000_000), "100:00:00");
         let civil = crate::timefmt::CivilTime {
             year: 2024,
             month: 2,
@@ -1191,6 +1400,14 @@ mod tests {
         let expected = crate::timefmt::format_clock(crate::platform::local_civil(0));
         assert_eq!(buffer.clock(0), expected);
         assert_eq!(buffer.clock(0).len(), 8);
+
+        // Fast decimal formatter must match Rust `{:.1}` across rounding edge cases.
+        for &v in &[
+            0.0_f32, -0.0, -0.04, -0.05, -0.06, 0.05, 0.15, 0.25, 1.15, 3.25, 3.35, 99.95, 100.0,
+            12345.67, 1e16,
+        ] {
+            assert_eq!(buffer.one_decimal(v), format!("{v:.1}"), "value={v:?}");
+        }
     }
 
     #[test]

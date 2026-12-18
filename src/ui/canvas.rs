@@ -1,13 +1,12 @@
 //! Software framebuffer with unconditional clipping.
 //!
 //! Pixels are `0x00RRGGBB`. The canvas owns `width * height` pixels with a
-//! stride equal to the width, and every primitive clips against the canvas so
-//! widgets can draw with off-screen coordinates without panicking.
+//! stride equal to the width, and every primitive clips against the pre-clamped
+//! `clip_rect` so widgets can draw with off-screen coordinates without
+//! panicking or spinning over invisible pixels.
 //!
 //! Sizes are capped to keep a hostile resize event from allocating without
 //! bound: at most 8192 pixels per side and 16 Mi pixels total (64 MiB).
-
-use std::sync::OnceLock;
 
 use crate::ui::font;
 
@@ -68,28 +67,51 @@ impl Rect {
     }
 
     /// Whether a point lies inside the half-open rectangle.
+    #[inline]
     pub const fn contains(self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
     }
 
     /// Intersection of two rectangles, possibly empty.
+    #[inline]
     pub fn intersect(self, other: Self) -> Self {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
         let right = self.right().min(other.right());
         let bottom = self.bottom().min(other.bottom());
-        Self::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+        if right <= x || bottom <= y {
+            Self::EMPTY
+        } else {
+            Self::new(x, y, right - x, bottom - y)
+        }
     }
 }
+
+/// Effective light-ink alpha for each coverage byte (`a^1.5` curve) to
+/// suppress halation on dark backgrounds without runtime table initialization.
+const LIGHT_ON_DARK: [u8; 256] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 14, 14, 15, 15, 16, 16, 17, 18, 18, 19, 20, 20, 21, 21, 22, 23, 23, 24, 25,
+    26, 26, 27, 28, 28, 29, 30, 31, 31, 32, 33, 34, 34, 35, 36, 37, 37, 38, 39, 40, 41, 41, 42, 43,
+    44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 88, 89,
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 112,
+    113, 114, 115, 116, 117, 119, 120, 121, 122, 123, 124, 126, 127, 128, 129, 130, 132, 133, 134,
+    135, 136, 138, 139, 140, 141, 142, 144, 145, 146, 147, 149, 150, 151, 152, 154, 155, 156, 158,
+    159, 160, 161, 163, 164, 165, 167, 168, 169, 171, 172, 173, 174, 176, 177, 178, 180, 181, 182,
+    184, 185, 187, 188, 189, 191, 192, 193, 195, 196, 197, 199, 200, 202, 203, 204, 206, 207, 209,
+    210, 211, 213, 214, 216, 217, 218, 220, 221, 223, 224, 226, 227, 228, 230, 231, 233, 234, 236,
+    237, 239, 240, 242, 243, 245, 246, 248, 249, 251, 252, 254, 255,
+];
 
 /// A 32-bit software framebuffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Canvas {
     width: u32,
     height: u32,
-    stride: u32,
     pixels: Vec<u32>,
-    clip: Option<Rect>,
+    /// Effective draw clip rectangle, always pre-clamped inside `[0..width, 0..height]`.
+    clip_rect: Rect,
 }
 
 impl Canvas {
@@ -100,62 +122,74 @@ impl Canvas {
         Self {
             width,
             height,
-            stride: width,
             pixels,
-            clip: None,
+            clip_rect: full_rect(width, height),
         }
     }
 
     /// Restrict all subsequent drawing to `rect`, or clear the clip with `None`.
     pub fn set_clip(&mut self, rect: Option<Rect>) {
-        self.clip = rect;
+        let full = full_rect(self.width, self.height);
+        self.clip_rect = match rect {
+            Some(r) => full.intersect(r),
+            None => full,
+        };
+    }
+
+    /// Active draw clip rectangle, already clamped to canvas bounds.
+    #[inline]
+    pub(crate) fn clip_rect(&self) -> Rect {
+        self.clip_rect
     }
 
     /// Resize, discarding pixels when the dimensions change.
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.clip = None;
         let (width, height) = clamp_dimensions(width, height);
+        self.clip_rect = full_rect(width, height);
         if width == self.width && height == self.height {
             return;
         }
         self.width = width;
         self.height = height;
-        self.stride = width;
         self.pixels.clear();
         self.pixels.resize(pixel_count(width, height), 0);
     }
 
     /// Canvas width in pixels.
+    #[inline]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Canvas height in pixels.
+    #[inline]
     pub fn height(&self) -> u32 {
         self.height
     }
 
-    /// Row stride in pixels (always equal to the width).
-    pub fn stride(&self) -> u32 {
-        self.stride
-    }
-
     /// Whether the canvas has no pixels.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.pixels.is_empty()
     }
 
     /// Borrow the raw `0x00RRGGBB` pixels, row-major.
+    #[inline]
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
     }
 
-    /// Get one pixel, or `None` when out of bounds.
+    /// Get one pixel, or `None` when out of canvas bounds.
+    #[inline]
     pub fn get_pixel(&self, x: i32, y: i32) -> Option<u32> {
-        self.index(x, y).map(|index| self.pixels[index])
+        if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
+            Some(self.pixels[y as usize * self.width as usize + x as usize])
+        } else {
+            None
+        }
     }
 
-    /// Write one pixel if it is in bounds.
+    /// Write one pixel if it is inside the active clip rect.
     #[inline]
     pub fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if let Some(index) = self.index(x, y) {
@@ -163,36 +197,13 @@ impl Canvas {
         }
     }
 
-    /// Blend `color` into `(x, y)` for crisp, full-contrast anti-aliased vector
-    /// text on both dark and light backgrounds.
-    ///
-    /// Dark-on-light text uses gamma-2.0 linear-light blending (which tightens
-    /// anti-aliased fringes into sharp strokes). Light-on-dark text would suffer
-    /// halation/bloom under gamma-2.0 (`sqrt(0.5) = 0.71`), so it uses a
-    /// symmetric perceptual alpha curve (`a^1.55`) in sRGB space that keeps dark
-    /// mode text just as razor-sharp as light mode.
-    #[inline]
-    pub fn blend_pixel_linear(&mut self, x: i32, y: i32, color: u32, alpha: u8) {
-        if alpha == 0 {
-            return;
-        }
-        let Some(index) = self.index(x, y) else {
-            return;
-        };
-        if alpha == 255 {
-            self.pixels[index] = color;
-            return;
-        }
-        self.pixels[index] = blend_rgb_linear(color, self.pixels[index], alpha, blend_tables());
-    }
-
     /// Blit one coverage mask (`w * h` alpha bytes, row-major) in `color`,
     /// scaled by `opacity` (`0..=255`).
     ///
-    /// This is the text fast path: the destination rectangle is clipped once
-    /// against the canvas and the optional clip rect, then rows are blended
-    /// through direct slice access. Output is pixel-identical to calling
-    /// [`Self::blend_pixel_linear`] for every non-zero mask byte.
+    /// Dark-on-light text uses gamma-2.0 linear-light blending (which tightens
+    /// anti-aliased fringes into sharp strokes). Light-on-dark text uses the
+    /// perceptual `a^1.5` curve in sRGB space (`LIGHT_ON_DARK`) so dark-mode
+    /// strokes stay just as razor-sharp without halation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn blit_coverage_alpha(
         &mut self,
@@ -204,137 +215,131 @@ impl Canvas {
         color: u32,
         opacity: u8,
     ) {
-        if opacity == 0 || w == 0 || h == 0 || self.width == 0 || self.height == 0 {
+        if opacity == 0 || w == 0 || h == 0 {
             return;
         }
         let w_usize = w as usize;
-        let needed = w_usize.saturating_mul(h as usize);
-        if alpha.len() < needed {
+        if alpha.len() < w_usize.saturating_mul(h as usize) {
             return;
         }
-        let mut left = i64::from(x).max(0);
-        let mut top = i64::from(y).max(0);
-        let mut right = (i64::from(x) + i64::from(w)).min(i64::from(self.width));
-        let mut bottom = (i64::from(y) + i64::from(h)).min(i64::from(self.height));
-        if let Some(c) = self.clip {
-            left = left.max(i64::from(c.x));
-            top = top.max(i64::from(c.y));
-            right = right.min(i64::from(c.right()));
-            bottom = bottom.min(i64::from(c.bottom()));
-        }
-        if left >= right || top >= bottom {
+        let Some((left, top, right, bottom)) = self.clip_bounds(x, y, w as i32, h as i32) else {
             return;
-        }
-        let tables = blend_tables();
-        let stride = self.stride as usize;
-        let src_x = (left - i64::from(x)) as usize;
-        let columns = (right - left) as usize;
-        for py in top..bottom {
-            let src_y = (py - i64::from(y)) as usize;
-            let src_start = src_y * w_usize + src_x;
-            let dst_start = py as usize * stride + left as usize;
-            let src = &alpha[src_start..src_start + columns];
-            let dst = &mut self.pixels[dst_start..dst_start + columns];
-            for (pixel, &raw_a) in dst.iter_mut().zip(src) {
-                if raw_a == 0 {
-                    continue;
+        };
+
+        let stride = self.width as usize;
+        let src_x = (left as i64 - i64::from(x)) as usize;
+        let columns = right - left;
+        let sr = (color >> 16) & 0xFF;
+        let sg = (color >> 8) & 0xFF;
+        let sb = color & 0xFF;
+        let sr2 = sr * sr;
+        let sg2 = sg * sg;
+        let sb2 = sb * sb;
+        let fg_luma = 2 * sr + 5 * sg + sb;
+        let src_rb_base = color & 0x00FF_00FF;
+
+        if opacity == 255 {
+            for py in top..bottom {
+                let src_y = (py as i64 - i64::from(y)) as usize;
+                let src_start = src_y * w_usize + src_x;
+                let dst_start = py * stride + left;
+                let src = &alpha[src_start..src_start + columns];
+                let dst = &mut self.pixels[dst_start..dst_start + columns];
+                for (pixel, &a) in dst.iter_mut().zip(src) {
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        *pixel = color;
+                    } else {
+                        *pixel =
+                            blend_text_pixel(src_rb_base, sg, sr2, sg2, sb2, fg_luma, *pixel, a);
+                    }
                 }
-                let a = if opacity == 255 {
-                    raw_a
-                } else {
-                    ((u16::from(raw_a) * u16::from(opacity) + 127) / 255) as u8
-                };
-                if a == 0 {
-                    continue;
-                }
-                if a == 255 {
-                    *pixel = color;
-                } else {
-                    *pixel = blend_rgb_linear(color, *pixel, a, tables);
+            }
+        } else {
+            let op = u16::from(opacity);
+            for py in top..bottom {
+                let src_y = (py as i64 - i64::from(y)) as usize;
+                let src_start = src_y * w_usize + src_x;
+                let dst_start = py * stride + left;
+                let src = &alpha[src_start..src_start + columns];
+                let dst = &mut self.pixels[dst_start..dst_start + columns];
+                for (pixel, &raw_a) in dst.iter_mut().zip(src) {
+                    if raw_a == 0 {
+                        continue;
+                    }
+                    let a = ((u16::from(raw_a) * op + 127) / 255) as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        *pixel = color;
+                    } else {
+                        *pixel =
+                            blend_text_pixel(src_rb_base, sg, sr2, sg2, sb2, fg_luma, *pixel, a);
+                    }
                 }
             }
         }
     }
 
-    /// Fill the whole canvas.
+    /// Fill the whole canvas (ignoring any active clip rect).
     pub fn clear(&mut self, color: u32) {
         self.pixels.fill(color);
     }
 
     /// Fill a clipped rectangle; negative or zero sizes are ignored.
     pub fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32) {
-        if width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
+        let Some((left, top, right, bottom)) = self.clip_bounds(x, y, width, height) else {
             return;
-        }
-        let mut left = i64::from(x).max(0);
-        let mut top = i64::from(y).max(0);
-        let mut right = (i64::from(x) + i64::from(width)).min(i64::from(self.width));
-        let mut bottom = (i64::from(y) + i64::from(height)).min(i64::from(self.height));
-        if let Some(c) = self.clip {
-            left = left.max(i64::from(c.x));
-            top = top.max(i64::from(c.y));
-            right = right.min(i64::from(c.right()));
-            bottom = bottom.min(i64::from(c.bottom()));
-        }
-        if left >= right || top >= bottom {
-            return;
-        }
-
-        let left = left as usize;
-        let right = right as usize;
-        let top = top as usize;
-        let bottom = bottom as usize;
-        let stride = self.stride as usize;
+        };
+        let stride = self.width as usize;
+        let run = right - left;
         for row in top..bottom {
             let start = row * stride + left;
-            self.pixels[start..start + (right - left)].fill(color);
+            self.pixels[start..start + run].fill(color);
         }
     }
 
     /// Fill a clipped horizontal run.
+    #[inline]
     pub fn hline(&mut self, x: i32, y: i32, length: i32, color: u32) {
         self.fill_rect(x, y, length, 1, color);
     }
 
     /// Fill a clipped vertical run.
     pub fn vline(&mut self, x: i32, y: i32, length: i32, color: u32) {
-        if length <= 0 || self.width == 0 || self.height == 0 {
+        if length <= 0 || self.clip_rect.is_empty() {
             return;
         }
-        let x = i64::from(x);
-        if x < 0 || x >= i64::from(self.width) {
+        let c = self.clip_rect;
+        if x < c.x || x >= c.right() {
             return;
         }
-        let mut top = i64::from(y).max(0);
-        let mut bottom = (i64::from(y) + i64::from(length)).min(i64::from(self.height));
-        if let Some(c) = self.clip {
-            if x < i64::from(c.x) || x >= i64::from(c.right()) {
-                return;
-            }
-            top = top.max(i64::from(c.y));
-            bottom = bottom.min(i64::from(c.bottom()));
-        }
+        let top = i64::from(y).max(i64::from(c.y));
+        let bottom = (i64::from(y) + i64::from(length)).min(i64::from(c.bottom()));
         if top >= bottom {
             return;
         }
-        let x = x as usize;
-        let stride = self.stride as usize;
-        for row in top as usize..bottom as usize {
-            self.pixels[row * stride + x] = color;
+        let stride = self.width as usize;
+        let mut idx = top as usize * stride + x as usize;
+        for _ in top..bottom {
+            self.pixels[idx] = color;
+            idx += stride;
         }
     }
 
     /// Draw a clipped Bresenham line.
     pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
-        if self.width == 0 || self.height == 0 {
+        let c = self.clip_rect;
+        if c.is_empty() {
             return;
         }
-        let clipped = if self.contains_point(x0, y0) && self.contains_point(x1, y1) {
+        let clipped = if c.contains(x0, y0) && c.contains(x1, y1) {
             Some((x0, y0, x1, y1))
         } else {
-            let max_x = f64::from(self.width - 1);
-            let max_y = f64::from(self.height - 1);
-            clip_line(x0, y0, x1, y1, max_x, max_y)
+            clip_line(x0, y0, x1, y1, c)
         };
         let Some((mut x, mut y, end_x, end_y)) = clipped else {
             return;
@@ -345,9 +350,10 @@ impl Canvas {
         let step_x = if x < end_x { 1 } else { -1 };
         let step_y = if y < end_y { 1 } else { -1 };
         let mut error = delta_x - delta_y;
+        let stride = self.width as usize;
 
         loop {
-            self.pixel(x, y, color);
+            self.pixels[y as usize * stride + x as usize] = color;
             if x == end_x && y == end_y {
                 break;
             }
@@ -363,7 +369,7 @@ impl Canvas {
         }
     }
 
-    /// Draw text through the embedded bitmap font.
+    /// Draw text through the embedded vector font.
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: u32) -> u32 {
         font::draw_text(self, x, y, text, color, scale)
     }
@@ -397,6 +403,7 @@ impl Canvas {
     }
 
     /// Fill a [`Rect`].
+    #[inline]
     pub fn fill(&mut self, rect: Rect, color: u32) {
         self.fill_rect(rect.x, rect.y, rect.width, rect.height, color);
     }
@@ -418,11 +425,12 @@ impl Canvas {
         if alpha == 0 {
             return;
         }
-        if alpha == 255 {
-            self.pixel(x, y, color);
+        let Some(index) = self.index(x, y) else {
             return;
-        }
-        if let Some(index) = self.index(x, y) {
+        };
+        if alpha == 255 {
+            self.pixels[index] = color;
+        } else {
             self.pixels[index] = blend_rgb(color, self.pixels[index], alpha);
         }
     }
@@ -437,74 +445,58 @@ impl Canvas {
         color: u32,
         alpha: u8,
     ) {
-        if alpha == 0 || width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
+        if alpha == 0 {
             return;
         }
         if alpha == 255 {
             self.fill_rect(x, y, width, height, color);
             return;
         }
-        let mut left = i64::from(x).max(0);
-        let mut top = i64::from(y).max(0);
-        let mut right = (i64::from(x) + i64::from(width)).min(i64::from(self.width));
-        let mut bottom = (i64::from(y) + i64::from(height)).min(i64::from(self.height));
-        if let Some(c) = self.clip {
-            left = left.max(i64::from(c.x));
-            top = top.max(i64::from(c.y));
-            right = right.min(i64::from(c.right()));
-            bottom = bottom.min(i64::from(c.bottom()));
-        }
-        if left >= right || top >= bottom {
+        let Some((left, top, right, bottom)) = self.clip_bounds(x, y, width, height) else {
             return;
-        }
-        let left = left as usize;
-        let right = right as usize;
-        let top = top as usize;
-        let bottom = bottom as usize;
-        let stride = self.stride as usize;
-        if color == 0 {
-            // Overlay scrims dim toward black; two 16-bit lane multiplies
-            // replace six per-channel multiplies and three `min` checks with
-            // the identical rounded result.
-            let inv = 255 - u32::from(alpha);
-            for row in top..bottom {
-                let start = row * stride + left;
-                for dst in &mut self.pixels[start..start + (right - left)] {
-                    *dst = dim_zero(*dst, inv);
-                }
-            }
-            return;
-        }
+        };
+        let stride = self.width as usize;
+        let run = right - left;
         let a = u32::from(alpha);
         let inv = 255 - a;
-        let sr = (color >> 16) & 0xFF;
-        let sg = (color >> 8) & 0xFF;
-        let sb = color & 0xFF;
+        let src_rb = (color & 0x00FF_00FF) * a;
+        let src_g = ((color >> 8) & 0xFF) * a;
         for row in top..bottom {
             let start = row * stride + left;
-            for dst in &mut self.pixels[start..start + (right - left)] {
-                let dr = (*dst >> 16) & 0xFF;
-                let dg = (*dst >> 8) & 0xFF;
-                let db = *dst & 0xFF;
-                let r = ((sr * a + dr * inv + 128) >> 8).min(255);
-                let g = ((sg * a + dg * inv + 128) >> 8).min(255);
-                let b = ((sb * a + db * inv + 128) >> 8).min(255);
-                *dst = (r << 16) | (g << 8) | b;
+            for dst in &mut self.pixels[start..start + run] {
+                *dst = blend_rgb_premul(src_rb, src_g, *dst, inv);
             }
         }
     }
 
-    /// Fill a clipped dotted horizontal line.
+    /// Fill a clipped dotted horizontal line, preserving dot phase across the clip edge.
     pub fn dotted_hline(&mut self, x: i32, y: i32, length: i32, step: i32, color: u32) {
-        if length <= 0 || step <= 0 || y < 0 || y >= self.height as i32 {
+        let c = self.clip_rect;
+        if length <= 0 || step <= 0 || c.is_empty() || y < c.y || y >= c.bottom() {
             return;
         }
-        let start = x.max(0);
-        let end = x.saturating_add(length).min(self.width as i32);
+        let end = (i64::from(x) + i64::from(length)).min(i64::from(c.right()));
+        let start = if i64::from(x) >= i64::from(c.x) {
+            i64::from(x)
+        } else {
+            let skip = i64::from(c.x) - i64::from(x);
+            let step64 = i64::from(step);
+            let rem = skip % step64;
+            if rem == 0 {
+                i64::from(c.x)
+            } else {
+                i64::from(c.x) + (step64 - rem)
+            }
+        };
+        if start >= end {
+            return;
+        }
+        let row = &mut self.pixels[y as usize * self.width as usize..][..self.width as usize];
         let mut px = start;
+        let step64 = i64::from(step);
         while px < end {
-            self.pixel(px, y, color);
-            px = px.saturating_add(step);
+            row[px as usize] = color;
+            px += step64;
         }
     }
 
@@ -516,7 +508,7 @@ impl Canvas {
     /// Fill a clipped rounded rectangle blended at `alpha` (`0..=255`) with
     /// smooth SDF anti-aliased corners.
     pub fn fill_rounded_rect_alpha(&mut self, rect: Rect, radius: i32, color: u32, alpha: u8) {
-        if rect.is_empty() || alpha == 0 {
+        if rect.is_empty() || alpha == 0 || rect.intersect(self.clip_rect).is_empty() {
             return;
         }
         let max_r = (rect.width / 2).min(rect.height / 2);
@@ -543,37 +535,90 @@ impl Canvas {
             );
         }
 
-        // Smooth SDF anti-aliasing on the four r_int x r_int corner quadrants.
-        let cx = rect.x as f32 + rect.width as f32 * 0.5;
-        let cy = rect.y as f32 + rect.height as f32 * 0.5;
-        let hx = rect.width as f32 * 0.5;
-        let hy = rect.height as f32 * 0.5;
+        // Compute SDF once for a single corner quadrant and mirror to all four
+        // symmetric corners (valid for both even and odd widths/heights).
+        let c = self.clip_rect;
+        let Some((dy_start, dy_end)) =
+            quadrant_bounds(rect.y, rect.bottom(), r_int, c.y, c.bottom())
+        else {
+            return;
+        };
+        let Some((dx_start, dx_end)) = quadrant_bounds(rect.x, rect.right(), r_int, c.x, c.right())
+        else {
+            return;
+        };
         let rf = r_int as f32;
-        let bx = (hx - rf).max(0.0);
-        let by = (hy - rf).max(0.0);
         let a_scale = f32::from(alpha);
+        let x_right_edge = rect.right() - 1;
+        let y_bot_edge = rect.bottom() - 1;
+        let stride = self.width as usize;
 
-        let y_ranges = [
-            (rect.y, rect.y + r_int),
-            (rect.bottom() - r_int, rect.bottom()),
-        ];
-        let x_ranges = [
-            (rect.x, rect.x + r_int),
-            (rect.right() - r_int, rect.right()),
-        ];
-        for (y0, y1) in y_ranges {
-            for py in y0..y1 {
-                let qy = (py as f32 + 0.5 - cy).abs() - by;
-                for (x0, x1) in x_ranges {
-                    for px in x0..x1 {
-                        let qx = (px as f32 + 0.5 - cx).abs() - bx;
-                        let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rf;
-                        let cov = (0.5 - dist).clamp(0.0, 1.0);
-                        let a = (cov * a_scale + 0.5) as u8;
-                        if a == 255 {
-                            self.pixel(px, py, color);
-                        } else if a > 0 {
-                            self.blend_pixel(px, py, color, a);
+        for dy in dy_start..dy_end {
+            let y_top = rect.y + dy;
+            let y_bot = y_bot_edge - dy;
+            let top_vis = y_top >= c.y && y_top < c.bottom();
+            let bot_vis = y_bot >= c.y && y_bot < c.bottom();
+            if !top_vis && !bot_vis {
+                continue;
+            }
+            let qy = rf - dy as f32 - 0.5;
+            let qy_pos = qy.max(0.0);
+            let qy_sq = qy_pos * qy_pos;
+            let top_row = y_top as usize * stride;
+            let bot_row = y_bot as usize * stride;
+
+            for dx in dx_start..dx_end {
+                let x_left = rect.x + dx;
+                let x_right = x_right_edge - dx;
+                let left_vis = x_left >= c.x && x_left < c.right();
+                let right_vis = x_right >= c.x && x_right < c.right();
+                if !left_vis && !right_vis {
+                    continue;
+                }
+                let qx = rf - dx as f32 - 0.5;
+                let qx_pos = qx.max(0.0);
+                let dist = (qx_pos * qx_pos + qy_sq).sqrt() + qx.max(qy).min(0.0) - rf;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let a = (cov * a_scale + 0.5) as u8;
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    if top_vis {
+                        if left_vis {
+                            self.pixels[top_row + x_left as usize] = color;
+                        }
+                        if right_vis {
+                            self.pixels[top_row + x_right as usize] = color;
+                        }
+                    }
+                    if bot_vis {
+                        if left_vis {
+                            self.pixels[bot_row + x_left as usize] = color;
+                        }
+                        if right_vis {
+                            self.pixels[bot_row + x_right as usize] = color;
+                        }
+                    }
+                } else {
+                    if top_vis {
+                        if left_vis {
+                            let idx = top_row + x_left as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
+                        }
+                        if right_vis {
+                            let idx = top_row + x_right as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
+                        }
+                    }
+                    if bot_vis {
+                        if left_vis {
+                            let idx = bot_row + x_left as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
+                        }
+                        if right_vis {
+                            let idx = bot_row + x_right as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
                         }
                     }
                 }
@@ -588,7 +633,7 @@ impl Canvas {
 
     /// Draw a 1-pixel SDF anti-aliased rounded border around `rect` with opacity `alpha`.
     pub fn outline_rounded_rect_alpha(&mut self, rect: Rect, radius: i32, color: u32, alpha: u8) {
-        if rect.is_empty() || alpha == 0 {
+        if rect.is_empty() || alpha == 0 || rect.intersect(self.clip_rect).is_empty() {
             return;
         }
         let max_r = (rect.width / 2).min(rect.height / 2);
@@ -650,37 +695,90 @@ impl Canvas {
             );
         }
 
-        let cx = rect.x as f32 + rect.width as f32 * 0.5;
-        let cy = rect.y as f32 + rect.height as f32 * 0.5;
-        let hx = rect.width as f32 * 0.5;
-        let hy = rect.height as f32 * 0.5;
+        let c = self.clip_rect;
+        let Some((dy_start, dy_end)) =
+            quadrant_bounds(rect.y, rect.bottom(), corner, c.y, c.bottom())
+        else {
+            return;
+        };
+        let Some((dx_start, dx_end)) =
+            quadrant_bounds(rect.x, rect.right(), corner, c.x, c.right())
+        else {
+            return;
+        };
         let rf = r_int as f32;
-        let bx = (hx - rf).max(0.0);
-        let by = (hy - rf).max(0.0);
         let a_scale = f32::from(alpha);
+        let x_right_edge = rect.right() - 1;
+        let y_bot_edge = rect.bottom() - 1;
+        let stride = self.width as usize;
 
-        let y_ranges = [
-            (rect.y, rect.y + corner),
-            (rect.bottom() - corner, rect.bottom()),
-        ];
-        let x_ranges = [
-            (rect.x, rect.x + corner),
-            (rect.right() - corner, rect.right()),
-        ];
-        for (y0, y1) in y_ranges {
-            for py in y0..y1 {
-                let qy = (py as f32 + 0.5 - cy).abs() - by;
-                for (x0, x1) in x_ranges {
-                    for px in x0..x1 {
-                        let qx = (px as f32 + 0.5 - cx).abs() - bx;
-                        let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rf;
-                        let stroke_dist = (dist + 0.5).abs();
-                        let cov = (1.0 - stroke_dist).clamp(0.0, 1.0);
-                        let a = (cov * a_scale + 0.5) as u8;
-                        if a == 255 {
-                            self.pixel(px, py, color);
-                        } else if a > 0 {
-                            self.blend_pixel(px, py, color, a);
+        for dy in dy_start..dy_end {
+            let y_top = rect.y + dy;
+            let y_bot = y_bot_edge - dy;
+            let top_vis = y_top >= c.y && y_top < c.bottom();
+            let bot_vis = y_bot >= c.y && y_bot < c.bottom();
+            if !top_vis && !bot_vis {
+                continue;
+            }
+            let qy = rf - dy as f32 - 0.5;
+            let qy_pos = qy.max(0.0);
+            let qy_sq = qy_pos * qy_pos;
+            let top_row = y_top as usize * stride;
+            let bot_row = y_bot as usize * stride;
+
+            for dx in dx_start..dx_end {
+                let x_left = rect.x + dx;
+                let x_right = x_right_edge - dx;
+                let left_vis = x_left >= c.x && x_left < c.right();
+                let right_vis = x_right >= c.x && x_right < c.right();
+                if !left_vis && !right_vis {
+                    continue;
+                }
+                let qx = rf - dx as f32 - 0.5;
+                let qx_pos = qx.max(0.0);
+                let dist = (qx_pos * qx_pos + qy_sq).sqrt() + qx.max(qy).min(0.0) - rf;
+                let stroke_dist = (dist + 0.5).abs();
+                let cov = (1.0 - stroke_dist).clamp(0.0, 1.0);
+                let a = (cov * a_scale + 0.5) as u8;
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    if top_vis {
+                        if left_vis {
+                            self.pixels[top_row + x_left as usize] = color;
+                        }
+                        if right_vis {
+                            self.pixels[top_row + x_right as usize] = color;
+                        }
+                    }
+                    if bot_vis {
+                        if left_vis {
+                            self.pixels[bot_row + x_left as usize] = color;
+                        }
+                        if right_vis {
+                            self.pixels[bot_row + x_right as usize] = color;
+                        }
+                    }
+                } else {
+                    if top_vis {
+                        if left_vis {
+                            let idx = top_row + x_left as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
+                        }
+                        if right_vis {
+                            let idx = top_row + x_right as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
+                        }
+                    }
+                    if bot_vis {
+                        if left_vis {
+                            let idx = bot_row + x_left as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
+                        }
+                        if right_vis {
+                            let idx = bot_row + x_right as usize;
+                            self.pixels[idx] = blend_rgb(color, self.pixels[idx], a);
                         }
                     }
                 }
@@ -690,24 +788,37 @@ impl Canvas {
 
     /// Draw a smooth SDF anti-aliased filled circle centered at `(cx, cy)`.
     pub fn fill_circle_f(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
-        if radius <= 0.0 {
+        let c = self.clip_rect;
+        if radius <= 0.0
+            || !radius.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+            || c.is_empty()
+        {
             return;
         }
-        let min_x = (cx - radius - 1.0).floor() as i32;
-        let max_x = (cx + radius + 1.0).ceil() as i32;
-        let min_y = (cy - radius - 1.0).floor() as i32;
-        let max_y = (cy + radius + 1.0).ceil() as i32;
+        let min_x = ((cx - radius - 1.0).floor() as i32).max(c.x);
+        let max_x = ((cx + radius + 1.0).ceil() as i32).min(c.right() - 1);
+        let min_y = ((cy - radius - 1.0).floor() as i32).max(c.y);
+        let max_y = ((cy + radius + 1.0).ceil() as i32).min(c.bottom() - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let stride = self.width as usize;
         for py in min_y..=max_y {
             let dy = py as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
+            let row = &mut self.pixels[py as usize * stride..];
             for px in min_x..=max_x {
                 let dx = px as f32 + 0.5 - cx;
-                let dist = dx.hypot(dy) - radius;
+                let dist = (dx * dx + dy_sq).sqrt() - radius;
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 let a = (cov * 255.0 + 0.5) as u8;
                 if a == 255 {
-                    self.pixel(px, py, color);
+                    row[px as usize] = color;
                 } else if a > 0 {
-                    self.blend_pixel(px, py, color, a);
+                    let dst = &mut row[px as usize];
+                    *dst = blend_rgb(color, *dst, a);
                 }
             }
         }
@@ -715,32 +826,46 @@ impl Canvas {
 
     /// Draw a smooth SDF anti-aliased rounded line segment (capsule).
     pub fn aa_capsule(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, color: u32) {
-        if radius <= 0.0 {
+        let c = self.clip_rect;
+        if radius <= 0.0
+            || !radius.is_finite()
+            || !x0.is_finite()
+            || !y0.is_finite()
+            || !x1.is_finite()
+            || !y1.is_finite()
+            || c.is_empty()
+        {
             return;
         }
-        let min_x = (x0.min(x1) - radius - 1.0).floor() as i32;
-        let max_x = (x0.max(x1) + radius + 1.0).ceil() as i32;
-        let min_y = (y0.min(y1) - radius - 1.0).floor() as i32;
-        let max_y = (y0.max(y1) + radius + 1.0).ceil() as i32;
+        let min_x = ((x0.min(x1) - radius - 1.0).floor() as i32).max(c.x);
+        let max_x = ((x0.max(x1) + radius + 1.0).ceil() as i32).min(c.right() - 1);
+        let min_y = ((y0.min(y1) - radius - 1.0).floor() as i32).max(c.y);
+        let max_y = ((y0.max(y1) + radius + 1.0).ceil() as i32).min(c.bottom() - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
         let vx = x1 - x0;
         let vy = y1 - y0;
         let len_sq = vx * vx + vy * vy;
+        let inv_len_sq = if len_sq > 1e-6 { 1.0 / len_sq } else { 0.0 };
+        let stride = self.width as usize;
+
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5 - y0;
+            let row = &mut self.pixels[py as usize * stride..];
             for px in min_x..=max_x {
                 let fx = px as f32 + 0.5 - x0;
-                let t = if len_sq > 1e-6 {
-                    ((fx * vx + fy * vy) / len_sq).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let dist = (fx - vx * t).hypot(fy - vy * t) - radius;
+                let t = ((fx * vx + fy * vy) * inv_len_sq).clamp(0.0, 1.0);
+                let ex = fx - vx * t;
+                let ey = fy - vy * t;
+                let dist = (ex * ex + ey * ey).sqrt() - radius;
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 let a = (cov * 255.0 + 0.5) as u8;
                 if a == 255 {
-                    self.pixel(px, py, color);
+                    row[px as usize] = color;
                 } else if a > 0 {
-                    self.blend_pixel(px, py, color, a);
+                    let dst = &mut row[px as usize];
+                    *dst = blend_rgb(color, *dst, a);
                 }
             }
         }
@@ -758,28 +883,47 @@ impl Canvas {
         r_cut: f32,
         color: u32,
     ) {
-        if r_outer <= 0.0 {
+        let c = self.clip_rect;
+        if r_outer <= 0.0
+            || !r_outer.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+            || c.is_empty()
+        {
             return;
         }
-        let min_x = (cx - r_outer - 1.0).floor() as i32;
-        let max_x = (cx + r_outer + 1.0).ceil() as i32;
-        let min_y = (cy - r_outer - 1.0).floor() as i32;
-        let max_y = (cy + r_outer + 1.0).ceil() as i32;
+        let min_x = ((cx - r_outer - 1.0).floor() as i32).max(c.x);
+        let max_x = ((cx + r_outer + 1.0).ceil() as i32).min(c.right() - 1);
+        let min_y = ((cy - r_outer - 1.0).floor() as i32).max(c.y);
+        let max_y = ((cy + r_outer + 1.0).ceil() as i32).min(c.bottom() - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
         let cut_x = cx + cut_dx;
         let cut_y = cy + cut_dy;
+        let stride = self.width as usize;
+
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
+            let dy_o = fy - cy;
+            let dy_o_sq = dy_o * dy_o;
+            let dy_c = fy - cut_y;
+            let dy_c_sq = dy_c * dy_c;
+            let row = &mut self.pixels[py as usize * stride..];
             for px in min_x..=max_x {
                 let fx = px as f32 + 0.5;
-                let d_outer = (fx - cx).hypot(fy - cy) - r_outer;
-                let d_cut = (fx - cut_x).hypot(fy - cut_y) - r_cut;
+                let dx_o = fx - cx;
+                let dx_c = fx - cut_x;
+                let d_outer = (dx_o * dx_o + dy_o_sq).sqrt() - r_outer;
+                let d_cut = (dx_c * dx_c + dy_c_sq).sqrt() - r_cut;
                 let dist = d_outer.max(-d_cut);
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 let a = (cov * 255.0 + 0.5) as u8;
                 if a == 255 {
-                    self.pixel(px, py, color);
+                    row[px as usize] = color;
                 } else if a > 0 {
-                    self.blend_pixel(px, py, color, a);
+                    let dst = &mut row[px as usize];
+                    *dst = blend_rgb(color, *dst, a);
                 }
             }
         }
@@ -796,7 +940,8 @@ impl Canvas {
 
     /// Draw a clipped Xiaolin Wu anti-aliased line for crisp, precise waveforms.
     pub fn aa_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
-        if self.width == 0 || self.height == 0 {
+        let c = self.clip_rect;
+        if c.is_empty() {
             return;
         }
         if x0 == x1 {
@@ -817,12 +962,10 @@ impl Canvas {
             self.hline(left, y0, len, color);
             return;
         }
-        let clipped = if self.contains_point(x0, y0) && self.contains_point(x1, y1) {
+        let clipped = if c.contains(x0, y0) && c.contains(x1, y1) {
             Some((x0, y0, x1, y1))
         } else {
-            let max_x = f64::from(self.width - 1);
-            let max_y = f64::from(self.height - 1);
-            clip_line(x0, y0, x1, y1, max_x, max_y)
+            clip_line(x0, y0, x1, y1, c)
         };
         let Some((x0, y0, x1, y1)) = clipped else {
             return;
@@ -849,148 +992,167 @@ impl Canvas {
         // 16.16 fixed-point slope along the major axis.
         let grad = ((i64::from(by - ay)) << 16) / i64::from(dx);
         let mut inter = i64::from(ay) << 16;
-        for major in ax..=bx {
-            let minor = (inter >> 16) as i32;
-            let frac = ((inter >> 8) & 0xFF) as u8;
-            let inv = 255 - frac;
-            if steep {
-                self.blend_pixel(minor, major, color, inv);
-                if frac > 0 {
-                    self.blend_pixel(minor + 1, major, color, frac);
+        let stride = self.width as usize;
+
+        if steep {
+            let x_min = c.x;
+            let x_max = c.right();
+            for y in ax..=bx {
+                let x = (inter >> 16) as i32;
+                let frac = ((inter >> 8) & 0xFF) as u8;
+                let row = y as usize * stride;
+                if x >= x_min && x < x_max {
+                    let idx = row + x as usize;
+                    if frac == 0 {
+                        self.pixels[idx] = color;
+                    } else {
+                        self.pixels[idx] = blend_rgb(color, self.pixels[idx], 255 - frac);
+                    }
                 }
-            } else {
-                self.blend_pixel(major, minor, color, inv);
-                if frac > 0 {
-                    self.blend_pixel(major, minor + 1, color, frac);
+                if frac > 0 && x + 1 >= x_min && x + 1 < x_max {
+                    let idx = row + (x + 1) as usize;
+                    self.pixels[idx] = blend_rgb(color, self.pixels[idx], frac);
                 }
+                inter += grad;
             }
-            inter += grad;
+        } else {
+            let y_min = c.y;
+            let y_max = c.bottom();
+            for x in ax..=bx {
+                let y = (inter >> 16) as i32;
+                let frac = ((inter >> 8) & 0xFF) as u8;
+                if y >= y_min && y < y_max {
+                    let idx = y as usize * stride + x as usize;
+                    if frac == 0 {
+                        self.pixels[idx] = color;
+                    } else {
+                        self.pixels[idx] = blend_rgb(color, self.pixels[idx], 255 - frac);
+                    }
+                }
+                if frac > 0 && y + 1 >= y_min && y + 1 < y_max {
+                    let idx = (y + 1) as usize * stride + x as usize;
+                    self.pixels[idx] = blend_rgb(color, self.pixels[idx], frac);
+                }
+                inter += grad;
+            }
         }
     }
 
-    /// Copy the pixels out as the native-endian bytes of each `0x00RRGGBB`
-    /// word (on little-endian targets that is BGRA with a zero high byte).
-    ///
-    /// This intentionally returns an owned buffer: reinterpreting a `Vec<u32>`
-    /// as bytes would require `unsafe`, which the crate forbids. Platform blit
-    /// code should reuse its own byte buffer or copy once per frame.
-    pub fn as_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.pixels.len().saturating_mul(4));
-        for pixel in &self.pixels {
-            bytes.extend_from_slice(&pixel.to_ne_bytes());
-        }
-        bytes
-    }
-
-    /// Whether `(x, y)` lies inside the canvas, ignoring the clip rect.
-    ///
-    /// Dimensions are capped at [`MAX_DIMENSION`], so the `u32` to `i32`
-    /// conversion is lossless.
     #[inline]
-    fn contains_point(&self, x: i32, y: i32) -> bool {
-        x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32
+    fn clip_bounds(
+        &self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let c = self.clip_rect;
+        if width <= 0 || height <= 0 || c.is_empty() {
+            return None;
+        }
+        let left = i64::from(x).max(i64::from(c.x));
+        let top = i64::from(y).max(i64::from(c.y));
+        let right = (i64::from(x) + i64::from(width)).min(i64::from(c.right()));
+        let bottom = (i64::from(y) + i64::from(height)).min(i64::from(c.bottom()));
+        if left >= right || top >= bottom {
+            return None;
+        }
+        Some((left as usize, top as usize, right as usize, bottom as usize))
     }
 
+    #[inline]
     fn index(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 0 || y < 0 {
-            return None;
+        if self.clip_rect.contains(x, y) {
+            Some(y as usize * self.width as usize + x as usize)
+        } else {
+            None
         }
-        if let Some(c) = self.clip {
-            if !c.contains(x, y) {
-                return None;
-            }
-        }
-        let x = usize::try_from(x).ok()?;
-        let y = usize::try_from(y).ok()?;
-        if x >= self.width as usize || y >= self.height as usize {
-            return None;
-        }
-        Some(y * self.stride as usize + x)
     }
 }
 
+#[inline]
+const fn full_rect(width: u32, height: u32) -> Rect {
+    Rect::new(0, 0, width as i32, height as i32)
+}
+
+/// Tight `d_start..d_end` range within `0..corner` covering every offset `d`
+/// where either `origin + d` or `end - 1 - d` falls inside `[clip_min, clip_max)`.
+#[inline]
+fn quadrant_bounds(
+    origin: i32,
+    end: i32,
+    corner: i32,
+    clip_min: i32,
+    clip_max: i32,
+) -> Option<(i32, i32)> {
+    let a0 = (clip_min.saturating_sub(origin)).max(0);
+    let a1 = (clip_max.saturating_sub(origin)).min(corner);
+    let b0 = (end.saturating_sub(clip_max)).max(0);
+    let b1 = (end.saturating_sub(clip_min)).min(corner);
+    match (a0 < a1, b0 < b1) {
+        (true, true) => Some((a0.min(b0), a1.max(b1))),
+        (true, false) => Some((a0, a1)),
+        (false, true) => Some((b0, b1)),
+        (false, false) => None,
+    }
+}
+
+/// Exact rounded alpha blend of `src` over `dst` (`(s * a + d * (255 - a) + 127) / 255`)
+/// using 2-lane SWAR arithmetic for R/B and scalar for G.
+#[inline]
 fn blend_rgb(src: u32, dst: u32, alpha: u8) -> u32 {
     let a = u32::from(alpha);
     let inv = 255 - a;
-    let r = ((((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 128) >> 8).min(255);
-    let g = ((((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 128) >> 8).min(255);
-    let b = (((src & 0xFF) * a + (dst & 0xFF) * inv + 128) >> 8).min(255);
-    (r << 16) | (g << 8) | b
+    let src_rb = (src & 0x00FF_00FF) * a;
+    let src_g = ((src >> 8) & 0xFF) * a;
+    blend_rgb_premul(src_rb, src_g, dst, inv)
 }
 
-/// Multiply each channel of `dst` by `inv / 255`, rounding like
-/// [`blend_rgb`] with a black source. `inv` is at most 254.
+/// Exact rounded alpha blend using pre-multiplied `src_rb = (src & 0x00FF00FF) * a`
+/// and `src_g = ((src >> 8) & 0xFF) * a`, with `inv = 255 - a`.
 #[inline]
-fn dim_zero(dst: u32, inv: u32) -> u32 {
-    let rb = (dst & 0x00FF_00FF) * inv + 0x0080_0080;
-    let g = (dst & 0x0000_FF00) * inv + 0x0000_8000;
-    ((rb >> 8) & 0x00FF_00FF) | ((g >> 8) & 0x0000_FF00)
+fn blend_rgb_premul(src_rb: u32, src_g: u32, dst: u32, inv: u32) -> u32 {
+    let rb = src_rb + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = src_g + ((dst >> 8) & 0xFF) * inv + 0x80;
+    let g = (g + (g >> 8)) >> 8;
+    rb | (g << 8)
 }
 
-/// Precomputed curve tables for anti-aliased text blending.
-///
-/// Building them once keeps the per-pixel path free of `f32` square roots.
-/// Both tables are generated with the exact expressions the scalar path used,
-/// so every channel result is bit-identical.
-struct BlendTables {
-    /// `round(sqrt(lin))` for the linear-light channel sum `0..=65025`.
-    ///
-    /// Boxed so the 64 KiB table lives on the heap after first use instead of
-    /// becoming zero-filled bytes in the executable image.
-    dark_on_light: Box<[u8]>,
-    /// Effective light-ink alpha for each coverage byte (`a^1.5` curve).
-    light_on_dark: [u8; 256],
-}
-
-fn blend_tables() -> &'static BlendTables {
-    static TABLES: OnceLock<BlendTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut dark_on_light = vec![0_u8; 65_026];
-        for (lin, slot) in dark_on_light.iter_mut().enumerate() {
-            *slot = (lin as f32).sqrt().round().min(255.0) as u8;
-        }
-        let mut light_on_dark = [0_u8; 256];
-        for (alpha, slot) in light_on_dark.iter_mut().enumerate() {
-            let af = alpha as f32 * (1.0 / 255.0);
-            *slot = (af * af.sqrt() * 255.0 + 0.5) as u8;
-        }
-        BlendTables {
-            dark_on_light: dark_on_light.into_boxed_slice(),
-            light_on_dark,
-        }
-    })
-}
-
-/// Scalar equivalent of the anti-aliased text blend, with table lookups.
+/// Per-pixel anti-aliased text blend with source components hoisted outside the
+/// glyph loop. Light-on-dark uses the perceptual `a^1.5` sRGB curve via SWAR;
+/// dark-on-light uses hardware `sqrt` gamma-2.0 linear-light blending (no 64 KiB LUT).
 #[inline]
-fn blend_rgb_linear(src: u32, dst: u32, alpha: u8, tables: &BlendTables) -> u32 {
-    let sr = (src >> 16) & 0xFF;
-    let sg = (src >> 8) & 0xFF;
-    let sb = src & 0xFF;
+#[allow(clippy::too_many_arguments)]
+fn blend_text_pixel(
+    src_rb_base: u32,
+    sg: u32,
+    sr2: u32,
+    sg2: u32,
+    sb2: u32,
+    fg_luma: u32,
+    dst: u32,
+    alpha: u8,
+) -> u32 {
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
-
-    let fg_luma = 2 * sr + 5 * sg + sb;
     let bg_luma = 2 * dr + 5 * dg + db;
 
     if fg_luma > bg_luma {
-        // Light ink on dark background: suppress edge halation.
-        let eff = u32::from(tables.light_on_dark[alpha as usize]);
+        let eff = u32::from(LIGHT_ON_DARK[alpha as usize]);
         let inv = 255 - eff;
-        let r = (sr * eff + dr * inv + 127) / 255;
-        let g = (sg * eff + dg * inv + 127) / 255;
-        let b = (sb * eff + db * inv + 127) / 255;
-        (r << 16) | (g << 8) | b
+        blend_rgb_premul(src_rb_base * eff, sg * eff, dst, inv)
     } else {
-        // Dark ink on light background: linear-light gamma-2.0 blend.
         let a = u32::from(alpha);
         let inv = 255 - a;
-        let channel = |s: u32, d: u32| -> u32 {
-            let lin = (s * s * a + d * d * inv + 127) / 255;
-            u32::from(tables.dark_on_light[lin as usize])
-        };
-        (channel(sr, dr) << 16) | (channel(sg, dg) << 8) | channel(sb, db)
+        let lin_r = (sr2 * a + dr * dr * inv + 127) / 255;
+        let lin_g = (sg2 * a + dg * dg * inv + 127) / 255;
+        let lin_b = (sb2 * a + db * db * inv + 127) / 255;
+        let r = ((lin_r as f32).sqrt() + 0.5) as u32;
+        let g = ((lin_g as f32).sqrt() + 0.5) as u32;
+        let b = ((lin_b as f32).sqrt() + 0.5) as u32;
+        (r << 16) | (g << 8) | b
     }
 }
 
@@ -1009,22 +1171,19 @@ fn pixel_count(width: u32, height: u32) -> usize {
     usize::try_from(pixels).unwrap_or(0)
 }
 
-fn clip_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    max_x: f64,
-    max_y: f64,
-) -> Option<(i32, i32, i32, i32)> {
+fn clip_line(x0: i32, y0: i32, x1: i32, y1: i32, clip: Rect) -> Option<(i32, i32, i32, i32)> {
+    let min_x = f64::from(clip.x);
+    let max_x = f64::from(clip.right() - 1);
+    let min_y = f64::from(clip.y);
+    let max_y = f64::from(clip.bottom() - 1);
     let mut t0 = 0.0_f64;
     let mut t1 = 1.0_f64;
     let dx = f64::from(x1) - f64::from(x0);
     let dy = f64::from(y1) - f64::from(y0);
     let checks = [
-        (-dx, f64::from(x0)),
+        (-dx, f64::from(x0) - min_x),
         (dx, max_x - f64::from(x0)),
-        (-dy, f64::from(y0)),
+        (-dy, f64::from(y0) - min_y),
         (dy, max_y - f64::from(y0)),
     ];
 
@@ -1057,8 +1216,8 @@ fn clip_line(
         return None;
     }
 
-    let clamp_x = |value: f64| value.round().clamp(0.0, max_x) as i32;
-    let clamp_y = |value: f64| value.round().clamp(0.0, max_y) as i32;
+    let clamp_x = |value: f64| value.round().clamp(min_x, max_x) as i32;
+    let clamp_y = |value: f64| value.round().clamp(min_y, max_y) as i32;
     Some((
         clamp_x(f64::from(x0) + t0 * dx),
         clamp_y(f64::from(y0) + t0 * dy),
@@ -1071,12 +1230,39 @@ fn clip_line(
 mod tests {
     use super::*;
 
+    fn reference_blend_text(src: u32, dst: u32, alpha: u8) -> u32 {
+        let sr = (src >> 16) & 0xFF;
+        let sg = (src >> 8) & 0xFF;
+        let sb = src & 0xFF;
+        let dr = (dst >> 16) & 0xFF;
+        let dg = (dst >> 8) & 0xFF;
+        let db = dst & 0xFF;
+        let fg_luma = 2 * sr + 5 * sg + sb;
+        let bg_luma = 2 * dr + 5 * dg + db;
+        if fg_luma > bg_luma {
+            let af = f32::from(alpha) * (1.0 / 255.0);
+            let eff = u32::from((af * af.sqrt() * 255.0 + 0.5) as u8);
+            let inv = 255 - eff;
+            let r = (sr * eff + dr * inv + 127) / 255;
+            let g = (sg * eff + dg * inv + 127) / 255;
+            let b = (sb * eff + db * inv + 127) / 255;
+            (r << 16) | (g << 8) | b
+        } else {
+            let a = u32::from(alpha);
+            let inv = 255 - a;
+            let channel = |s: u32, d: u32| -> u32 {
+                let lin = (s * s * a + d * d * inv + 127) / 255;
+                (lin as f32).sqrt().round().min(255.0) as u32
+            };
+            (channel(sr, dr) << 16) | (channel(sg, dg) << 8) | channel(sb, db)
+        }
+    }
+
     #[test]
     fn clear_and_pixel_respect_bounds() {
         let mut canvas = Canvas::new(4, 3);
         assert_eq!(canvas.width(), 4);
         assert_eq!(canvas.height(), 3);
-        assert_eq!(canvas.stride(), 4);
         assert!(!canvas.is_empty());
         canvas.clear(0x0011_2233);
         assert_eq!(canvas.get_pixel(0, 0), Some(0x0011_2233));
@@ -1162,6 +1348,24 @@ mod tests {
     }
 
     #[test]
+    fn dotted_hline_preserves_phase_and_respects_clip() {
+        let mut unclipped = Canvas::new(30, 5);
+        unclipped.dotted_hline(-3, 2, 30, 4, 0x00FF_0000);
+        // Dots land at -3, 1, 5, 9, 13, 17, 21, 25
+        let mut clipped = Canvas::new(30, 5);
+        clipped.set_clip(Some(Rect::new(4, 1, 16, 3)));
+        clipped.dotted_hline(-3, 2, 30, 4, 0x00FF_0000);
+        for x in 0..30 {
+            let expected = if (4..20).contains(&x) {
+                unclipped.get_pixel(x, 2)
+            } else {
+                Some(0)
+            };
+            assert_eq!(clipped.get_pixel(x, 2), expected, "x={x}");
+        }
+    }
+
+    #[test]
     fn resize_clamps_and_resets() {
         let mut canvas = Canvas::new(4, 4);
         canvas.pixel(0, 0, 0x00FF_FFFF);
@@ -1190,17 +1394,6 @@ mod tests {
     }
 
     #[test]
-    fn as_bytes_matches_native_pixel_order() {
-        let mut canvas = Canvas::new(2, 1);
-        canvas.pixel(0, 0, 0x0011_2233);
-        canvas.pixel(1, 0, 0x0044_5566);
-        let bytes = canvas.as_bytes();
-        assert_eq!(bytes.len(), 8);
-        assert_eq!(&bytes[0..4], &0x0011_2233_u32.to_ne_bytes());
-        assert_eq!(&bytes[4..8], &0x0044_5566_u32.to_ne_bytes());
-    }
-
-    #[test]
     fn text_delegates_to_the_font() {
         let mut canvas = Canvas::new(40, 10);
         assert_eq!(canvas.text(0, 0, "x", 0x00FF_FFFF, 1), 8);
@@ -1223,13 +1416,35 @@ mod tests {
     }
 
     #[test]
-    fn blend_tables_match_the_direct_float_formula() {
-        let tables = blend_tables();
-        for (lin, &actual) in tables.dark_on_light.iter().enumerate() {
-            let expected = (lin as f32).sqrt().round().min(255.0) as u8;
-            assert_eq!(actual, expected, "lin={lin}");
+    fn blend_rgb_swar_matches_exact_div_255() {
+        let samples = [0x00_u32, 0x01, 0x40, 0x7F, 0x80, 0xFE, 0xFF];
+        for alpha in 0..=255_u8 {
+            let a = u32::from(alpha);
+            let inv = 255 - a;
+            for &s in &samples {
+                let src = (s << 16) | ((s ^ 0x55) << 8) | (255 - s);
+                for &d in &samples {
+                    let dst = ((255 - d) << 16) | (d << 8) | (d ^ 0xAA);
+                    let expected =
+                        (((((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 127) / 255)
+                            << 16)
+                            | (((((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 127) / 255)
+                                << 8)
+                            | (((src & 0xFF) * a + (dst & 0xFF) * inv + 127) / 255);
+                    assert_eq!(blend_rgb(src, dst, alpha), expected);
+                }
+            }
         }
-        for (alpha, &actual) in tables.light_on_dark.iter().enumerate() {
+    }
+
+    #[test]
+    fn text_blend_tables_and_sqrt_match_reference_exactly() {
+        for lin in 0..=65_025_u32 {
+            let fast = ((lin as f32).sqrt() + 0.5) as u32;
+            let expected = (lin as f32).sqrt().round().min(255.0) as u32;
+            assert_eq!(fast, expected, "lin={lin}");
+        }
+        for (alpha, &actual) in LIGHT_ON_DARK.iter().enumerate() {
             let af = alpha as f32 * (1.0 / 255.0);
             let expected = (af * af.sqrt() * 255.0 + 0.5) as u8;
             assert_eq!(actual, expected, "alpha={alpha}");
@@ -1237,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_blit_matches_per_pixel_linear_blending() {
+    fn coverage_blit_matches_reference_text_blending() {
         let mut expected = Canvas::new(24, 18);
         let mut actual = Canvas::new(24, 18);
         for y in 0..18 {
@@ -1255,7 +1470,14 @@ mod tests {
         for row in 0..h {
             for col in 0..w {
                 let a = alpha[(row * w + col) as usize];
-                expected.blend_pixel_linear(x + col as i32, y + row as i32, color, a);
+                let px = x + col as i32;
+                let py = y + row as i32;
+                if a == 255 {
+                    expected.pixel(px, py, color);
+                } else if a > 0 {
+                    let dst = expected.get_pixel(px, py).expect("in bounds");
+                    expected.pixel(px, py, reference_blend_text(color, dst, a));
+                }
             }
         }
         actual.blit_coverage_alpha(x, y, w, h, &alpha, color, 255);
@@ -1276,69 +1498,69 @@ mod tests {
         actual.set_clip(Some(clip));
         for row in 0..h {
             for col in 0..w {
-                let a = alpha[(row * w + col) as usize];
-                expected.blend_pixel_linear(x - 4 + col as i32, y - 3 + row as i32, color, a);
+                let raw_a = alpha[(row * w + col) as usize];
+                let a = ((u16::from(raw_a) * 180 + 127) / 255) as u8;
+                let px = x - 4 + col as i32;
+                let py = y - 3 + row as i32;
+                if clip.contains(px, py) {
+                    if a == 255 {
+                        expected.pixel(px, py, color);
+                    } else if a > 0 {
+                        let dst = expected.get_pixel(px, py).expect("in bounds");
+                        expected.pixel(px, py, reference_blend_text(color, dst, a));
+                    }
+                }
             }
         }
-        actual.blit_coverage_alpha(x - 4, y - 3, w, h, &alpha, color, 255);
+        actual.blit_coverage_alpha(x - 4, y - 3, w, h, &alpha, color, 180);
         assert_eq!(actual.pixels(), expected.pixels());
     }
 
     #[test]
-    fn zero_scrim_matches_the_generic_blend_formula() {
-        let colors = [
-            0x0000_0000,
-            0x0000_0001,
-            0x0012_3456,
-            0x00FF_FFFF,
-            0x00FF_00FF,
-            0x0000_FF00,
-            0x0000_0080,
-            0x0080_7F01,
-        ];
-        for alpha in 0..=255_u32 {
-            let inv = 255 - alpha;
-            for dst in colors {
-                assert_eq!(
-                    dim_zero(dst, inv),
-                    blend_rgb(0, dst, alpha as u8),
-                    "alpha={alpha} dst={dst:#08x}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn rounded_rect_alpha_and_aa_line_stay_in_bounds() {
+    fn rounded_rect_and_sdf_primitives_clip_and_stay_in_bounds() {
         let mut canvas = Canvas::new(40, 30);
         canvas.clear(0x0000_0000);
-        let r = Rect::new(4, 4, 20, 12);
-        canvas.fill_rounded_rect(r, 3, 0x0022_4466);
-        assert_eq!(
-            canvas.get_pixel(4, 4),
-            Some(0x0000_0000),
-            "top-left corner cut"
+        // Test both even and odd widths/heights for symmetry.
+        for r in [Rect::new(4, 4, 20, 12), Rect::new(5, 5, 21, 13)] {
+            canvas.clear(0);
+            canvas.fill_rounded_rect(r, 3, 0x0022_4466);
+            assert_eq!(canvas.get_pixel(r.x, r.y), Some(0x0000_0000));
+            assert_eq!(canvas.get_pixel(r.right() - 1, r.y), Some(0x0000_0000));
+            assert_eq!(canvas.get_pixel(r.x, r.bottom() - 1), Some(0x0000_0000));
+            assert_eq!(
+                canvas.get_pixel(r.right() - 1, r.bottom() - 1),
+                Some(0x0000_0000)
+            );
+            assert_eq!(canvas.get_pixel(r.x + 6, r.y + 6), Some(0x0022_4466));
+            canvas.outline_rounded_rect(r, 3, 0x00AA_BBCC);
+            assert_eq!(canvas.get_pixel(r.x + 6, r.y), Some(0x00AA_BBCC));
+        }
+
+        // Huge off-screen SDF primitives must clip cleanly in O(visible).
+        canvas.fill_circle_f(50_000.0, 50_000.0, 40_000.0, 0x00FF_FFFF);
+        canvas.aa_capsule(
+            -50_000.0,
+            -50_000.0,
+            -40_000.0,
+            -40_000.0,
+            100.0,
+            0x00FF_FFFF,
         );
-        assert_eq!(
-            canvas.get_pixel(10, 10),
-            Some(0x0022_4466),
-            "interior filled"
-        );
-        canvas.outline_rounded_rect(r, 3, 0x00AA_BBCC);
-        assert_eq!(
-            canvas.get_pixel(10, 4),
-            Some(0x00AA_BBCC),
-            "top edge outlined"
+        canvas.fill_crescent_f(50_000.0, 50_000.0, 10_000.0, 1.0, 1.0, 5_000.0, 0x00FF_FFFF);
+        canvas.fill_rounded_rect(
+            Rect::new(-100_000, -100_000, 200_000, 200_000),
+            50_000,
+            0x0011_2233,
         );
 
         canvas.fill_rect_alpha(8, 8, 8, 4, 0x00FF_FFFF, 128);
-        assert_ne!(canvas.get_pixel(10, 10), Some(0x0022_4466));
+        assert_ne!(canvas.get_pixel(10, 10), Some(0x0011_2233));
 
         canvas.aa_line(-10, 2, 50, 25, 0x00FF_0000);
         canvas.circle_dot(20, 15, 2, 0x0000_FF00);
         assert_eq!(canvas.get_pixel(20, 15), Some(0x0000_FF00));
-        canvas.dotted_hline(0, 29, 40, 4, 0x0011_2233);
-        assert_eq!(canvas.get_pixel(0, 29), Some(0x0011_2233));
-        assert_eq!(canvas.get_pixel(1, 29), Some(0x0000_0000));
+        canvas.dotted_hline(0, 29, 40, 4, 0x0022_3344);
+        assert_eq!(canvas.get_pixel(0, 29), Some(0x0022_3344));
+        assert_eq!(canvas.get_pixel(1, 29), Some(0x0011_2233));
     }
 }
